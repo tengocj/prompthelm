@@ -10,9 +10,20 @@ import (
 // DemoRun emits a scripted, clearly synthetic event stream for the offline
 // guided demo. It never spawns a process, calls a model, or touches Git.
 func DemoRun(ctx context.Context, req RunRequest) RunResult {
-	res := RunResult{StartedAt: time.Now().UTC(), ExitCode: 0, Completed: true, SessionID: "demo-session-" + event.Hash(req.Prompt)[:10]}
-	rootID := "executor:build"
-	res.SessionID = "demo-session-" + event.Hash(req.Prompt)[:10]
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sessionID := "demo-session-" + event.Hash(req.Prompt)[:10]
+	if req.Resume && req.SessionID != "" {
+		sessionID = req.SessionID
+	}
+	res := RunResult{StartedAt: time.Now().UTC(), ExitCode: 0, Completed: true, SessionID: sessionID}
+	rootName := req.Agent
+	if rootName == "" {
+		rootName = "executor"
+	}
+	rootID := "executor:" + rootName
+	res.SessionID = sessionID
 	sleep := func() bool {
 		select {
 		case <-ctx.Done():
@@ -47,7 +58,7 @@ func DemoRun(ctx context.Context, req RunRequest) RunResult {
 		res.EndedAt = time.Now().UTC()
 		return res
 	}
-	emit(event.Event{Type: event.AgentStarted, AgentID: rootID, Name: "build", Status: "active", Text: "demo: execute the approved brief", Data: map[string]any{"role": "executor"}})
+	emit(event.Event{Type: event.AgentStarted, AgentID: rootID, Name: rootName, Status: "active", Text: "demo: execute the approved brief", Data: map[string]any{"role": "executor"}})
 	emit(event.Event{Type: event.StepStarted, AgentID: rootID, Name: "step", Status: "started", Text: "step 1 started (demo)"})
 	emit(event.Event{Type: event.Text, AgentID: rootID, Name: "assistant", Status: "stream", Text: "Demo: reading src/calc.go and planning a focused change."})
 	if !sleep() {
@@ -94,9 +105,9 @@ func DemoRun(ctx context.Context, req RunRequest) RunResult {
 	emit(event.Event{Type: event.StepCompleted, AgentID: rootID, Name: "step", Status: "completed", Text: "step 1 finished (demo)", Usage: &usage})
 	emit(event.Event{Type: event.StepStarted, AgentID: rootID, Name: "step", Status: "started", Text: "step 2 started (demo summary)"})
 	emit(event.Event{Type: event.StepCompleted, AgentID: rootID, Name: "step", Status: "completed", Text: "step 2 finished (demo summary)"})
-	emit(event.Event{Type: event.AgentCompleted, AgentID: rootID, Name: "build", Status: "done", Text: "demo run complete"})
+	emit(event.Event{Type: event.AgentCompleted, AgentID: rootID, Name: rootName, Status: "done", Text: "demo run complete"})
 	res.Usage = usage
-	res.SessionID = "demo-session-" + event.Hash(req.Prompt)[:10]
+	res.SessionID = sessionID
 	res.EndedAt = time.Now().UTC()
 	res.Duration = res.EndedAt.Sub(res.StartedAt)
 	return res

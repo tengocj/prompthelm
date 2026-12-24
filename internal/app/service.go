@@ -257,8 +257,9 @@ func PlannerFor(name string) (planner.Adapter, error) {
 	return nil, fmt.Errorf("unknown planner %q", name)
 }
 
-// ResolvePlanner picks the configured planner; if unset it prefers demo when
-// running the demo, otherwise an available planner in order codex, claude.
+// ResolvePlanner picks the configured planner; if unset it defaults to the
+// always-available offline demo planner (codex/claude are selected during
+// onboarding or via settings).
 func (s *Service) ResolvePlanner(demo bool) (string, planner.Adapter, error) {
 	if demo {
 		return settings.PlannerDemo, planner.NewDemo(), nil
@@ -360,7 +361,10 @@ func (s *Service) FinalizeRunFrom(ctx context.Context, r *state.Run, res executo
 			if len(r.Commits) == 0 {
 				paths := make([]string, 0, len(r.ChangedFiles))
 				for _, fc := range r.ChangedFiles {
-					if fc.Status != "cleaned" {
+					// Skip paths that were already dirty before the run: committing
+					// them as a whole file could sweep pre-existing hunks. They stay
+					// as Git-verified changed evidence for manual review.
+					if fc.Status != "cleaned" && !fc.Preexisting {
 						paths = append(paths, fc.Path)
 					}
 				}
@@ -384,7 +388,6 @@ func (s *Service) FinalizeRunFrom(ctx context.Context, r *state.Run, res executo
 					r.AddCommit(c)
 				}
 			}
-			r.ChangedFiles = git.ChangedSince(before, git.Observe(ctx, r.Workspace))
 		}
 	}
 	r.Finish(status, now, errMsg)

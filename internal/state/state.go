@@ -77,9 +77,10 @@ type Commit struct {
 
 // FileChange is a Git-verified working tree path status observed for the run.
 type FileChange struct {
-	Path     string `json:"path"`
-	Status   string `json:"status"`
-	Verified bool   `json:"verified"`
+	Path        string `json:"path"`
+	Status      string `json:"status"`
+	Verified    bool   `json:"verified"`
+	Preexisting bool   `json:"preexisting,omitempty"`
 }
 
 // Run is the complete persisted state of one execution run.
@@ -256,7 +257,6 @@ func (r *Run) applySideEffects(e event.Event) {
 		agent := r.EnsureAgent(Agent{
 			ID:        e.AgentID,
 			ParentID:  e.ParentID,
-			Name:      e.AgentID,
 			Role:      role,
 			StartedAt: e.Time,
 		}, e.Time)
@@ -442,7 +442,7 @@ func (r *Run) Finish(status Status, now time.Time, errMsg string) {
 // AddCommit records a Git-verified commit without duplicates.
 func (r *Run) AddCommit(c Commit) {
 	for _, existing := range r.Commits {
-		if existing.Hash == c.Hash {
+		if sameCommitHash(existing.Hash, c.Hash) {
 			return
 		}
 	}
@@ -450,6 +450,16 @@ func (r *Run) AddCommit(c Commit) {
 		c.Source = "git"
 	}
 	r.Commits = append(r.Commits, c)
+}
+
+func sameCommitHash(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if len(a) >= 7 && len(b) >= 7 {
+		return strings.HasPrefix(a, b) || strings.HasPrefix(b, a)
+	}
+	return false
 }
 
 // AgentList returns agents in stable order (started time, then ID).

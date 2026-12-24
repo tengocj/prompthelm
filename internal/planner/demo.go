@@ -39,6 +39,9 @@ func (d *Demo) LoginCommand() (string, []string, bool) { return "", nil, false }
 
 // Plan implements Adapter with a scripted two-turn clarification flow.
 func (d *Demo) Plan(ctx context.Context, req Request) (Response, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	started := time.Now()
 	select {
 	case <-ctx.Done():

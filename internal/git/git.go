@@ -5,9 +5,13 @@ package git
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -29,7 +33,29 @@ type Snapshot struct {
 	HeadFull  string            `json:"head_full,omitempty"`
 	Files     []FileStatus      `json:"files,omitempty"`
 	StatusMap map[string]string `json:"-"`
-	Err       string            `json:"error,omitempty"`
+	// Fingerprints content-hashes each dirty path so a pre-existing modified
+	// file that is changed again during a run is still observed as changed.
+	Fingerprints map[string]string `json:"-"`
+	Err          string            `json:"error,omitempty"`
+}
+
+func (s Snapshot) fingerprint(path string) string {
+	if s.Fingerprints != nil {
+		if v, ok := s.Fingerprints[path]; ok {
+			return v
+		}
+	}
+	return ""
+}
+
+func fileFingerprint(root, rel string) string {
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	data, err := os.ReadFile(full)
+	if err != nil {
+		return "missing"
+	}
+	h := sha256.Sum256(data)
+	return hex.EncodeToString(h[:])
 }
 
 // Paths returns the status paths sorted as observed.
@@ -68,7 +94,7 @@ func baseEnv() []string {
 
 // Observe observes branch, HEAD, and working tree status.
 func Observe(ctx context.Context, dir string) Snapshot {
-	s := Snapshot{StatusMap: map[string]string{}}
+	s := Snapshot{StatusMap: map[string]string{}, Fingerprints: map[string]string{}}
 	if dir == "" {
 		s.Err = "no workspace directory"
 		return s
@@ -114,25 +140,34 @@ func Observe(ctx context.Context, dir string) Snapshot {
 		s.Files = append(s.Files, FileStatus{Code: code, Path: path})
 		s.StatusMap[path] = code
 	}
+	for _, f := range s.Files {
+		s.Fingerprints[f.Path] = fileFingerprint(s.Root, f.Path)
+	}
 	return s
 }
 
-// ChangedSince returns paths whose status code changed between before and
-// after (including new paths). This is used to avoid sweeping unrelated
-// pre-existing changes into an optional auto-commit.
+// ChangedSince returns paths whose status or dirty content changed between
+// before and after (including new paths). Paths that were already dirty before
+// the run are marked Preexisting so callers can avoid sweeping unrelated hunks
+// into an optional auto-commit.
 func ChangedSince(before, after Snapshot) []state.FileChange {
 	var out []state.FileChange
 	seen := map[string]bool{}
 	for _, f := range after.Files {
 		seen[f.Path] = true
-		if before.StatusMap[f.Path] != f.Code {
-			out = append(out, state.FileChange{Path: f.Path, Status: strings.TrimSpace(f.Code), Verified: true})
+		prevCode, existed := before.StatusMap[f.Path]
+		statusChanged := !existed || prevCode != f.Code
+		contentChanged := before.fingerprint(f.Path) != after.fingerprint(f.Path)
+		if statusChanged || contentChanged {
+			out = append(out, state.FileChange{
+				Path: f.Path, Status: strings.TrimSpace(f.Code), Verified: true, Preexisting: existed,
+			})
 		}
 	}
 	for _, f := range before.Files {
 		if !seen[f.Path] {
 			// Path was cleaned up, committed, or reverted during the run.
-			out = append(out, state.FileChange{Path: f.Path, Status: "cleaned", Verified: true})
+			out = append(out, state.FileChange{Path: f.Path, Status: "cleaned", Verified: true, Preexisting: true})
 		}
 	}
 	return out

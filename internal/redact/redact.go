@@ -13,7 +13,7 @@ var (
 	reBearer     = regexp.MustCompile(`(?i)\b(bearer)\s+([A-Za-z0-9._~+/=-]{8,})`)
 	reKnown      = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{8,}|sk-ant-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{8,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b`)
 	reURLPass    = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:)([^@\s/]+)(@)`)
-	reAssign     = regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|AUTH)[A-Z0-9_]*)(\s*[=:]\s*)("?)([^\s"'\x60,;]{6,})(("?))`)
+	reAssign     = regexp.MustCompile(`(?i)(["']?)\b([A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|AUTH)[A-Z0-9_]*)\b(["']?\s*[=:]\s*["']?)([^\s"'\x60,;]{6,})(["']?)`)
 )
 
 // Secrets replaces common credential shapes with [REDACTED]. It is pattern
@@ -28,10 +28,10 @@ func Secrets(s string) string {
 	s = reKnown.ReplaceAllString(s, "[REDACTED]")
 	s = reAssign.ReplaceAllStringFunc(s, func(m string) string {
 		sub := reAssign.FindStringSubmatch(m)
-		if len(sub) < 7 {
+		if len(sub) < 6 {
 			return m
 		}
-		return sub[1] + sub[2] + sub[3] + "[REDACTED]" + sub[6]
+		return sub[1] + sub[2] + sub[3] + "[REDACTED]" + sub[5]
 	})
 	return s
 }

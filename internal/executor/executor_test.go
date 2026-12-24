@@ -1,0 +1,363 @@
+package executor
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/prompthelm/prompthelm/internal/event"
+	"github.com/prompthelm/prompthelm/internal/state"
+)
+
+func TestParseModelIDAndModels(t *testing.T) {
+	p, n, v := ParseModelID("openrouter/anthropic/claude-sonnet-4#high")
+	if p != "openrouter" || n != "anthropic/claude-sonnet-4" || v != "high" {
+		t.Fatalf("parse: %q %q %q", p, n, v)
+	}
+	p, n, v = ParseModelID("simple/model")
+	if p != "simple" || n != "model" || v != "" {
+		t.Fatalf("parse simple: %q %q %q", p, n, v)
+	}
+	stdout := "\x1b[32mopenai/gpt-5\x1b[0m\n# comment\n\nbad line without slash\nhas space/x\ndup/x\nopenai/gpt-5\na/b/c#d\n"
+	models := ParseModels(stdout)
+	if len(models) != 3 {
+		t.Fatalf("models=%+v", models)
+	}
+	if models[0].ID != "openai/gpt-5" || models[0].Provider != "openai" {
+		t.Fatalf("first=%+v", models[0])
+	}
+	if models[2].ID != "a/b/c#d" || models[2].Name != "b/c" || models[2].Variant != "d" {
+		t.Fatalf("multi slash=%+v", models[2])
+	}
+}
+
+func TestParseAgentsTolerant(t *testing.T) {
+	data := []byte("INFO loading agents\n[{\"id\":\"build\",\"name\":\"Build\",\"description\":\"d\",\"mode\":\"primary\"},{\"id\":\"build\",\"name\":\"dup\"},{\"id\":\"\",\"name\":\"empty\"},{\"id\":\"review\",\"hidden\":true}]\n")
+	agents, err := ParseAgents(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(agents) != 2 || agents[0].ID != "build" || agents[1].ID != "review" || agents[1].Name != "review" {
+		t.Fatalf("agents=%+v", agents)
+	}
+	if _, err := ParseAgents([]byte("no array")); err == nil {
+		t.Fatal("expected error")
+	}
+}
+
+func TestBuildRunArgsFailClosed(t *testing.T) {
+	all := map[string]bool{"--format": true, "--model": true, "-m": true, "--agent": true, "--session": true, "-s": true, "--auto": true}
+	req := RunRequest{Prompt: "line one\nline two", Model: "p/m/with/slash#v", Agent: "build", SessionID: "sess-1", Permissions: "standard"}
+	args, err := BuildRunArgs(req, all)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(args, "|")
+	if !strings.Contains(joined, "run|--format|json") || !strings.Contains(joined, "--model|p/m/with/slash#v") || !strings.Contains(joined, "--agent|build") || !strings.Contains(joined, "--session|sess-1") {
+		t.Fatalf("args=%v", args)
+	}
+	if strings.Contains(joined, "--auto") {
+		t.Fatalf("standard must not pass --auto: %v", args)
+	}
+	if args[len(args)-1] != req.Prompt {
+		t.Fatalf("prompt must be one final argument: %q", args[len(args)-1])
+	}
+	req.Permissions = "auto"
+	args, err = BuildRunArgs(req, all)
+	if err != nil || args[len(args)-2] != "--auto" {
+		t.Fatalf("auto args=%v err=%v", args, err)
+	}
+	if _, err := BuildRunArgs(req, map[string]bool{"--format": true, "--model": true, "--agent": true, "--session": true}); err == nil {
+		t.Fatal("auto without --auto must fail closed")
+	}
+	if _, err := BuildRunArgs(req, map[string]bool{}); err == nil {
+		t.Fatal("missing --format must fail closed")
+	}
+	if _, err := BuildRunArgs(RunRequest{Prompt: ""}, all); err == nil {
+		t.Fatal("empty prompt must fail")
+	}
+	if _, err := BuildRunArgs(RunRequest{Prompt: "x", Model: "m"}, map[string]bool{"--format": true}); err == nil {
+		t.Fatal("model without --model must fail closed")
+	}
+}
+
+func writeFakeOpenCode(t *testing.T, body string) (dir, path string) {
+	t.Helper()
+	dir = t.TempDir()
+	path = filepath.Join(dir, "opencode")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir, path
+}
+
+func fakeCapabilities() map[string]bool {
+	return map[string]bool{"--format": true, "--model": true, "-m": true, "--agent": true, "--session": true, "-s": true, "--auto": true}
+}
+
+func TestProbeAndDiscovery(t *testing.T) {
+	dir, _ := writeFakeOpenCode(t, `
+if [ "$1" = "--version" ]; then echo "fake-opencode 9.9"; exit 0; fi
+if [ "$1" = "run" ] && [ "$2" = "--help" ]; then
+  echo "Usage: opencode run [options]"
+  echo "  --format <fmt>   output format"
+  echo "  --model, -m      model"
+  echo "  --agent          agent"
+  echo "  --session, -s    session"
+  echo "  --auto           auto approve"
+  exit 0
+fi
+if [ "$1" = "models" ]; then printf 'openai/gpt-5\nfoo/bar/baz#x\n'; exit 0; fi
+if [ "$1" = "debug" ]; then echo 'log line'; echo '[{"id":"build","name":"Build","mode":"primary"}]'; exit 0; fi
+exit 1
+`)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ctx := context.Background()
+	c := Probe(ctx)
+	if !c.Installed || c.Version != "fake-opencode 9.9" || !c.HasFlag("--format", "-m") || !c.Flags["--auto"] {
+		t.Fatalf("probe=%+v flags=%v", c, c.Flags)
+	}
+	models, err := DiscoverModels(ctx)
+	if err != nil || len(models) != 2 || models[1].Name != "bar/baz" {
+		t.Fatalf("models=%+v err=%v", models, err)
+	}
+	agents, err := DiscoverAgents(ctx)
+	if err != nil || len(agents) != 1 || agents[0].Name != "Build" {
+		t.Fatalf("agents=%+v err=%v", agents, err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	if c := Probe(ctx); c.Installed || c.Setup == "" {
+		t.Fatalf("missing probe=%+v", c)
+	}
+	if _, err := DiscoverModels(ctx); err == nil {
+		t.Fatal("expected missing opencode error")
+	}
+	if _, err := DiscoverAgents(ctx); err == nil {
+		t.Fatal("expected missing opencode error")
+	}
+}
+
+func TestRunnerSuccessNormalizationAndPermission(t *testing.T) {
+	stream := strings.Join([]string{
+		`{"type":"step_start","timestamp":1700000000000,"sessionID":"ses-1","part":{"id":"p1","sessionID":"ses-1"}}`,
+		`{"type":"text","timestamp":1700000000001,"sessionID":"ses-1","part":{"id":"t1","messageID":"m1","text":"hello \u001b[31mworld\u001b[0m","time":{"start":10}}}`,
+		`{"type":"reasoning","timestamp":1700000000002,"sessionID":"ses-1","part":{"id":"r1","messageID":"m1","text":"thinking"}}`,
+		`{"type":"tool_use","timestamp":1700000000003,"sessionID":"ses-1","part":{"id":"call-1","tool":"bash","state":{"status":"completed","input":{"command":"go test ./..."},"output":"--- PASS: TestX (0.00s)\nPASS\nok pkg\n","title":"go test"}}}`,
+		`{"type":"tool_use","timestamp":1700000000004,"sessionID":"ses-1","part":{"id":"call-2","tool":"task","state":{"status":"completed","input":{"subagent_type":"tester","description":"run tests"},"output":"done","time":{"start":1700000000000,"end":1700000000004}}}}`,
+		`{"type":"retry","timestamp":1700000000005,"attempt":1,"error":{"message":"rate limited"}}`,
+		`{"type":"background_wait","timestamp":1700000000006,"jobs":[{"id":"job1","kind":"lint","title":"go vet"}]}`,
+		`{"type":"future_event","timestamp":1700000000007}`,
+		`plain stdout line`,
+		`{"type":"step_finish","timestamp":1700000000008,"sessionID":"ses-1","part":{"id":"p1","reason":"stop","cost":0.25,"tokens":{"input":100,"output":20,"total":130,"cache":{"read":10}}}}`,
+	}, "\n") + "\n"
+	streamPath := filepath.Join(t.TempDir(), "stream.jsonl")
+	if err := os.WriteFile(streamPath, []byte(stream), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	argsPath := filepath.Join(t.TempDir(), "args.txt")
+	dir, _ := writeFakeOpenCode(t, `
+printf '%s\n' "$@" > "$FAKE_ARGS"
+echo "permission requested but auto-rejected in non-interactive mode" >&2
+cat "$FAKE_STREAM"
+exit 0
+`)
+	t.Setenv("FAKE_ARGS", argsPath)
+	t.Setenv("FAKE_STREAM", streamPath)
+	ws := t.TempDir()
+	var events []event.Event
+	runner := &Runner{Path: filepath.Join(dir, "opencode"), Flags: fakeCapabilities()}
+	res := runner.Run(context.Background(), RunRequest{RunID: "run-1", Prompt: "do it", Workspace: ws, Model: "p/m/x", Agent: "build", Permissions: "standard", OnEvent: func(e event.Event) { events = append(events, e) }})
+	if !res.Completed || res.Incomplete || res.Error != "" || res.ExitCode != 0 {
+		t.Fatalf("result=%+v", res)
+	}
+	if res.SessionID != "ses-1" || !res.PermissionDenied {
+		t.Fatalf("session/permission: %+v", res)
+	}
+	if res.Usage.InputTokens == nil || *res.Usage.InputTokens != 100 || *res.Usage.OutputTokens != 20 || *res.Usage.TotalTokens != 130 || *res.Usage.CostUSD != 0.25 {
+		t.Fatalf("usage=%+v", res.Usage)
+	}
+	// Check args include model/agent but NOT --auto.
+	argsRaw, _ := os.ReadFile(argsPath)
+	argsJoined := string(argsRaw)
+	if !strings.Contains(argsJoined, "--model\np/m/x\n") || strings.Contains(argsJoined, "--auto") {
+		t.Fatalf("args:\n%s", argsJoined)
+	}
+	// Feed events into state to verify dedupe, agent tracking, tests, usage.
+	r := state.NewRun("run-1", time.Now().UTC())
+	r.RootAgentID = "executor:build"
+	counts := map[event.Type]int{}
+	for _, e := range events {
+		if r.Append(e, 1000) {
+			counts[e.Type]++
+		}
+	}
+	// duplicate event is rejected
+	if r.Append(events[0], 1000) {
+		t.Fatal("duplicate event accepted by state")
+	}
+	if counts[event.StepStarted] != 1 || counts[event.StepCompleted] != 1 || counts[event.Text] != 1 || counts[event.Reasoning] != 1 {
+		t.Fatalf("event counts=%v", counts)
+	}
+	if counts[event.TestResult] != 1 || counts[event.Retry] != 1 || counts[event.PermissionAsked] != 1 || counts[event.Info] < 2 {
+		t.Fatalf("derived counts=%v", counts)
+	}
+	if len(r.Tests) != 1 || !r.Tests[0].Reported || !strings.Contains(r.Tests[0].Status, "pass") {
+		t.Fatalf("tests=%+v", r.Tests)
+	}
+	child := r.Agents["child:call-2"]
+	if child == nil || child.Role != "subagent" || child.ParentID != "executor:build" || child.Name != "tester" {
+		t.Fatalf("child=%+v", child)
+	}
+	bg := r.Agents["bg:job1"]
+	if bg == nil || bg.Role != "background" || bg.Status != state.AgentWaiting {
+		t.Fatalf("bg=%+v", bg)
+	}
+	if len(events) > 0 && events[0].RunID != "run-1" {
+		t.Fatalf("run id not scoped: %+v", events[0])
+	}
+	// Text control sequences are escaped/cleaned.
+	for _, e := range events {
+		if e.Type == event.Text && strings.Contains(e.Text, "\x1b") {
+			t.Fatalf("text not sanitized: %q", e.Text)
+		}
+	}
+}
+
+func TestRunnerIncompleteErrorAndCancel(t *testing.T) {
+	dir, path := writeFakeOpenCode(t, `
+cat "$FAKE_STREAM"
+echo "$FAKE_STDERR" >&2
+if [ -n "$FAKE_SLEEP" ]; then sleep "$FAKE_SLEEP"; fi
+exit "${FAKE_EXIT:-0}"
+`)
+	ws := t.TempDir()
+	runner := &Runner{Path: path, Flags: fakeCapabilities()}
+	// Incomplete stream: exits 0 without step_finish.
+	sp := filepath.Join(t.TempDir(), "inc.jsonl")
+	_ = os.WriteFile(sp, []byte(`{"type":"step_start","timestamp":1700000000000,"part":{"id":"p1"}}`+"\n"), 0o600)
+	t.Setenv("FAKE_STREAM", sp)
+	t.Setenv("FAKE_EXIT", "0")
+	res := runner.Run(context.Background(), RunRequest{Prompt: "x", Workspace: ws})
+	if !res.Incomplete || res.Completed || res.Error == "" {
+		t.Fatalf("incomplete result=%+v", res)
+	}
+	// Error envelope with non-zero exit.
+	ep := filepath.Join(t.TempDir(), "err.jsonl")
+	_ = os.WriteFile(ep, []byte(`{"type":"error","timestamp":1700000000001,"error":{"message":"boom"}}`+"\n"), 0o600)
+	t.Setenv("FAKE_STREAM", ep)
+	t.Setenv("FAKE_EXIT", "3")
+	res = runner.Run(context.Background(), RunRequest{Prompt: "x", Workspace: ws})
+	if res.Error != "boom" || res.ExitCode != 3 {
+		t.Fatalf("error result=%+v", res)
+	}
+	// Cancellation stops the process and marks cancelled.
+	t.Setenv("FAKE_STREAM", "")
+	t.Setenv("FAKE_EXIT", "0")
+	t.Setenv("FAKE_SLEEP", "5")
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(200 * time.Millisecond); cancel() }()
+	res = runner.Run(ctx, RunRequest{Prompt: "x", Workspace: ws})
+	if !res.Cancelled || res.Error != "cancelled" {
+		t.Fatalf("cancel result=%+v", res)
+	}
+	// Missing flag capability fails closed without running.
+	runner2 := &Runner{Path: path, Flags: map[string]bool{}}
+	res = runner2.Run(context.Background(), RunRequest{Prompt: "x"})
+	if res.ExitCode != -1 || !strings.Contains(res.Error, "--format") {
+		t.Fatalf("fail closed result=%+v", res)
+	}
+	_ = dir
+}
+
+func TestDemoRunEmitsSyntheticStream(t *testing.T) {
+	var events []event.Event
+	res := DemoRun(context.Background(), RunRequest{RunID: "demo-1", Prompt: "p", OnEvent: func(e event.Event) { events = append(events, e) }})
+	if !res.Completed || !res.Usage.Known() || res.SessionID == "" {
+		t.Fatalf("demo res=%+v", res)
+	}
+	if len(events) < 10 {
+		t.Fatalf("too few events: %d", len(events))
+	}
+	for _, e := range events {
+		if e.RunID != "demo-1" || e.Source != "demo" || !e.Reported {
+			t.Fatalf("demo event not labelled: %+v", e)
+		}
+	}
+	// Cancellation path.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	res = DemoRun(ctx, RunRequest{RunID: "demo-2", Prompt: "p"})
+	if !res.Cancelled {
+		t.Fatalf("cancel demo=%+v", res)
+	}
+	// JSON encode safety check for RunResult.
+	if _, err := json.Marshal(res); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestParseHelpFlagsIgnoresProseAndParseAgentsToleratesBrackets(t *testing.T) {
+	help := "Usage: opencode run [options]\n" +
+		"  --format <fmt>   output format\n" +
+		"  -m, --model      model (same as --auto mode when set)\n" +
+		"  prose mentions --unsupported and [brackets]\n" +
+		"\t--auto           auto approve\n"
+	flags := parseHelpFlags(help)
+	if !flags["--format"] || !flags["-m"] || !flags["--model"] || !flags["--auto"] {
+		t.Fatalf("flags missing declarations: %v", flags)
+	}
+	if flags["--unsupported"] {
+		t.Fatalf("prose flag accepted: %v", flags)
+	}
+	data := []byte("[INFO] loading [agents] {config}\nnoise [not json]\n" +
+		`\[{"id":"build","name":"Build","description":"d","mode":"primary"}]` + "\n")
+	data = []byte("[INFO] loading [agents] {config}\nnoise [not json]\n" + `[{"id":"build","name":"Build","description":"d","mode":"primary"}]` + "\n")
+	agents, err := ParseAgents(data)
+	if err != nil || len(agents) != 1 || agents[0].ID != "build" || agents[0].Name != "Build" {
+		t.Fatalf("agents=%+v err=%v", agents, err)
+	}
+}
+
+func TestRunnerPendingToolUpdateDoesNotDedupeTerminalResult(t *testing.T) {
+	stream := strings.Join([]string{
+		`{"type":"tool_use","timestamp":1700000000010,"sessionID":"ses-p","part":{"id":"call-p","tool":"bash","state":{"status":"running","input":{"command":"go test ./..."}}}}`,
+		`{"type":"tool_use","timestamp":1700000000020,"sessionID":"ses-p","part":{"id":"call-p","tool":"bash","state":{"status":"completed","input":{"command":"go test ./..."},"output":"--- PASS: TestP (0.00s)\nPASS\n"}}}`,
+		`{"type":"step_finish","timestamp":1700000000030,"sessionID":"ses-p","part":{"id":"p1","reason":"stop"}}`,
+	}, "\n") + "\n"
+	sp := filepath.Join(t.TempDir(), "stream.jsonl")
+	if err := os.WriteFile(sp, []byte(stream), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, path := writeFakeOpenCode(t, `cat "$FAKE_STREAM"`)
+	t.Setenv("FAKE_STREAM", sp)
+	var events []event.Event
+	runner := &Runner{Path: path, Flags: fakeCapabilities()}
+	res := runner.Run(context.Background(), RunRequest{RunID: "run-p", Prompt: "x", Workspace: t.TempDir(), OnEvent: func(e event.Event) { events = append(events, e) }})
+	if !res.Completed {
+		t.Fatalf("result=%+v", res)
+	}
+	r := state.NewRun("run-p", time.Now().UTC())
+	counts := map[event.Type]int{}
+	for _, e := range events {
+		if r.Append(e, 1000) {
+			counts[e.Type]++
+		}
+	}
+	if counts[event.ToolStarted] != 1 || counts[event.ToolCompleted] != 1 {
+		t.Fatalf("pending tool suppressed terminal event: counts=%v events=%+v", counts, events)
+	}
+	if len(r.Tests) != 1 || !strings.Contains(r.Tests[0].Status, "pass") {
+		t.Fatalf("terminal test output not derived: %+v", r.Tests)
+	}
+}
+
+func TestDemoRunNilContext(t *testing.T) {
+	res := DemoRun(nil, RunRequest{RunID: "demo-nil", Prompt: "p"})
+	if !res.Completed {
+		t.Fatalf("nil context demo failed: %+v", res)
+	}
+}

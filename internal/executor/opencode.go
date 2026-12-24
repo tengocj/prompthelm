@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/prompthelm/prompthelm/internal/event"
@@ -51,7 +53,7 @@ func ParseModels(stdout string) []Model {
 	seen := map[string]bool{}
 	var out []Model
 	for _, raw := range strings.Split(stdout, "\n") {
-		line := strings.TrimSpace(redact.StripANSI(raw))
+		line := strings.TrimSpace(redact.SanitizeLine(redact.StripANSI(raw)))
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -78,41 +80,65 @@ type AgentInfo struct {
 }
 
 // ParseAgents parses `opencode debug agents` JSON. It tolerates leading log
-// lines before the JSON array and objects wrapping an "agents" array.
+// lines (even ones containing brackets) before the JSON array and objects
+// wrapping an "agents" array.
 func ParseAgents(data []byte) ([]AgentInfo, error) {
 	s := redact.StripANSI(string(data))
-	start := strings.Index(s, "[")
-	if start < 0 {
-		return nil, errors.New("agent discovery returned no JSON array")
-	}
-	end := strings.LastIndex(s, "]")
-	if end <= start {
-		return nil, errors.New("agent discovery returned incomplete JSON array")
-	}
-	var raw []struct {
+	type rawAgent struct {
 		ID          string `json:"id"`
 		Name        string `json:"name"`
 		Description string `json:"description"`
 		Mode        string `json:"mode"`
 		Hidden      bool   `json:"hidden"`
 	}
-	if err := json.Unmarshal([]byte(s[start:end+1]), &raw); err != nil {
-		return nil, fmt.Errorf("parse agents JSON: %w", err)
+	normalize := func(raw []rawAgent) []AgentInfo {
+		out := make([]AgentInfo, 0, len(raw))
+		seen := map[string]bool{}
+		for _, a := range raw {
+			a.ID = redact.SanitizeLine(strings.TrimSpace(a.ID))
+			if a.ID == "" || seen[a.ID] {
+				continue
+			}
+			seen[a.ID] = true
+			a.Name = redact.SanitizeLine(a.Name)
+			if a.Name == "" {
+				a.Name = a.ID
+			}
+			out = append(out, AgentInfo{ID: a.ID, Name: a.Name, Description: redact.SanitizeLine(a.Description), Mode: redact.SanitizeLine(a.Mode), Hidden: a.Hidden})
+		}
+		return out
 	}
-	out := make([]AgentInfo, 0, len(raw))
-	seen := map[string]bool{}
-	for _, a := range raw {
-		a.ID = strings.TrimSpace(a.ID)
-		if a.ID == "" || seen[a.ID] {
+	var lastErr error
+	sawCandidate := false
+	for i := 0; i < len(s); i++ {
+		if s[i] != '[' && s[i] != '{' {
 			continue
 		}
-		seen[a.ID] = true
-		if strings.TrimSpace(a.Name) == "" {
-			a.Name = a.ID
+		dec := json.NewDecoder(strings.NewReader(s[i:]))
+		if s[i] == '[' {
+			sawCandidate = true
+			var raw []rawAgent
+			if err := dec.Decode(&raw); err == nil {
+				return normalize(raw), nil
+			} else {
+				lastErr = err
+			}
+		} else {
+			var wrap struct {
+				Agents []rawAgent `json:"agents"`
+			}
+			if err := dec.Decode(&wrap); err == nil && wrap.Agents != nil {
+				return normalize(wrap.Agents), nil
+			}
 		}
-		out = append(out, AgentInfo{ID: a.ID, Name: a.Name, Description: a.Description, Mode: a.Mode, Hidden: a.Hidden})
 	}
-	return out, nil
+	if !sawCandidate {
+		return nil, errors.New("agent discovery returned no JSON array")
+	}
+	if lastErr != nil {
+		return nil, fmt.Errorf("parse agents JSON: %w", lastErr)
+	}
+	return nil, errors.New("agent discovery returned no usable JSON array")
 }
 
 // Capabilities is the probed OpenCode CLI surface.
@@ -165,19 +191,30 @@ func Probe(ctx context.Context) Capabilities {
 	return c
 }
 
-// parseHelpFlags extracts flag spellings from CLI help text.
+var (
+	helpFlagDeclRE = regexp.MustCompile(`^((?:--?[A-Za-z0-9][A-Za-z0-9_-]*)(?:\s*[,/]\s*(?:--?[A-Za-z0-9][A-Za-z0-9_-]*))*)(?:\s|=|$)`)
+	helpFlagNameRE = regexp.MustCompile(`--?[A-Za-z0-9][A-Za-z0-9_-]*`)
+)
+
+// parseHelpFlags extracts flag declarations from CLI help text. Only flags at
+// the start of a help line are accepted, so prose such as "same as --auto"
+// cannot falsely advertise an unsupported flag.
 func parseHelpFlags(help string) map[string]bool {
 	flags := map[string]bool{}
-	fields := strings.FieldsFunc(help, func(r rune) bool {
-		return r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == ',' || r == '|' || r == '[' || r == ']' || r == '(' || r == ')' || r == '=' || r == '<' || r == '>'
-	})
-	for _, f := range fields {
-		f = strings.Trim(f, ";:.")
-		if len(f) < 2 || f[0] != '-' {
+	for _, line := range strings.Split(help, "\n") {
+		trimmed := strings.TrimLeft(redact.StripANSI(line), " \t")
+		if !strings.HasPrefix(trimmed, "-") {
 			continue
 		}
-		if len(f) >= 2 && (f[1] == '-' || (f[1] >= 'a' && f[1] <= 'z') || (f[1] >= 'A' && f[1] <= 'Z')) {
-			flags[f] = true
+		decl := helpFlagDeclRE.FindStringSubmatch(trimmed)
+		if len(decl) < 2 {
+			continue
+		}
+		for _, name := range helpFlagNameRE.FindAllString(decl[1], -1) {
+			if name == "-" || name == "--" {
+				continue
+			}
+			flags[name] = true
 		}
 	}
 	return flags
@@ -359,6 +396,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) RunResult {
 		rootName = "executor"
 	}
 	rootID = "executor:" + rootName
+	var emitMu sync.Mutex
 	emit := func(e event.Event) {
 		if req.OnEvent == nil {
 			return
@@ -369,6 +407,8 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) RunResult {
 		if e.RunID == "" {
 			e.RunID = req.RunID
 		}
+		emitMu.Lock()
+		defer emitMu.Unlock()
 		res.EventsEmitted++
 		req.OnEvent(e)
 	}
@@ -825,6 +865,33 @@ func (s *runStreamState) handleTool(env ocEnvelope, ts time.Time) {
 		eventTime = s.now(st.Time.End)
 	}
 	failed := strings.EqualFold(st.Status, "error") || st.Error != ""
+	terminal := st.Status == "" || failed ||
+		strings.EqualFold(st.Status, "completed") || strings.EqualFold(st.Status, "done") ||
+		strings.EqualFold(st.Status, "success")
+	if !terminal {
+		// OpenCode may emit pending/running updates before the terminal tool
+		// state. Emit a distinct start event (never the terminal dedup ID) so a
+		// later completed/error update with output is not dropped.
+		startStatus := sanitizeToken(st.Status)
+		if startStatus == "" {
+			startStatus = "started"
+		}
+		s.emitNormalized(event.Event{
+			ID:      "oc:tool_started:" + callID + ":" + startStatus,
+			Time:    ts,
+			Type:    event.ToolStarted,
+			Source:  "executor",
+			AgentID: s.rootID,
+			Name:    tool,
+			Status:  startStatus,
+			Text:    "tool started: " + tool,
+			Data: map[string]any{
+				"tool": tool, "input": inputSummary, "title": redact.SanitizeLine(st.Title),
+			},
+			Reported: true,
+		})
+		return
+	}
 	evType := event.ToolCompleted
 	status := "completed"
 	if failed {

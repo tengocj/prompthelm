@@ -1,0 +1,261 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/prompthelm/prompthelm/internal/app"
+	"github.com/prompthelm/prompthelm/internal/brief"
+	"github.com/prompthelm/prompthelm/internal/state"
+	"github.com/prompthelm/prompthelm/internal/storage"
+)
+
+func setupEnv(t *testing.T) (cfgDir, dataDir, ws string) {
+	t.Helper()
+	root := t.TempDir()
+	cfgDir = filepath.Join(root, "cfg")
+	dataDir = filepath.Join(root, "data")
+	ws = filepath.Join(root, "ws")
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\n"), 0o600)
+	t.Setenv("PROMPTHELM_CONFIG_DIR", cfgDir)
+	t.Setenv("PROMPTHELM_DATA_DIR", dataDir)
+	// Keep PATH empty by default so tests are offline and deterministic.
+	t.Setenv("PATH", filepath.Join(root, "bin"))
+	os.MkdirAll(filepath.Join(root, "bin"), 0o755)
+	return cfgDir, dataDir, ws
+}
+
+func invoke(args ...string) (int, string, string) {
+	var out, err bytes.Buffer
+	code := run(args, &out, &err)
+	return code, out.String(), err.String()
+}
+
+func TestVersionHelpAndUnknownCommand(t *testing.T) {
+	setupEnv(t)
+	for _, flag := range []string{"version", "--version", "-v"} {
+		code, out, _ := invoke(flag)
+		if code != 0 || !strings.HasPrefix(out, "prompthelm 0.1.0") || !strings.Contains(out, "darwin") && !strings.Contains(out, "linux") {
+			t.Fatalf("%s code=%d out=%q", flag, code, out)
+		}
+	}
+	code, out, _ := invoke("help")
+	if code != 0 || !strings.Contains(out, "USAGE") || !strings.Contains(out, "No telemetry") || !strings.Contains(out, "PLANNERS") {
+		t.Fatalf("help code=%d out=%q", code, out)
+	}
+	for _, flag := range []string{"--help", "-h"} {
+		if code, out, _ := invoke(flag); code != 0 || !strings.Contains(out, "USAGE") {
+			t.Fatalf("%s code=%d out=%q", flag, code, out)
+		}
+	}
+	code, _, errOut := invoke("bogus")
+	if code != 2 || !strings.Contains(errOut, "unknown command") {
+		t.Fatalf("unknown code=%d err=%q", code, errOut)
+	}
+}
+
+func TestDoctorOfflineJSONAndText(t *testing.T) {
+	_, _, ws := setupEnv(t)
+	code, out, errOut := invoke("doctor", "--json", "--dir", ws)
+	if code != 0 || errOut != "" {
+		t.Fatalf("doctor code=%d out=%q err=%q", code, out, errOut)
+	}
+	var rep app.DoctorReport
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("doctor json: %v\n%s", err, out)
+	}
+	if !rep.SettingsOK || rep.OpenCode.Installed || !rep.Planners["demo"].Installed {
+		t.Fatalf("doctor report unexpected: %+v", rep)
+	}
+	code, text, _ := invoke("doctor", "--dir", ws)
+	if code != 0 || !strings.Contains(text, "PromptHelm doctor") || !strings.Contains(text, "demo") {
+		t.Fatalf("doctor text code=%d:\n%s", code, text)
+	}
+}
+
+func TestDemoNoninteractiveOffline(t *testing.T) {
+	setupEnv(t)
+	code, out, errOut := invoke("demo")
+	if code != 0 || errOut != "" {
+		t.Fatalf("demo code=%d out=%q err=%q", code, out, errOut)
+	}
+	for _, want := range []string{"offline demo", "Planner asks 2", "Editable execution brief", "Approval gate", "synthetic", "prompthelm demo --interactive"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("demo output missing %q", want)
+		}
+	}
+}
+
+func TestSettingsCLIRoundTripAndProjectTrust(t *testing.T) {
+	cfgDir, _, ws := setupEnv(t)
+	code, out, _ := invoke("settings", "path")
+	if code != 0 || !strings.Contains(out, filepath.Join(cfgDir, "config.json")) {
+		t.Fatalf("settings path code=%d out=%q", code, out)
+	}
+	code, out, errOut := invoke("settings", "set", "executor_model", "openrouter/anthropic/claude-sonnet-4#high")
+	if code != 0 || !strings.Contains(out, "saved executor_model") || errOut != "" {
+		t.Fatalf("set model code=%d out=%q err=%q", code, out, errOut)
+	}
+	code, out, _ = invoke("settings", "get", "executor_model")
+	if code != 0 || strings.TrimSpace(out) != "openrouter/anthropic/claude-sonnet-4#high" {
+		t.Fatalf("get model code=%d out=%q", code, out)
+	}
+	if code, _, _ := invoke("settings", "set", "auto_commit", "true"); code != 0 {
+		t.Fatal("set auto_commit failed")
+	}
+	code, out, _ = invoke("settings", "get", "auto_commit")
+	if code != 0 || strings.TrimSpace(out) != "true" {
+		t.Fatalf("auto_commit=%q", out)
+	}
+	// Invalid value rejected and existing file preserved.
+	if code, _, errOut := invoke("settings", "set", "permissions", "yolo"); code != 1 || !strings.Contains(errOut, "permissions") {
+		t.Fatalf("invalid set code=%d err=%q", code, errOut)
+	}
+	code, out, _ = invoke("settings", "list", "--json", "--dir", ws)
+	if code != 0 {
+		t.Fatalf("list code=%d out=%q", code, out)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(out), &parsed); err != nil || parsed["settings"] == nil {
+		t.Fatalf("list json: %v\n%s", err, out)
+	}
+	// Project override requires trust first.
+	code, _, errOut = invoke("settings", "set", "auto_commit", "false", "--project", "--dir", ws)
+	if code != 1 || !strings.Contains(errOut, "trust") {
+		t.Fatalf("untrusted project set code=%d err=%q", code, errOut)
+	}
+	if code, out, errOut := invoke("settings", "trust", "--dir", ws); code != 0 || !strings.Contains(out, "trusted") {
+		t.Fatalf("trust code=%d out=%q err=%q", code, out, errOut)
+	}
+	if code, out, errOut := invoke("settings", "set", "auto_commit", "false", "--project", "--dir", ws); code != 0 || !strings.Contains(out, "repository override") {
+		t.Fatalf("project set code=%d out=%q err=%q", code, out, errOut)
+	}
+	if _, err := os.Stat(filepath.Join(ws, ".prompthelm", "config.json")); err != nil {
+		t.Fatalf("project file missing: %v", err)
+	}
+	code, out, _ = invoke("settings", "get", "auto_commit", "--project", "--dir", ws)
+	if code != 0 || strings.TrimSpace(out) != "false" {
+		t.Fatalf("project get auto_commit=%q code=%d", out, code)
+	}
+	if code, out, _ := invoke("settings", "untrust", "--dir", ws); code != 0 || !strings.Contains(out, "untrusted") {
+		t.Fatalf("untrust code=%d out=%q", code, out)
+	}
+	// Unknown key errors cleanly.
+	if code, _, errOut := invoke("settings", "get", "nope"); code != 1 || !strings.Contains(errOut, "unknown setting") {
+		t.Fatalf("unknown key code=%d err=%q", code, errOut)
+	}
+}
+
+func TestRunsListShowCLI(t *testing.T) {
+	_, dataDir, ws := setupEnv(t)
+	store := storage.NewStore(dataDir)
+	now := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	r := state.NewRun(storage.NewRunID(now), now)
+	r.Workspace = ws
+	r.Status = state.StatusCompleted
+	r.ExecutorModel = "openrouter/x/y"
+	r.Brief = &brief.Brief{Title: "CLI run", Objective: "Do CLI things"}
+	r.Prompt = "prompt text"
+	if err := store.SaveRun(r, 1000, nil); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := invoke("runs")
+	if code != 0 || !strings.Contains(out, r.ID) || !strings.Contains(out, "completed") {
+		t.Fatalf("runs list code=%d out=%q err=%q", code, out, errOut)
+	}
+	code, out, _ = invoke("runs", "list", "--json")
+	var runs []*state.Run
+	if code != 0 || json.Unmarshal([]byte(out), &runs) != nil || len(runs) != 1 {
+		t.Fatalf("runs json code=%d out=%q", code, out)
+	}
+	code, out, _ = invoke("runs", "show", r.ID)
+	if code != 0 || !strings.Contains(out, "usage: unknown") || !strings.Contains(out, "Do CLI things") {
+		t.Fatalf("runs show code=%d out=%q", code, out)
+	}
+	code, out, _ = invoke("runs", "show", r.ID, "--json")
+	if code != 0 || !strings.Contains(out, `"id"`) {
+		t.Fatalf("runs show json code=%d out=%q", code, out)
+	}
+	if code, _, errOut := invoke("runs", "show", "../bad"); code != 1 || !strings.Contains(errOut, "✕") {
+		t.Fatalf("bad run id code=%d err=%q", code, errOut)
+	}
+}
+
+func writeFakeOpenCode(t *testing.T) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "opencode")
+	script := `#!/bin/sh
+if [ "$1" = "models" ]; then
+  printf 'openai/gpt-5\nopenrouter/anthropic/claude-sonnet-4#high\n'
+  exit 0
+fi
+if [ "$1" = "debug" ]; then
+  echo '[{"id":"build","name":"Build","description":"primary builder","mode":"primary"}]'
+  exit 0
+fi
+if [ "$1" = "--version" ]; then echo "fake 1.0"; exit 0; fi
+if [ "$1" = "run" ] && [ "$2" = "--help" ]; then echo "Usage: opencode run"; echo "  --format <fmt>"; echo "  --model"; echo "  --agent"; echo "  --session"; echo "  --auto"; exit 0; fi
+exit 0
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+func TestModelsAgentsAndConnectWithFakeOpenCode(t *testing.T) {
+	setupEnv(t)
+	bin := writeFakeOpenCode(t)
+	t.Setenv("PATH", filepath.Dir(bin))
+	code, out, errOut := invoke("models")
+	if code != 0 || !strings.Contains(out, "openrouter/anthropic/claude-sonnet-4#high") || errOut != "" {
+		t.Fatalf("models code=%d out=%q err=%q", code, out, errOut)
+	}
+	code, out, _ = invoke("models", "anthropic")
+	if code != 0 || strings.TrimSpace(out) != "openrouter/anthropic/claude-sonnet-4#high" {
+		t.Fatalf("models filter code=%d out=%q", code, out)
+	}
+	code, out, _ = invoke("models", "--json")
+	var mods []map[string]any
+	if code != 0 || json.Unmarshal([]byte(out), &mods) != nil || len(mods) != 2 {
+		t.Fatalf("models json code=%d out=%q", code, out)
+	}
+	code, out, _ = invoke("agents")
+	if code != 0 || !strings.Contains(out, "build") || !strings.Contains(out, "primary builder") {
+		t.Fatalf("agents code=%d out=%q", code, out)
+	}
+	code, out, _ = invoke("agents", "--json")
+	if code != 0 || !strings.Contains(out, `"id": "build"`) {
+		t.Fatalf("agents json code=%d out=%q", code, out)
+	}
+	code, out, _ = invoke("connect", "demo")
+	if code != 0 || !strings.Contains(out, "demo") || !strings.Contains(out, "OpenCode installed") || !strings.Contains(out, "Only one planner is required") {
+		t.Fatalf("connect demo code=%d out=%q", code, out)
+	}
+	code, out, _ = invoke("connect", "demo", "--login")
+	if code != 0 || !strings.Contains(out, "needs no login") {
+		t.Fatalf("connect login demo code=%d out=%q", code, out)
+	}
+	if code, _, errOut := invoke("connect", "bogus"); code != 2 || !strings.Contains(errOut, "unknown planner") {
+		t.Fatalf("connect bogus code=%d err=%q", code, errOut)
+	}
+}
+
+func TestModelsCLIReportsMissingOpenCode(t *testing.T) {
+	setupEnv(t)
+	code, _, errOut := invoke("models")
+	if code != 1 || !strings.Contains(errOut, "opencode") {
+		t.Fatalf("models missing code=%d err=%q", code, errOut)
+	}
+	if code, _, errOut := invoke("agents"); code != 1 || !strings.Contains(errOut, "opencode") {
+		t.Fatalf("agents missing code=%d err=%q", code, errOut)
+	}
+}

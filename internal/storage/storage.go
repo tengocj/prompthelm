@@ -14,7 +14,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/prompthelm/prompthelm/internal/brief"
 	"github.com/prompthelm/prompthelm/internal/event"
+	"github.com/prompthelm/prompthelm/internal/redact"
 	"github.com/prompthelm/prompthelm/internal/state"
 )
 
@@ -117,6 +119,114 @@ func NewRunID(now time.Time) string {
 	return fmt.Sprintf("r-%s-%s", now.UTC().Format("20060102-150405"), hex.EncodeToString(b))
 }
 
+func validRunID(id string) bool {
+	return id != "" && !strings.ContainsAny(id, `/\`) && !strings.Contains(id, "..")
+}
+
+func cleanMap(in map[string]any) map[string]any {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		switch x := v.(type) {
+		case string:
+			out[k] = redact.Clean(x)
+		case []any:
+			arr := make([]any, len(x))
+			for i, item := range x {
+				if str, ok := item.(string); ok {
+					arr[i] = redact.Clean(str)
+				} else {
+					arr[i] = item
+				}
+			}
+			out[k] = arr
+		case map[string]any:
+			out[k] = cleanMap(x)
+		default:
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func cleanBrief(b *brief.Brief) *brief.Brief {
+	if b == nil {
+		return nil
+	}
+	c := b.Clone()
+	c.Title = redact.SanitizeLine(c.Title)
+	c.Objective = redact.Clean(c.Objective)
+	for _, list := range []*[]string{&c.Scope, &c.OutOfScope, &c.Constraints, &c.Steps, &c.AcceptanceCriteria, &c.Tests, &c.Assumptions} {
+		for i := range *list {
+			(*list)[i] = redact.Clean((*list)[i])
+		}
+	}
+	c.CommitPolicy = redact.Clean(c.CommitPolicy)
+	return &c
+}
+
+// sanitizeRunCopy returns a deep copy with secrets redacted and control
+// sequences escaped for safe persistence and later CLI display.
+func sanitizeRunCopy(r *state.Run) *state.Run {
+	cp := *r
+	cp.Seen = nil
+	cp.Task = redact.Clean(cp.Task)
+	cp.Prompt = redact.Clean(cp.Prompt)
+	cp.Error = redact.SanitizeLine(cp.Error)
+	cp.StderrTail = redact.Clean(cp.StderrTail)
+	cp.Brief = cleanBrief(cp.Brief)
+	if cp.Preexisting != nil {
+		cp.Preexisting = append([]string(nil), cp.Preexisting...)
+		for i := range cp.Preexisting {
+			cp.Preexisting[i] = redact.SanitizeLine(cp.Preexisting[i])
+		}
+	}
+	cp.Events = make([]event.Event, len(r.Events))
+	for i, e := range r.Events {
+		e.Name = redact.SanitizeLine(e.Name)
+		e.Status = redact.SanitizeLine(e.Status)
+		e.Text = redact.Clean(e.Text)
+		e.Data = cleanMap(e.Data)
+		cp.Events[i] = e
+	}
+	if r.Agents != nil {
+		cp.Agents = make(map[string]*state.Agent, len(r.Agents))
+		for id, a := range r.Agents {
+			if a == nil {
+				continue
+			}
+			ac := *a
+			ac.Name = redact.SanitizeLine(ac.Name)
+			ac.Task = redact.Clean(ac.Task)
+			ac.LastTool = redact.SanitizeLine(ac.LastTool)
+			ac.Error = redact.SanitizeLine(ac.Error)
+			cp.Agents[id] = &ac
+		}
+	}
+	cp.Tests = make([]state.TestResult, len(r.Tests))
+	for i, t := range r.Tests {
+		t.Name = redact.SanitizeLine(t.Name)
+		t.Status = redact.SanitizeLine(t.Status)
+		t.Detail = redact.Clean(t.Detail)
+		cp.Tests[i] = t
+	}
+	cp.Commits = make([]state.Commit, len(r.Commits))
+	for i, c := range r.Commits {
+		c.Hash = redact.SanitizeLine(c.Hash)
+		c.Subject = redact.SanitizeLine(c.Subject)
+		cp.Commits[i] = c
+	}
+	cp.ChangedFiles = make([]state.FileChange, len(r.ChangedFiles))
+	for i, f := range r.ChangedFiles {
+		f.Path = redact.SanitizeLine(f.Path)
+		f.Status = redact.SanitizeLine(f.Status)
+		cp.ChangedFiles[i] = f
+	}
+	return &cp
+}
+
 // SaveRun writes a run journal atomically with 0600 permissions, bounded to
 // maxEvents stored events. If transcript is non-nil it is persisted separately
 // (transcript persistence is opt-in).
@@ -124,12 +234,14 @@ func (s *Store) SaveRun(r *state.Run, maxEvents int, transcript []byte) error {
 	if r == nil || r.ID == "" {
 		return errors.New("run has no id")
 	}
+	if !validRunID(r.ID) {
+		return errors.New("invalid run id")
+	}
 	if maxEvents > 0 && len(r.Events) > maxEvents {
 		r.Events = append([]event.Event(nil), r.Events[len(r.Events)-maxEvents:]...)
 	}
-	cp := *r
-	cp.Seen = nil
-	data, err := json.MarshalIndent(&cp, "", "  ")
+	cp := sanitizeRunCopy(r)
+	data, err := json.MarshalIndent(cp, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -152,7 +264,7 @@ func (s *Store) SaveRun(r *state.Run, maxEvents int, transcript []byte) error {
 
 // LoadRun reads and validates a run journal.
 func (s *Store) LoadRun(id string) (*state.Run, error) {
-	if strings.ContainsAny(id, `/\`) || strings.Contains(id, "..") {
+	if !validRunID(id) {
 		return nil, errors.New("invalid run id")
 	}
 	data, err := os.ReadFile(filepath.Join(s.runsDir(), id+".json"))
@@ -167,7 +279,9 @@ func (s *Store) LoadRun(id string) (*state.Run, error) {
 		r.ID = id
 	}
 	r.PrepareLoaded()
-	return &r, nil
+	// Sanitize on load too so journals written by older versions are still
+	// redacted and control-safe at every CLI/TUI display boundary.
+	return sanitizeRunCopy(&r), nil
 }
 
 // ListRuns returns runs newest first, tolerating corrupt older journals.
@@ -240,6 +354,9 @@ func (s *Store) Prune(ret Retention) error {
 			if fi, err := os.Stat(filepath.Join(s.runsDir(), r.ID+".json")); err == nil {
 				sum += fi.Size()
 			}
+			if fi, err := os.Stat(filepath.Join(s.transcriptsDir(), r.ID+".json")); err == nil {
+				sum += fi.Size()
+			}
 		}
 		return sum
 	}
@@ -253,12 +370,30 @@ func (s *Store) Prune(ret Retention) error {
 		_ = os.Remove(filepath.Join(s.runsDir(), id+".json"))
 		_ = os.Remove(filepath.Join(s.transcriptsDir(), id+".json"))
 	}
+	// Remove orphan transcripts whose run journal no longer exists.
+	keep := map[string]bool{}
+	for _, r := range runs {
+		if !remove[r.ID] {
+			keep[r.ID] = true
+		}
+	}
+	if entries, err := os.ReadDir(s.transcriptsDir()); err == nil {
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+				continue
+			}
+			id := strings.TrimSuffix(ent.Name(), ".json")
+			if !keep[id] {
+				_ = os.Remove(filepath.Join(s.transcriptsDir(), ent.Name()))
+			}
+		}
+	}
 	return nil
 }
 
 // LoadTranscript returns a saved transcript if present.
 func (s *Store) LoadTranscript(id string) ([]byte, error) {
-	if strings.ContainsAny(id, `/\`) || strings.Contains(id, "..") {
+	if !validRunID(id) {
 		return nil, errors.New("invalid run id")
 	}
 	return os.ReadFile(filepath.Join(s.transcriptsDir(), id+".json"))

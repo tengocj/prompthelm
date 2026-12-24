@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/prompthelm/prompthelm/internal/buildinfo"
@@ -69,20 +70,59 @@ func Doctor(ctx context.Context, paths storage.Paths, workspace string) DoctorRe
 		rep.ProjectFile = true
 		rep.ProjectTrust = global.IsTrusted(workspace)
 	}
-	cctx, cancel := context.WithTimeout(ctx, 12*time.Second)
-	defer cancel()
-	rep.Planners["codex"] = planner.NewCodex().Probe(cctx)
-	rep.Planners["claude"] = planner.NewClaude().Probe(cctx)
-	rep.Planners[planner.DemoName] = planner.NewDemo().Probe(cctx)
-	rep.OpenCode = executor.Probe(cctx)
-	rep.Git = git.Observe(cctx, workspace)
-	if models, err := executor.DiscoverModels(cctx); err != nil {
-		rep.ModelsErr = err.Error()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rep.Git = git.Observe(ctx, workspace)
+	// Probe each external capability with its own bounded timeout in parallel
+	// so one slow CLI cannot cause later probes to be falsely reported as failed.
+	const doctorProbeTimeout = 12 * time.Second
+	var codexCaps, claudeCaps, demoCaps planner.Capabilities
+	var openCode executor.Capabilities
+	var models []executor.Model
+	var modelsErr error
+	var agents []executor.AgentInfo
+	var agentsErr error
+	var wg sync.WaitGroup
+	runProbe := func(fn func(context.Context)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cctx, cancel := context.WithTimeout(ctx, doctorProbeTimeout)
+			defer cancel()
+			fn(cctx)
+		}()
+	}
+	runProbe(func(c context.Context) { codexCaps = planner.NewCodex().Probe(c) })
+	runProbe(func(c context.Context) { claudeCaps = planner.NewClaude().Probe(c) })
+	runProbe(func(c context.Context) { demoCaps = planner.NewDemo().Probe(c) })
+	runProbe(func(c context.Context) { openCode = executor.Probe(c) })
+	runProbe(func(c context.Context) {
+		if m, err := executor.DiscoverModels(c); err != nil {
+			modelsErr = err
+		} else {
+			models = m
+		}
+	})
+	runProbe(func(c context.Context) {
+		if a, err := executor.DiscoverAgents(c); err != nil {
+			agentsErr = err
+		} else {
+			agents = a
+		}
+	})
+	wg.Wait()
+	rep.Planners["codex"] = codexCaps
+	rep.Planners["claude"] = claudeCaps
+	rep.Planners[planner.DemoName] = demoCaps
+	rep.OpenCode = openCode
+	if modelsErr != nil {
+		rep.ModelsErr = modelsErr.Error()
 	} else {
 		rep.Models = models
 	}
-	if agents, err := executor.DiscoverAgents(cctx); err != nil {
-		rep.AgentsErr = err.Error()
+	if agentsErr != nil {
+		rep.AgentsErr = agentsErr.Error()
 	} else {
 		rep.Agents = agents
 	}
@@ -247,7 +287,7 @@ func DemoScript(ctx context.Context, w io.Writer) error {
 	}
 	fmt.Fprintf(w, "7. Run result: completed=%v (synthetic); session=%s\n", res.Completed, res.SessionID)
 	fmt.Fprintln(w, "8. Evidence is labelled: test results are reported by the agent; demo commits/files are synthetic, not Git-verified.")
-	fmt.Fprintln(w, "9. Launch the interactive guided demo with: prompthelm demo")
+	fmt.Fprintln(w, "9. Launch the interactive guided demo with: prompthelm demo --interactive")
 	return nil
 }
 

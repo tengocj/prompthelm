@@ -261,3 +261,11 @@ exit 0
 		t.Errorf("claude LoginCommand = (%q, %v, %v)", p, args, ok)
 	}
 }
+
+func TestDemoPlannerNilContext(t *testing.T) {
+	adapter := NewDemo()
+	resp, err := adapter.Plan(nil, Request{Task: "Add a safe divide helper"})
+	if err != nil || len(resp.Reply.Questions) == 0 {
+		t.Fatalf("nil context demo plan: %+v err=%v", resp, err)
+	}
+}
