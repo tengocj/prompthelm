@@ -42,6 +42,7 @@ const (
 	ModeModels     Mode = "models"
 	ModeAgents     Mode = "agents"
 	ModeAgentDrill Mode = "agent-drill"
+	ModeRunSearch  Mode = "run-search"
 	ModeSettings   Mode = "settings"
 	ModeSetEdit    Mode = "settings-edit"
 	ModeRuns       Mode = "runs"
@@ -195,9 +196,13 @@ type Model struct {
 	activityFocus  int // 0 agents, 1 timeline
 	timelineScroll int
 	eventFilter    string
+	eventQuery     string
+	searchBuf      string
+	searchReturn   Mode
 	drillAgentIdx  int
 	drillScroll    int
 	drillFilter    string
+	drillQuery     string
 
 	// discovery pickers
 	models         []executor.Model
@@ -285,6 +290,7 @@ func New(opt Options) *Model {
 	if opt.Version != "" {
 		// buildinfo version is printed by the CLI; kept for tests if needed.
 	}
+	InitBackgroundDetection()
 	m.st = m.stylesForTheme(svc.Settings.Display.Theme)
 	m.composer = NewComposer("Describe the task, or type / for commands…")
 	m.answer = NewComposer("Answer the planner's questions…")
@@ -623,12 +629,15 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	typing := m.mode == ModeHome || m.mode == ModeQuestions || m.mode == ModeBriefEdit ||
 		m.mode == ModeRevise || m.mode == ModeContext || m.mode == ModeSetEdit ||
 		m.mode == ModeWorkspace || m.mode == ModePalette || m.mode == ModeModels ||
-		m.mode == ModeAgents || m.mode == ModeOnboarding || m.mode == ModeConnect
+		m.mode == ModeAgents || m.mode == ModeOnboarding || m.mode == ModeConnect ||
+		m.mode == ModeRunSearch
 	if !typing && key == m.svc.Settings.Keys.Palette {
 		m.openPalette()
 		return m, nil
 	}
-	if !typing && key == "/" {
+	// "/" opens slash-palette completion everywhere except run activity,
+	// where it opens the observed-timeline search.
+	if !typing && key == "/" && m.mode != ModeRunning && m.mode != ModeAgentDrill {
 		m.openPalette()
 		m.paletteFilter = "/"
 		return m, nil
@@ -673,6 +682,8 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.updateAgents(msg)
 	case ModeAgentDrill:
 		return m.updateAgentDrill(msg)
+	case ModeRunSearch:
+		return m.updateRunSearch(msg)
 	case ModeSettings:
 		return m.updateSettings(msg)
 	case ModeSetEdit:
@@ -740,6 +751,8 @@ func (m *Model) modeLabel() string {
 		return "agent picker"
 	case ModeAgentDrill:
 		return "agents"
+	case ModeRunSearch:
+		return "search"
 	case ModeSettings:
 		return "settings"
 	case ModeSetEdit:
@@ -875,6 +888,8 @@ func (m *Model) View() string {
 		return m.viewAgents()
 	case ModeAgentDrill:
 		return m.viewAgentDrill()
+	case ModeRunSearch:
+		return m.viewRunSearch()
 	case ModeSettings:
 		return m.viewSettings()
 	case ModeSetEdit:

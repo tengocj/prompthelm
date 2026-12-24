@@ -53,6 +53,33 @@ type ptySession struct {
 }
 
 func startPTYSession(t *testing.T, cols, rows uint16) *ptySession {
+	return startPTYSessionEnv(t, cols, rows, nil)
+}
+
+// ptyBaseEnv returns the current environment with terminal-autodetection
+// variables removed so PTY tests exercise the same startup path as a plain
+// terminal that never answers OSC background queries. Extra entries override
+// or add to the result.
+func ptyBaseEnv(extra []string) []string {
+	drop := map[string]bool{
+		"CI": true, "NO_COLOR": true, "COLORFGBG": true,
+		"PROMPTHELM_DARK_BACKGROUND": true, "TERM": true, "COLORTERM": true,
+	}
+	var env []string
+	for _, kv := range os.Environ() {
+		key := kv
+		if i := strings.IndexByte(kv, '='); i >= 0 {
+			key = kv[:i]
+		}
+		if !drop[key] {
+			env = append(env, kv)
+		}
+	}
+	env = append(env, "TERM=xterm-256color", "COLORTERM=truecolor")
+	return append(env, extra...)
+}
+
+func startPTYSessionEnv(t *testing.T, cols, rows uint16, extraEnv []string) *ptySession {
 	t.Helper()
 	bin := buildTestBinary(t)
 	ws := t.TempDir()
@@ -61,12 +88,11 @@ func startPTYSession(t *testing.T, cols, rows uint16) *ptySession {
 	}
 	root := t.TempDir()
 	cmd := exec.Command(bin, "--demo", "--dir", ws)
-	cmd.Env = append(os.Environ(),
-		"PROMPTHELM_CONFIG_DIR="+filepath.Join(root, "cfg"),
-		"PROMPTHELM_DATA_DIR="+filepath.Join(root, "data"),
-		"TERM=xterm-256color",
-		"COLORTERM=truecolor",
-	)
+	env := []string{
+		"PROMPTHELM_CONFIG_DIR=" + filepath.Join(root, "cfg"),
+		"PROMPTHELM_DATA_DIR=" + filepath.Join(root, "data"),
+	}
+	cmd.Env = ptyBaseEnv(append(env, extraEnv...))
 	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: rows, Cols: cols})
 	if err != nil {
 		t.Fatalf("pty start: %v", err)
@@ -200,5 +226,28 @@ func TestPTYQuitFromHomeRestoresTerminal(t *testing.T) {
 	out := s.output()
 	if !strings.Contains(out, "\x1b[?1049l") || !strings.Contains(out, "\x1b[?25h") {
 		t.Fatalf("terminal restore missing after quit; tail:\n%s", s.tail(1500))
+	}
+}
+
+// TestPTYStartupWithoutTerminalResponse guards the startup hang where
+// Bubble Tea's package initializer asked termenv for the terminal background
+// and waited five seconds for an OSC reply that a plain PTY never sends.
+func TestPTYStartupWithoutTerminalResponse(t *testing.T) {
+	if testing.Short() {
+		t.Skip("pty integration test")
+	}
+	start := time.Now()
+	s := startPTYSession(t, 80, 24)
+	s.waitFor("What should we build?", 2*time.Second)
+	if elapsed := time.Since(start); elapsed > 2500*time.Millisecond {
+		t.Fatalf("startup took %v; likely blocked on terminal background probe", elapsed)
+	}
+	out := s.output()
+	if strings.Contains(out, "\x1b]11;?") || strings.Contains(out, "\x1b[6n") {
+		t.Fatalf("startup emitted terminal status query:\n%s", s.tail(800))
+	}
+	s.send("\x03")
+	if code := s.waitExit(3 * time.Second); code != 0 {
+		t.Fatalf("exit code=%d", code)
 	}
 }

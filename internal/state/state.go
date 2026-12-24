@@ -53,7 +53,39 @@ type Agent struct {
 	Retries        int         `json:"retries,omitempty"`
 	ToolCalls      int         `json:"tool_calls,omitempty"`
 	LastTool       string      `json:"last_tool,omitempty"`
+	LastAction     string      `json:"last_action,omitempty"`
+	Blocker        string      `json:"blocker,omitempty"`
 	Error          string      `json:"error,omitempty"`
+}
+
+// ApprovalWait is one permission/approval request observed in a run. It is
+// tracked separately from active agents and background jobs so the operator can
+// distinguish an agent waiting for approval from one doing work.
+type ApprovalWait struct {
+	ID         string    `json:"id"`
+	AgentID    string    `json:"agent_id,omitempty"`
+	Status     string    `json:"status"` // waiting, replied, auto-rejected, denied, unresolved
+	Text       string    `json:"text,omitempty"`
+	Time       time.Time `json:"time"`
+	ResolvedAt time.Time `json:"resolved_at,omitempty"`
+}
+
+// AgentCounts is a single source of truth for the live Agent view header.
+// Counts are computed from the same agent set rendered in the tree so the two
+// never disagree.
+type AgentCounts struct {
+	Live     int `json:"live"`
+	Waiting  int `json:"waiting"`
+	Done     int `json:"done"`
+	Failed   int `json:"failed"`
+	Inactive int `json:"inactive"`
+	Total    int `json:"total"`
+}
+
+// AgentTreeNode is one agent placed in the observed parent/child forest.
+type AgentTreeNode struct {
+	Agent *Agent `json:"agent"`
+	Depth int    `json:"depth"`
 }
 
 // TestResult is a test outcome reported by an agent tool, never presented as
@@ -127,6 +159,7 @@ type Run struct {
 	Tests            []TestResult        `json:"tests,omitempty"`
 	Commits          []Commit            `json:"commits,omitempty"`
 	ChangedFiles     []FileChange        `json:"changed_files,omitempty"`
+	ApprovalWaits    []ApprovalWait      `json:"approval_waits,omitempty"`
 	PermissionDenied bool                `json:"permission_denied,omitempty"`
 	Incomplete       bool                `json:"incomplete,omitempty"`
 	Seen             map[string]struct{} `json:"-"`
@@ -186,8 +219,17 @@ func (r *Run) EnsureAgent(a Agent, now time.Time) *Agent {
 		if a.SessionID != "" {
 			existing.SessionID = a.SessionID
 		}
+		if a.LastAction != "" {
+			existing.LastAction = a.LastAction
+		}
+		if a.Blocker != "" {
+			existing.Blocker = a.Blocker
+		}
 		if existing.StartedAt.IsZero() && !a.StartedAt.IsZero() {
 			existing.StartedAt = a.StartedAt
+		}
+		if !a.LastActivityAt.IsZero() && a.LastActivityAt.After(existing.LastActivityAt) {
+			existing.LastActivityAt = a.LastActivityAt
 		}
 		return existing
 	}
@@ -253,6 +295,9 @@ func (r *Run) applySideEffects(e event.Event) {
 			role = s
 		}
 	}
+	// Touch the agent referenced by this event. Out-of-order events must not
+	// move LastActivityAt backwards; LastAction only reflects the newest
+	// observed meaningful action.
 	if e.AgentID != "" {
 		agent := r.EnsureAgent(Agent{
 			ID:        e.AgentID,
@@ -264,7 +309,11 @@ func (r *Run) applySideEffects(e event.Event) {
 			if agent.Role == "" && role != "" {
 				agent.Role = role
 			}
-			if !e.Time.IsZero() {
+			action := agentAction(e)
+			if action != "" && (agent.LastActivityAt.IsZero() || !e.Time.Before(agent.LastActivityAt) || agent.LastAction == "") {
+				agent.LastAction = action
+			}
+			if !e.Time.IsZero() && e.Time.After(agent.LastActivityAt) {
 				agent.LastActivityAt = e.Time
 			}
 			if e.Type == event.StepCompleted && e.Usage != nil {
@@ -300,17 +349,27 @@ func (r *Run) applySideEffects(e event.Event) {
 				if e.Text != "" && a.Task == "" {
 					a.Task = e.Text
 				}
-				a.Status = AgentActive
 				if a.Role == "background" || e.Status == "waiting" {
-					a.Status = AgentWaiting
-				}
-				if a.StartedAt.IsZero() {
-					a.StartedAt = e.Time
+					a.Blocker = "background job waiting"
 				}
 				if a.Role == "" {
 					a.Role = "agent"
 				}
-				a.LastActivityAt = e.Time
+				// A late AgentStarted event arriving after completion must not
+				// regress the terminal state of the agent.
+				terminal := a.Status == AgentDone || a.Status == AgentFailed || a.Status == AgentInactive || !a.EndedAt.IsZero()
+				if !terminal || e.Time.After(a.EndedAt) {
+					a.Status = AgentActive
+					if a.Role == "background" || e.Status == "waiting" {
+						a.Status = AgentWaiting
+					}
+				}
+				if a.StartedAt.IsZero() || (!e.Time.IsZero() && e.Time.Before(a.StartedAt)) {
+					a.StartedAt = e.Time
+				}
+				if e.Time.After(a.LastActivityAt) {
+					a.LastActivityAt = e.Time
+				}
 			}
 		}
 	case event.AgentCompleted, event.RunCompleted, event.RunFailed, event.RunCancelled:
@@ -331,10 +390,18 @@ func (r *Run) applySideEffects(e event.Event) {
 				case e.Type == event.AgentCompleted && e.Status == "background":
 					status = AgentInactive
 				}
-				a.Status = status
-				a.EndedAt = e.Time
-				a.LastActivityAt = e.Time
-				if msg := stringData(e.Data, "error"); msg != "" {
+				if a.EndedAt.IsZero() || !e.Time.Before(a.EndedAt) {
+					a.Status = status
+					a.EndedAt = e.Time
+					a.Blocker = ""
+				} else if status == AgentFailed && a.Status != AgentFailed {
+					// Preserve a recorded failure even if a newer event exists.
+					a.Status = AgentFailed
+				}
+				if e.Time.After(a.LastActivityAt) {
+					a.LastActivityAt = e.Time
+				}
+				if msg := stringData(e.Data, "error"); msg != "" && a.Error == "" {
 					a.Error = msg
 				}
 				if e.Type == event.AgentCompleted && e.Status == "failed" && e.Text != "" {
@@ -349,7 +416,10 @@ func (r *Run) applySideEffects(e event.Event) {
 					if a.EndedAt.IsZero() {
 						a.EndedAt = e.Time
 					}
-					a.LastActivityAt = e.Time
+					a.Blocker = ""
+					if e.Time.After(a.LastActivityAt) {
+						a.LastActivityAt = e.Time
+					}
 				}
 			}
 		}
@@ -373,13 +443,102 @@ func (r *Run) applySideEffects(e event.Event) {
 				if n, ok := dataInt(e.Data, "attempt"); ok && n > a.Attempts {
 					a.Attempts = n
 				}
-				a.LastActivityAt = e.Time
+				if e.Time.After(a.LastActivityAt) {
+					a.LastActivityAt = e.Time
+				}
 			}
 		}
 	case event.PermissionAsked:
-		if e.Status == "auto-rejected" || e.Status == "denied" {
+		status := "waiting"
+		if e.Status == "auto-rejected" || e.Status == "denied" || e.Status == "replied" {
+			status = e.Status
+		}
+		if status == "auto-rejected" || status == "denied" {
 			r.PermissionDenied = true
 		}
+		id := e.ID
+		if id == "" {
+			id = e.DedupKey()
+		}
+		// Out-of-order events: a reply may have arrived before the ask. If a
+		// previously recorded PermissionReplied names this request, resolve
+		// the wait immediately instead of leaving it pending forever.
+		if status == "waiting" {
+			for _, prev := range r.Events {
+				if prev.Type != event.PermissionReplied {
+					continue
+				}
+				rid, _ := dataString(prev.Data, "request_id")
+				if rid == "" {
+					rid, _ = dataString(prev.Data, "id")
+				}
+				if rid == id {
+					status = "replied"
+					break
+				}
+			}
+		}
+		wait := ApprovalWait{ID: id, AgentID: e.AgentID, Status: status, Text: e.Text, Time: e.Time}
+		if status != "waiting" {
+			wait.ResolvedAt = e.Time
+		}
+		updated := false
+		for i := range r.ApprovalWaits {
+			if r.ApprovalWaits[i].ID == id {
+				if r.ApprovalWaits[i].Status == "waiting" || status == "denied" || status == "auto-rejected" {
+					r.ApprovalWaits[i].Status = status
+					if wait.Text != "" {
+						r.ApprovalWaits[i].Text = wait.Text
+					}
+					if status != "waiting" {
+						r.ApprovalWaits[i].ResolvedAt = e.Time
+					}
+				}
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			r.ApprovalWaits = append(r.ApprovalWaits, wait)
+		}
+		if e.AgentID != "" {
+			if a, ok := r.Agents[e.AgentID]; ok {
+				if status == "waiting" {
+					a.Blocker = "waiting for approval"
+				} else {
+					a.Blocker = ""
+				}
+			}
+		}
+	case event.PermissionReplied:
+		rid, _ := dataString(e.Data, "request_id")
+		if rid == "" {
+			rid, _ = dataString(e.Data, "id")
+		}
+		matched := false
+		for i := len(r.ApprovalWaits) - 1; i >= 0; i-- {
+			w := &r.ApprovalWaits[i]
+			if w.Status != "waiting" {
+				continue
+			}
+			if (rid != "" && w.ID == rid) || (rid == "" && (w.AgentID == e.AgentID || e.AgentID == "")) {
+				w.Status = "replied"
+				w.ResolvedAt = e.Time
+				matched = true
+				if rid == "" {
+					break
+				}
+			}
+		}
+		if e.AgentID != "" {
+			if a, ok := r.Agents[e.AgentID]; ok && a.Role != "background" {
+				a.Blocker = ""
+				if a.Status == AgentWaiting && a.EndedAt.IsZero() {
+					a.Status = AgentActive
+				}
+			}
+		}
+		_ = matched
 	case event.TypeUsage:
 		if e.Usage != nil {
 			r.Usage.Merge(*e.Usage)
@@ -398,6 +557,71 @@ func (r *Run) applySideEffects(e event.Event) {
 			Reported: true,
 		})
 	}
+}
+
+// agentAction summarizes the most recent meaningful observed action for an
+// agent. It never invents reasoning or progress.
+func agentAction(e event.Event) string {
+	text := strings.TrimSpace(e.Text)
+	if text == "" {
+		text = strings.TrimSpace(e.Name)
+	}
+	switch e.Type {
+	case event.AgentStarted:
+		if text == "" {
+			return "started"
+		}
+		if !strings.HasPrefix(text, "background job waiting") {
+			return "started: " + text
+		}
+		return text
+	case event.ToolStarted, event.ToolCompleted, event.ToolFailed:
+		name := strings.TrimSpace(e.Name)
+		if name == "" {
+			name = "tool"
+		}
+		if text == "" || text == name {
+			return name
+		}
+		return text
+	case event.Text:
+		if text != "" {
+			return "reported: " + text
+		}
+	case event.Error:
+		if text != "" {
+			return "error: " + text
+		}
+	case event.Retry:
+		if text != "" {
+			return text
+		}
+	case event.PermissionAsked, event.PermissionReplied:
+		if text != "" {
+			return text
+		}
+	case event.AgentCompleted:
+		switch e.Status {
+		case "failed", "error":
+			if text != "" {
+				return "failed: " + text
+			}
+			return "failed"
+		case "inactive", "background":
+			return "inactive"
+		default:
+			if text != "" {
+				return "completed: " + text
+			}
+			return "completed"
+		}
+	case event.BackgroundWait:
+		if text != "" {
+			return text
+		}
+		return "waiting"
+	}
+	return ""
 }
 
 // Finish marks a run terminal and updates the root agent.
@@ -429,12 +653,24 @@ func (r *Run) Finish(status Status, now time.Time, errMsg string) {
 		}
 	}
 	for _, a := range r.Agents {
-		if a.Role == "background" && (a.Status == AgentWaiting || a.Status == AgentActive) {
+		if a.ID == r.RootAgentID {
+			continue
+		}
+		if a.Role == "background" || a.Status == AgentWaiting || a.Status == AgentActive {
+			// Any child or background job still marked live/waiting when the
+			// run ends is no longer live. Preserve done/failed observations.
 			a.Status = AgentInactive
 			if a.EndedAt.IsZero() {
 				a.EndedAt = now
 			}
+			a.Blocker = ""
 			a.LastActivityAt = now
+		}
+	}
+	for i := range r.ApprovalWaits {
+		if r.ApprovalWaits[i].Status == "waiting" {
+			r.ApprovalWaits[i].Status = "unresolved"
+			r.ApprovalWaits[i].ResolvedAt = now
 		}
 	}
 }
@@ -519,6 +755,134 @@ func (r *Run) ChildAgents(parentID string) []*Agent {
 		}
 	}
 	return out
+}
+
+// AgentTree returns all observed agents as a deterministic parent/child
+// forest. Missing parents, self-parenting, and cycles are tolerated: orphaned
+// or cyclic nodes are promoted to roots in stable order so every agent appears
+// exactly once.
+func (r *Run) AgentTree() []AgentTreeNode {
+	list := r.AgentList()
+	if len(list) == 0 {
+		return nil
+	}
+	idx := make(map[string]*Agent, len(list))
+	for _, a := range list {
+		idx[a.ID] = a
+	}
+	children := make(map[string][]*Agent, len(list))
+	rootCandidates := make([]*Agent, 0, len(list))
+	for _, a := range list {
+		parent := a.ParentID
+		if parent == "" || parent == a.ID {
+			rootCandidates = append(rootCandidates, a)
+			continue
+		}
+		if _, ok := idx[parent]; !ok {
+			// Missing parent: surface the agent at the top level rather than
+			// dropping it from the tree.
+			rootCandidates = append(rootCandidates, a)
+			continue
+		}
+		children[parent] = append(children[parent], a)
+	}
+	// Put the run's root agent first when present, then stable AgentList order.
+	orderedRoots := make([]*Agent, 0, len(list))
+	if root := idx[r.RootAgentID]; root != nil {
+		orderedRoots = append(orderedRoots, root)
+	}
+	for _, a := range rootCandidates {
+		if a.ID == r.RootAgentID {
+			continue
+		}
+		orderedRoots = append(orderedRoots, a)
+	}
+	visited := make(map[string]bool, len(list))
+	var out []AgentTreeNode
+	var walk func(a *Agent, depth int)
+	walk = func(a *Agent, depth int) {
+		if a == nil || visited[a.ID] {
+			return
+		}
+		visited[a.ID] = true
+		out = append(out, AgentTreeNode{Agent: a, Depth: depth})
+		for _, child := range children[a.ID] {
+			walk(child, depth+1)
+		}
+	}
+	for _, root := range orderedRoots {
+		walk(root, 0)
+	}
+	// Any remaining nodes participate in a parent cycle (no path from a root).
+	// Promote each unvisited node deterministically.
+	for _, a := range list {
+		if !visited[a.ID] {
+			walk(a, 0)
+		}
+	}
+	return out
+}
+
+// AgentCounts summarizes agent statuses from the same set rendered in the
+// tree. Live/waiting/done/failed are mutually exclusive.
+func (r *Run) AgentCounts() AgentCounts {
+	c := AgentCounts{Total: len(r.Agents)}
+	for _, a := range r.Agents {
+		switch a.Status {
+		case AgentActive:
+			c.Live++
+		case AgentWaiting:
+			c.Waiting++
+		case AgentDone:
+			c.Done++
+		case AgentFailed:
+			c.Failed++
+		default:
+			c.Inactive++
+		}
+	}
+	return c
+}
+
+// OpenApprovalWaits returns approval waits that are still waiting for a reply.
+func (r *Run) OpenApprovalWaits() []ApprovalWait {
+	var out []ApprovalWait
+	for _, w := range r.ApprovalWaits {
+		if w.Status == "waiting" {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// BlockerFor returns a human-readable blocker for an agent, or "" when the
+// agent is not blocked. It only uses observed state (never guesses progress).
+func (r *Run) BlockerFor(agentID string) string {
+	a := r.Agents[agentID]
+	for _, w := range r.ApprovalWaits {
+		if w.Status == "waiting" && (w.AgentID == agentID || (w.AgentID == "" && a != nil && a.Status == AgentWaiting)) {
+			return "waiting for approval"
+		}
+	}
+	if a == nil {
+		return ""
+	}
+	if a.Blocker != "" {
+		return a.Blocker
+	}
+	if a.Role == "background" && a.Status == AgentWaiting {
+		return "background job waiting"
+	}
+	if a.Status == AgentWaiting {
+		return "waiting"
+	}
+	if a.Status == AgentFailed {
+		if a.Error != "" {
+			return a.Error
+		}
+		return "failed"
+	}
+	return ""
 }
 
 // FilterEvents returns events matching agentID (empty means all) and kind

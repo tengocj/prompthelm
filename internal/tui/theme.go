@@ -4,7 +4,16 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+
+	"github.com/prompthelm/prompthelm/internal/termbg"
 )
+
+// InitBackgroundDetection pins lipgloss's dark/light background decision so
+// AdaptiveColor rendering never blocks waiting for an OSC 11 terminal reply.
+// See internal/termbg for details. Call this before rendering adaptive styles.
+func InitBackgroundDetection() bool {
+	return termbg.Apply()
+}
 
 // ThemeName identifies one of the built-in PromptHelm color themes.
 type ThemeName string

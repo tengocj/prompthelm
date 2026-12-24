@@ -9,6 +9,11 @@ import (
 
 // DemoRun emits a scripted, clearly synthetic event stream for the offline
 // guided demo. It never spawns a process, calls a model, or touches Git.
+//
+// The script deliberately exercises the full live Agents surface: concurrent
+// child agents delegated by the root, a background job, an approval wait that
+// later resolves, a failing first test pass, and a successful recovery pass.
+// Every label and payload is marked synthetic.
 func DemoRun(ctx context.Context, req RunRequest) RunResult {
 	if ctx == nil {
 		ctx = context.Background()
@@ -28,7 +33,7 @@ func DemoRun(ctx context.Context, req RunRequest) RunResult {
 		select {
 		case <-ctx.Done():
 			return false
-		case <-time.After(140 * time.Millisecond):
+		case <-time.After(110 * time.Millisecond):
 			return true
 		}
 	}
@@ -50,57 +55,85 @@ func DemoRun(ctx context.Context, req RunRequest) RunResult {
 		res.EventsEmitted++
 		req.OnEvent(e)
 	}
-	if !sleep() {
+	cancelled := func() RunResult {
 		res.Cancelled = true
 		res.Completed = false
 		res.ExitCode = -1
 		res.Error = "cancelled"
 		res.EndedAt = time.Now().UTC()
+		res.Duration = res.EndedAt.Sub(res.StartedAt)
 		return res
 	}
-	emit(event.Event{Type: event.AgentStarted, AgentID: rootID, Name: rootName, Status: "active", Text: "demo: execute the approved brief", Data: map[string]any{"role": "executor"}})
+	if !sleep() {
+		return cancelled()
+	}
+	emit(event.Event{Type: event.AgentStarted, AgentID: rootID, Name: rootName, Status: "active", Text: "demo: execute the approved brief", Data: map[string]any{"role": "executor", "synthetic": true}})
 	emit(event.Event{Type: event.StepStarted, AgentID: rootID, Name: "step", Status: "started", Text: "step 1 started (demo)"})
-	emit(event.Event{Type: event.Text, AgentID: rootID, Name: "assistant", Status: "stream", Text: "Demo: reading src/calc.go and planning a focused change."})
+	emit(event.Event{Type: event.Text, AgentID: rootID, Name: "assistant", Status: "stream", Text: "Demo: reading calc.go and delegating tests plus review in parallel."})
 	if !sleep() {
-		res.Cancelled = true
-		res.Completed = false
-		res.ExitCode = -1
-		res.Error = "cancelled"
-		res.EndedAt = time.Now().UTC()
-		return res
+		return cancelled()
 	}
-	emit(event.Event{Type: event.ToolCompleted, AgentID: rootID, Name: "read", Status: "completed", Text: "read · src/calc.go → package calc (demo)", Data: map[string]any{"tool": "read", "input": "src/calc.go", "output": "package calc\n\nfunc Add(a, b int) int { return a + b }\n"}})
-	// Child agent spawned through a task tool call.
-	childID := "child:demo-task-1"
-	childStart := time.Now().UTC()
-	emit(event.Event{Type: event.AgentStarted, Time: childStart, AgentID: childID, ParentID: rootID, Name: "test-runner", Status: "active", Text: "Run focused tests for calculator edge cases", Data: map[string]any{"role": "subagent"}})
-	if !sleep() {
-		res.Cancelled = true
-		res.Completed = false
-		res.ExitCode = -1
-		res.Error = "cancelled"
-		res.EndedAt = time.Now().UTC()
-		return res
-	}
-	testOut := "=== RUN   TestAdd\n--- PASS: TestAdd (0.00s)\n=== RUN   TestAddZero\n--- PASS: TestAddZero (0.00s)\nPASS\nok  \texample.test/calc\t0.002s\n"
-	emit(event.Event{Type: event.ToolCompleted, AgentID: childID, ParentID: rootID, Name: "bash", Status: "completed", Text: "bash · go test ./... → PASS", Data: map[string]any{"tool": "bash", "input": "go test ./...", "output": testOut}})
-	emit(event.Event{Type: event.TestResult, AgentID: childID, ParentID: rootID, Name: "go test ./...", Status: "reported pass", Text: "go test ./... — reported pass (synthetic demo)", Data: map[string]any{"detail": "--- PASS: TestAdd\n--- PASS: TestAddZero\nPASS"}})
-	emit(event.Event{Type: event.AgentCompleted, AgentID: childID, ParentID: rootID, Name: "test-runner", Status: "done", Text: "Run focused tests for calculator edge cases", Data: map[string]any{"role": "subagent"}})
-	// Background job wait.
+	emit(event.Event{Type: event.ToolCompleted, AgentID: rootID, Name: "read", Status: "completed", Text: "read · calc.go → package calc (demo)", Data: map[string]any{"tool": "read", "input": "calc.go", "output": "package calc\n\nfunc Add(a, b int) int { return a + b }\n"}})
+
+	// Root delegates two child agents concurrently. The task tool calls are
+	// reported; the child agents appear under the root in the observed tree.
+	testID := "child:demo-test-1"
+	reviewID := "child:demo-review-1"
+	emit(event.Event{Type: event.ToolCompleted, AgentID: rootID, Name: "task", Status: "completed", Text: "task · delegate to test-runner: write and run calculator edge-case tests (demo)", Data: map[string]any{"tool": "task", "subagent_type": "test-runner", "synthetic": true}})
+	emit(event.Event{Type: event.AgentStarted, AgentID: testID, ParentID: rootID, Name: "test-runner", Status: "active", Text: "Write and run edge-case tests for safe division", Data: map[string]any{"role": "subagent", "synthetic": true}})
+	emit(event.Event{Type: event.ToolCompleted, AgentID: rootID, Name: "task", Status: "completed", Text: "task · delegate to reviewer: review division-by-zero plan (demo)", Data: map[string]any{"tool": "task", "subagent_type": "reviewer", "synthetic": true}})
+	emit(event.Event{Type: event.AgentStarted, AgentID: reviewID, ParentID: rootID, Name: "reviewer", Status: "active", Text: "Review division-by-zero handling and error contract", Data: map[string]any{"role": "subagent", "synthetic": true}})
+
+	// Background job waits separately from active agents.
 	bgID := "bg:demo-lint"
-	emit(event.Event{Type: event.AgentStarted, AgentID: bgID, ParentID: rootID, Name: "lint: go vet", Status: "waiting", Text: "background job waiting: go vet ./...", Data: map[string]any{"role": "background", "job_id": "demo-lint", "kind": "lint"}})
-	emit(event.Event{Type: event.BackgroundWait, AgentID: bgID, ParentID: rootID, Name: "lint: go vet", Status: "waiting", Text: "waiting for lint: go vet"})
+	emit(event.Event{Type: event.AgentStarted, AgentID: bgID, ParentID: rootID, Name: "lint: go vet", Status: "waiting", Text: "background job waiting: go vet ./...", Data: map[string]any{"role": "background", "job_id": "demo-lint", "kind": "lint", "synthetic": true}})
+	emit(event.Event{Type: event.BackgroundWait, AgentID: bgID, ParentID: rootID, Name: "lint: go vet", Status: "waiting", Text: "waiting for lint: go vet (demo)"})
 	if !sleep() {
-		res.Cancelled = true
-		res.Completed = false
-		res.ExitCode = -1
-		res.Error = "cancelled"
-		res.EndedAt = time.Now().UTC()
-		return res
+		return cancelled()
 	}
-	emit(event.Event{Type: event.ToolCompleted, AgentID: rootID, Name: "edit", Status: "completed", Text: "edit · src/calc.go → updated Add and added clamp helper (demo)", Data: map[string]any{"tool": "edit", "input": "src/calc.go", "output": "updated 2 hunks"}})
-	emit(event.Event{Type: event.FileChange, AgentID: rootID, Name: "src/calc.go", Status: "M", Text: "reported file change: src/calc.go (demo, not Git-verified)"})
-	emit(event.Event{Type: event.Text, AgentID: rootID, Name: "assistant", Status: "stream", Text: "Demo: implemented the change, added tests, and verified the package with go test ./..."})
+
+	// Reviewer asks for a permission; the simulator approves it so the live
+	// view demonstrates an approval wait resolving.
+	permID := "demo-perm-1"
+	emit(event.Event{Type: event.PermissionAsked, ID: permID, AgentID: reviewID, ParentID: rootID, Name: "permission", Status: "waiting", Text: "bash: go test ./... (synthetic approval request)", Data: map[string]any{"tool": "bash", "synthetic": true}})
+	emit(event.Event{Type: event.Text, AgentID: testID, ParentID: rootID, Name: "assistant", Status: "stream", Text: "Demo: writing TestDivideByZero and running the package tests."})
+	emit(event.Event{Type: event.ToolStarted, AgentID: testID, ParentID: rootID, Name: "bash", Status: "running", Text: "bash · go test ./... (demo attempt 1)"})
+	if !sleep() {
+		return cancelled()
+	}
+	emit(event.Event{Type: event.PermissionReplied, ID: permID + ":reply", AgentID: reviewID, ParentID: rootID, Name: "permission", Status: "replied", Text: "approved by demo simulator", Data: map[string]any{"request_id": permID, "synthetic": true}})
+
+	// First test pass fails. The failed child stays visible in the tree and
+	// timeline as a recorded failure.
+	testFailOut := "=== RUN   TestDivideByZero\n--- FAIL: TestDivideByZero (0.00s)\n    calc_test.go:18: expected an error for divisor 0\nFAIL\nFAIL\texample.test/calc\t0.002s\n"
+	emit(event.Event{Type: event.ToolFailed, AgentID: testID, ParentID: rootID, Name: "bash", Status: "failed", Text: "bash · go test ./... → FAIL: TestDivideByZero (demo)", Data: map[string]any{"tool": "bash", "input": "go test ./...", "output": testFailOut, "error": "TestDivideByZero: expected an error for divisor 0", "synthetic": true}})
+	emit(event.Event{Type: event.TestResult, AgentID: testID, ParentID: rootID, Name: "go test ./...", Status: "reported fail", Text: "go test ./... — reported fail (synthetic demo)", Data: map[string]any{"detail": "--- FAIL: TestDivideByZero\nexpected an error for divisor 0", "synthetic": true}})
+	emit(event.Event{Type: event.AgentCompleted, AgentID: testID, ParentID: rootID, Name: "test-runner", Status: "failed", Text: "TestDivideByZero failed on first run (demo)", Data: map[string]any{"role": "subagent", "error": "TestDivideByZero failed on first run (demo)", "synthetic": true}})
+	if !sleep() {
+		return cancelled()
+	}
+
+	// Recovery: the root edits the helper, retries, and delegates a fresh
+	// verification run. The reviewer completes after its approval wait.
+	emit(event.Event{Type: event.Text, AgentID: rootID, Name: "assistant", Status: "stream", Text: "Demo: first test run failed for divisor 0; adding the guard and retrying."})
+	emit(event.Event{Type: event.ToolCompleted, AgentID: rootID, Name: "edit", Status: "completed", Text: "edit · calc.go → added divide-by-zero guard (demo)", Data: map[string]any{"tool": "edit", "input": "calc.go", "output": "updated 1 hunk", "synthetic": true}})
+	emit(event.Event{Type: event.FileChange, AgentID: rootID, Name: "calc.go", Status: "M", Text: "reported file change: calc.go (demo, not Git-verified)"})
+	emit(event.Event{Type: event.Retry, AgentID: rootID, Name: "retry", Status: "attempt 2", Text: "retry after fixing divide-by-zero (demo)", Data: map[string]any{"attempt": 2, "synthetic": true}})
+	verifyID := "child:demo-verify-1"
+	emit(event.Event{Type: event.ToolCompleted, AgentID: rootID, Name: "task", Status: "completed", Text: "task · delegate to verifier: rerun tests after guard (demo)", Data: map[string]any{"tool": "task", "subagent_type": "verifier", "synthetic": true}})
+	emit(event.Event{Type: event.AgentStarted, AgentID: verifyID, ParentID: rootID, Name: "verifier", Status: "active", Text: "Re-run calculator tests and lint after the divide-by-zero guard", Data: map[string]any{"role": "subagent", "synthetic": true}})
+	emit(event.Event{Type: event.ToolCompleted, AgentID: reviewID, ParentID: rootID, Name: "read", Status: "completed", Text: "review · calc.go → division guard matches approved brief (demo)", Data: map[string]any{"tool": "read", "input": "calc.go", "synthetic": true}})
+	emit(event.Event{Type: event.AgentCompleted, AgentID: reviewID, ParentID: rootID, Name: "reviewer", Status: "done", Text: "Review approved: error contract is explicit", Data: map[string]any{"role": "subagent", "synthetic": true}})
+	if !sleep() {
+		return cancelled()
+	}
+	testOut := "=== RUN   TestAdd\n--- PASS: TestAdd (0.00s)\n=== RUN   TestAddZero\n--- PASS: TestAddZero (0.00s)\n=== RUN   TestDivideByZero\n--- PASS: TestDivideByZero (0.00s)\nPASS\nok  \texample.test/calc\t0.002s\n"
+	emit(event.Event{Type: event.ToolCompleted, AgentID: verifyID, ParentID: rootID, Name: "bash", Status: "completed", Text: "bash · go test ./... → PASS (demo recovery)", Data: map[string]any{"tool": "bash", "input": "go test ./...", "output": testOut, "synthetic": true}})
+	emit(event.Event{Type: event.TestResult, AgentID: verifyID, ParentID: rootID, Name: "go test ./...", Status: "reported pass", Text: "go test ./... — reported pass (synthetic demo, recovery)", Data: map[string]any{"detail": "--- PASS: TestAdd\n--- PASS: TestAddZero\n--- PASS: TestDivideByZero\nPASS", "synthetic": true}})
+	emit(event.Event{Type: event.AgentCompleted, AgentID: verifyID, ParentID: rootID, Name: "verifier", Status: "done", Text: "Re-ran tests after guard", Data: map[string]any{"role": "subagent", "synthetic": true}})
+	emit(event.Event{Type: event.ToolCompleted, AgentID: bgID, ParentID: rootID, Name: "bash", Status: "completed", Text: "bash · go vet ./... → PASS (demo)", Data: map[string]any{"tool": "bash", "input": "go vet ./...", "output": "go vet: clean", "synthetic": true}})
+	emit(event.Event{Type: event.AgentCompleted, AgentID: bgID, ParentID: rootID, Name: "lint: go vet", Status: "background", Text: "background job finished (demo)", Data: map[string]any{"role": "background", "synthetic": true}})
+	emit(event.Event{Type: event.Text, AgentID: rootID, Name: "assistant", Status: "stream", Text: "Demo: recovery passed; tests and vet report success (synthetic)."})
 	usage := event.Usage{InputTokens: event.Int64(2400), OutputTokens: event.Int64(700), CacheReadTokens: event.Int64(800), CostUSD: event.Float64(0.0123), Source: "demo (synthetic)"}
 	emit(event.Event{Type: event.StepCompleted, AgentID: rootID, Name: "step", Status: "completed", Text: "step 1 finished (demo)", Usage: &usage})
 	emit(event.Event{Type: event.StepStarted, AgentID: rootID, Name: "step", Status: "started", Text: "step 2 started (demo summary)"})

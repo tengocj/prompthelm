@@ -120,3 +120,181 @@ func TestFiltersAndStatusHelpers(t *testing.T) {
 }
 
 func mapKind(k string) bool { return matchKind(event.Event{}, k) }
+
+func TestOutOfOrderDuplicateAndLateEvents(t *testing.T) {
+	base := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	r := NewRun("run", base)
+	r.RootAgentID = "root"
+	r.Append(event.Event{ID: "start", Time: base, Type: event.AgentStarted, AgentID: "root", Name: "main", Status: "active", Data: map[string]any{"role": "executor"}}, 100)
+
+	// Newer action first, then a delayed older event. LastActivityAt and
+	// LastAction must not move backwards.
+	r.Append(event.Event{ID: "newer", Time: base.Add(10 * time.Second), Type: event.ToolCompleted, AgentID: "root", Name: "edit", Text: "edit · calc.go"}, 100)
+	r.Append(event.Event{ID: "older", Time: base.Add(2 * time.Second), Type: event.ToolCompleted, AgentID: "root", Name: "read", Text: "read · old.go"}, 100)
+	root := r.Agents["root"]
+	if !root.LastActivityAt.Equal(base.Add(10 * time.Second)) {
+		t.Fatalf("last activity regressed: %v", root.LastActivityAt)
+	}
+	if root.LastAction != "edit · calc.go" {
+		t.Fatalf("last action replaced by stale event: %q", root.LastAction)
+	}
+
+	// Duplicate delivery (including a reloaded Seen index) is ignored.
+	if r.Append(event.Event{ID: "newer", Time: base.Add(10 * time.Second), Type: event.ToolCompleted, AgentID: "root", Name: "edit", Text: "edit · calc.go"}, 100) {
+		t.Fatal("duplicate accepted")
+	}
+	if r.Agents["root"].ToolCalls != 2 {
+		t.Fatalf("duplicate counted a tool call: %d", r.Agents["root"].ToolCalls)
+	}
+
+	// A late AgentStarted or AgentCompleted with an earlier timestamp must not
+	// regress a finished agent.
+	r.Append(event.Event{ID: "child-start", Time: base, Type: event.AgentStarted, AgentID: "c1", ParentID: "root", Name: "tester", Status: "active", Text: "run tests", Data: map[string]any{"role": "subagent"}}, 100)
+	r.Append(event.Event{ID: "child-done", Time: base.Add(8 * time.Second), Type: event.AgentCompleted, AgentID: "c1", Status: "failed", Text: "TestX failed"}, 100)
+	r.Append(event.Event{ID: "child-late-start", Time: base.Add(3 * time.Second), Type: event.AgentStarted, AgentID: "c1", Name: "tester", Status: "active"}, 100)
+	child := r.Agents["c1"]
+	if child.Status != AgentFailed || child.Error != "TestX failed" {
+		t.Fatalf("late start regressed child: %+v", child)
+	}
+
+	// Background completion/inactive maps to inactive, not done.
+	r.Append(event.Event{ID: "bg-start", Time: base, Type: event.AgentStarted, AgentID: "bg", ParentID: "root", Name: "lint", Status: "waiting", Text: "go vet", Data: map[string]any{"role": "background"}}, 100)
+	if r.Agents["bg"].Status != AgentWaiting || r.BlockerFor("bg") == "" {
+		t.Fatalf("background wait not visible: %+v blocker=%q", r.Agents["bg"], r.BlockerFor("bg"))
+	}
+	r.Append(event.Event{ID: "bg-done", Time: base.Add(9 * time.Second), Type: event.AgentCompleted, AgentID: "bg", Status: "background", Text: "finished"}, 100)
+	if r.Agents["bg"].Status != AgentInactive || r.BlockerFor("bg") != "" {
+		t.Fatalf("background done wrong: %+v blocker=%q", r.Agents["bg"], r.BlockerFor("bg"))
+	}
+}
+
+func TestApprovalWaitsAndOutOfOrderReplies(t *testing.T) {
+	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	r := NewRun("run", now)
+	r.RootAgentID = "root"
+	r.Append(event.Event{ID: "start", Time: now, Type: event.AgentStarted, AgentID: "a", ParentID: "root", Status: "active", Data: map[string]any{"role": "subagent"}}, 100)
+	r.Append(event.Event{ID: "perm-1", Time: now.Add(time.Second), Type: event.PermissionAsked, AgentID: "a", Status: "waiting", Text: "bash: go test"}, 100)
+	if wait := r.OpenApprovalWaits(); len(wait) != 1 || wait[0].ID != "perm-1" {
+		t.Fatalf("open waits: %+v", r.ApprovalWaits)
+	}
+	if got := r.BlockerFor("a"); got != "waiting for approval" {
+		t.Fatalf("blocker=%q", got)
+	}
+	r.Append(event.Event{ID: "reply", Time: now.Add(2 * time.Second), Type: event.PermissionReplied, AgentID: "a", Data: map[string]any{"request_id": "perm-1"}}, 100)
+	if len(r.OpenApprovalWaits()) != 0 {
+		t.Fatalf("wait not resolved: %+v", r.ApprovalWaits)
+	}
+	if got := r.BlockerFor("a"); got != "" {
+		t.Fatalf("blocker not cleared: %q", got)
+	}
+
+	// Out-of-order reply arriving before the ask resolves the wait at once.
+	r.Append(event.Event{ID: "reply-2", Time: now.Add(4 * time.Second), Type: event.PermissionReplied, AgentID: "a", Data: map[string]any{"request_id": "perm-2"}}, 100)
+	r.Append(event.Event{ID: "perm-2", Time: now.Add(3 * time.Second), Type: event.PermissionAsked, AgentID: "a", Status: "waiting", Text: "edit"}, 100)
+	if len(r.OpenApprovalWaits()) != 0 {
+		t.Fatalf("out-of-order reply left wait open: %+v", r.ApprovalWaits)
+	}
+	// Denied waits are never reported as open and mark permission denied.
+	r.Append(event.Event{ID: "perm-3", Time: now.Add(5 * time.Second), Type: event.PermissionAsked, AgentID: "a", Status: "denied", Text: "write"}, 100)
+	if len(r.OpenApprovalWaits()) != 0 || !r.PermissionDenied {
+		t.Fatalf("denied wait: %+v denied=%v", r.ApprovalWaits, r.PermissionDenied)
+	}
+
+	// Unresolved waits are closed when the run ends.
+	r.Append(event.Event{ID: "perm-4", Time: now.Add(6 * time.Second), Type: event.PermissionAsked, AgentID: "a", Status: "waiting"}, 100)
+	r.Finish(StatusCancelled, now.Add(7*time.Second), "cancelled")
+	if r.ApprovalWaits[len(r.ApprovalWaits)-1].Status != "unresolved" {
+		t.Fatalf("wait not unresolved after finish: %+v", r.ApprovalWaits)
+	}
+	if len(r.OpenApprovalWaits()) != 0 {
+		t.Fatalf("open waits after finish: %+v", r.OpenApprovalWaits())
+	}
+	if r.Agents["a"].Status != AgentInactive {
+		t.Fatalf("child not inactive after cancel: %+v", r.Agents["a"])
+	}
+}
+
+func TestAgentTreeHandlesMissingParentsCyclesAndCountsAgree(t *testing.T) {
+	now := time.Date(2026, 4, 5, 6, 7, 8, 0, time.UTC)
+	r := NewRun("run", now)
+	r.RootAgentID = "root"
+	agents := []Agent{
+		{ID: "root", Name: "main", Role: "executor", Status: AgentActive},
+		{ID: "child", ParentID: "root", Name: "tester", Role: "subagent", Status: AgentFailed},
+		{ID: "grand", ParentID: "child", Name: "helper", Role: "subagent", Status: AgentDone},
+		{ID: "orphan", ParentID: "missing", Name: "orphan", Role: "subagent", Status: AgentWaiting},
+		{ID: "self", ParentID: "self", Name: "self", Role: "subagent", Status: AgentDone},
+		{ID: "cyc-a", ParentID: "cyc-b", Name: "cyc-a", Role: "subagent", Status: AgentActive},
+		{ID: "cyc-b", ParentID: "cyc-a", Name: "cyc-b", Role: "subagent", Status: AgentActive},
+		{ID: "bg", ParentID: "root", Name: "lint", Role: "background", Status: AgentWaiting},
+	}
+	for i, a := range agents {
+		r.EnsureAgent(a, now.Add(time.Duration(i)*time.Second))
+	}
+	tree := r.AgentTree()
+	seen := map[string]int{}
+	for _, node := range tree {
+		seen[node.Agent.ID]++
+	}
+	if len(tree) != len(agents) {
+		t.Fatalf("tree nodes=%d want=%d", len(tree), len(agents))
+	}
+	for id, n := range seen {
+		if n != 1 {
+			t.Fatalf("agent %s appears %d times", id, n)
+		}
+	}
+	if tree[0].Agent.ID != "root" || tree[0].Depth != 0 {
+		t.Fatalf("root not first: %+v", tree[0])
+	}
+	depth := map[string]int{}
+	for _, n := range tree {
+		depth[n.Agent.ID] = n.Depth
+	}
+	if depth["child"] != 1 || depth["grand"] != 2 || depth["orphan"] != 0 || depth["bg"] != 1 {
+		t.Fatalf("depths wrong: %v", depth)
+	}
+
+	// Deterministic across repeated calls.
+	again := r.AgentTree()
+	for i := range tree {
+		if tree[i].Agent.ID != again[i].Agent.ID || tree[i].Depth != again[i].Depth {
+			t.Fatalf("tree order unstable at %d", i)
+		}
+	}
+
+	counts := r.AgentCounts()
+	if counts.Total != len(agents) || counts.Live != 3 || counts.Waiting != 2 || counts.Done != 2 || counts.Failed != 1 {
+		t.Fatalf("counts wrong: %+v", counts)
+	}
+	if counts.Live+counts.Waiting+counts.Done+counts.Failed+counts.Inactive != counts.Total {
+		t.Fatalf("counts do not sum: %+v", counts)
+	}
+}
+
+func TestFinishPreservesFailureAndCancelsLiveChildren(t *testing.T) {
+	now := time.Date(2026, 5, 6, 7, 8, 9, 0, time.UTC)
+	r := NewRun("run", now)
+	r.RootAgentID = "root"
+	r.EnsureAgent(Agent{ID: "root", Role: "executor", Status: AgentActive}, now)
+	r.EnsureAgent(Agent{ID: "ok", ParentID: "root", Role: "subagent", Status: AgentDone}, now)
+	r.EnsureAgent(Agent{ID: "bad", ParentID: "root", Role: "subagent", Status: AgentFailed, Error: "boom"}, now)
+	r.EnsureAgent(Agent{ID: "live", ParentID: "root", Role: "subagent", Status: AgentActive}, now)
+	r.EnsureAgent(Agent{ID: "wait", ParentID: "root", Role: "subagent", Status: AgentWaiting, Blocker: "waiting for approval"}, now)
+	r.Finish(StatusFailed, now.Add(time.Second), "run failed")
+	if r.Agents["root"].Status != AgentFailed || r.Agents["root"].Error != "run failed" {
+		t.Fatalf("root: %+v", r.Agents["root"])
+	}
+	if r.Agents["ok"].Status != AgentDone {
+		t.Fatalf("done child overwritten: %+v", r.Agents["ok"])
+	}
+	if r.Agents["bad"].Status != AgentFailed || r.Agents["bad"].Error != "boom" {
+		t.Fatalf("failed child overwritten: %+v", r.Agents["bad"])
+	}
+	if r.Agents["live"].Status != AgentInactive || r.Agents["wait"].Status != AgentInactive {
+		t.Fatalf("live children not closed: %+v %+v", r.Agents["live"], r.Agents["wait"])
+	}
+	if r.BlockerFor("wait") != "" {
+		t.Fatalf("wait blocker not cleared: %q", r.BlockerFor("wait"))
+	}
+}

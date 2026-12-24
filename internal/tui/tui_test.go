@@ -1112,3 +1112,223 @@ func TestPerRunDiffAndGitVerificationLabels(t *testing.T) {
 		t.Fatalf("active evidence claims Git-verified too early:\n%s", view)
 	}
 }
+
+func newAgentsTestRun() *state.Run {
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	r := state.NewRun("run-agents", base)
+	r.RootAgentID = "executor:main"
+	r.Workspace = "/tmp/agent-farm-demo"
+	r.ExecutorModel = "offline/demo"
+	r.Permissions = "auto"
+	r.Status = state.StatusCompleted
+	r.UpdatedAt = base.Add(20 * time.Second)
+	r.Agents["executor:main"] = &state.Agent{ID: "executor:main", Name: "main", Role: "executor", Status: state.AgentDone, Task: "Add safe division", StartedAt: base, EndedAt: base.Add(20 * time.Second), LastActivityAt: base.Add(20 * time.Second), LastAction: "completed: demo run complete"}
+	r.Agents["child:test"] = &state.Agent{ID: "child:test", ParentID: "executor:main", Name: "test-runner", Role: "subagent", Status: state.AgentFailed, Task: "Write and run edge-case tests", StartedAt: base.Add(time.Second), EndedAt: base.Add(9 * time.Second), LastActivityAt: base.Add(9 * time.Second), LastAction: "failed: TestDivideByZero failed", Error: "TestDivideByZero: expected an error for divisor 0", Retries: 1}
+	r.Agents["child:review"] = &state.Agent{ID: "child:review", ParentID: "executor:main", Name: "reviewer", Role: "subagent", Status: state.AgentActive, Task: "Review division-by-zero handling", StartedAt: base.Add(time.Second), LastActivityAt: base.Add(10 * time.Second), LastAction: "bash: go test ./..."}
+	r.Agents["child:verify"] = &state.Agent{ID: "child:verify", ParentID: "executor:main", Name: "verifier", Role: "subagent", Status: state.AgentDone, Task: "Re-run tests after guard", StartedAt: base.Add(12 * time.Second), EndedAt: base.Add(16 * time.Second), LastActivityAt: base.Add(16 * time.Second), LastAction: "completed: re-ran tests"}
+	// Background job is still waiting; displayed separately from active agents.
+	r.Agents["bg:lint"] = &state.Agent{ID: "bg:lint", ParentID: "executor:main", Name: "lint: go vet", Role: "background", Status: state.AgentWaiting, Task: "background job waiting: go vet ./...", StartedAt: base.Add(time.Second), LastActivityAt: base.Add(2 * time.Second), LastAction: "waiting for lint: go vet", Blocker: "background job waiting"}
+	// Approval wait blocks reviewer.
+	r.ApprovalWaits = append(r.ApprovalWaits, state.ApprovalWait{ID: "perm-1", AgentID: "child:review", Status: "waiting", Text: "bash: go test ./... (synthetic)", Time: base.Add(10 * time.Second)})
+	r.Agents["child:review"].Blocker = "waiting for approval"
+	r.Events = []event.Event{
+		{ID: "e1", RunID: r.ID, Time: base, Type: event.AgentStarted, AgentID: "executor:main", Name: "main", Status: "active", Text: "execute the approved brief", Data: map[string]any{"role": "executor"}},
+		{ID: "e2", RunID: r.ID, Time: base.Add(time.Second), Type: event.ToolCompleted, AgentID: "executor:main", Name: "task", Text: "delegate to test-runner"},
+		{ID: "e3", RunID: r.ID, Time: base.Add(3 * time.Second), Type: event.AgentStarted, AgentID: "child:test", ParentID: "executor:main", Name: "test-runner", Status: "active", Text: "Write and run edge-case tests", Data: map[string]any{"role": "subagent"}},
+		{ID: "e4", RunID: r.ID, Time: base.Add(5 * time.Second), Type: event.Text, AgentID: "child:test", Name: "assistant", Text: "alpha marker: writing table tests"},
+		{ID: "e5", RunID: r.ID, Time: base.Add(8 * time.Second), Type: event.ToolFailed, AgentID: "child:test", Name: "bash", Text: "bash · go test ./... → FAIL: TestDivideByZero", Data: map[string]any{"error": "TestDivideByZero"}},
+		{ID: "e6", RunID: r.ID, Time: base.Add(9 * time.Second), Type: event.AgentCompleted, AgentID: "child:test", ParentID: "executor:main", Name: "test-runner", Status: "failed", Text: "TestDivideByZero failed", Data: map[string]any{"error": "TestDivideByZero: expected an error for divisor 0"}},
+		{ID: "perm-1", RunID: r.ID, Time: base.Add(10 * time.Second), Type: event.PermissionAsked, AgentID: "child:review", Name: "permission", Status: "waiting", Text: "bash: go test ./..."},
+		{ID: "e8", RunID: r.ID, Time: base.Add(16 * time.Second), Type: event.AgentCompleted, AgentID: "child:verify", ParentID: "executor:main", Name: "verifier", Status: "done", Text: "beta marker: tests pass"},
+	}
+	r.Tests = append(r.Tests, state.TestResult{Name: "go test ./...", Status: "reported fail", Reported: true, Time: base.Add(8 * time.Second)}, state.TestResult{Name: "go test ./...", Status: "reported pass", Reported: true, Time: base.Add(16 * time.Second)})
+	return r
+}
+
+func TestAgentsViewTreeCountsSectionsAndDetail(t *testing.T) {
+	m, _ := newTestModel(t, false)
+	frozen := time.Date(2026, 6, 1, 12, 0, 25, 0, time.UTC)
+	m.opt.Now = func() time.Time { return frozen }
+	r := newAgentsTestRun()
+	m.run = r
+	m.mode = ModeRunning
+	m.running = false
+	m.activeRun = nil
+
+	// Counts in the header must agree with the state helper and tree.
+	counts := r.AgentCounts()
+	if counts.Live != 1 || counts.Waiting != 1 || counts.Done != 2 || counts.Failed != 1 || counts.Inactive != 0 || counts.Total != 5 {
+		t.Fatalf("unexpected fixture counts: %+v", counts)
+	}
+	view := plainView(m)
+	for _, want := range []string{
+		"Run run-agents", "phase completed", "elapsed 20.0s", "updated ",
+		"workspace /tmp/agent-farm-demo", "model offline/demo",
+		"live 1 · waiting 1 · done 2 · failed 1 · approval waits 1 open",
+		"Active agents · parent/child tree",
+		"main [executor:main] (executor)", "test-runner [child:test] (subagent)",
+		"reviewer [child:review] (subagent)", "blocked:",
+		"Background jobs (separate", "lint: go vet [bg:",
+		"Approval waits (separate", "WAITING reviewer · bash: go test",
+		"Inactive agents", "Evidence", "reported fail", "reported pass",
+	} {
+		if !strings.Contains(view, want) {
+			t.Errorf("80x24 view missing %q:\n%s", want, view)
+		}
+	}
+	assertFrameBounds(t, m)
+
+	// Selecting reviewer shows task, blocker, last action, and parent/path
+	// in the wide detail pane without duplicating it into the timeline.
+	send(m, "down") // All -> reviewer (active rows come first)
+	if m.selAgent != "child:review" {
+		t.Fatalf("selected %q, want reviewer (rows=%v)", m.selAgent, m.agentRows())
+	}
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	wide := plainView(m)
+	for _, want := range []string{
+		"reviewer", "(subagent)", "ID child:review", "Task Review division-by-zero handling",
+		"Parent main (executor:main)", "Path main [executor:main] → reviewer [child:review]",
+		"Last action bash: go test ./...", "Blocked waiting for approval",
+		"TIMELINE · reviewer · filter=all", "1 event(s)",
+	} {
+		if !strings.Contains(wide, want) {
+			t.Errorf("120x40 selected view missing %q:\n%s", want, wide)
+		}
+	}
+	assertFrameBounds(t, m)
+
+	// Drill-down includes the same observed fields plus scoped events.
+	sendAndPump(m, "enter")
+	if m.Mode() != ModeAgentDrill {
+		t.Fatalf("drill mode=%s", m.Mode())
+	}
+	drill := plainView(m)
+	for _, want := range []string{"Observed agents · drill-down", "reviewer", "ID child:review", "Path main [executor:main] → reviewer [child:review]", "Blocked waiting for approval", "Events · filter=all · 1"} {
+		if !strings.Contains(drill, want) {
+			t.Errorf("drill view missing %q:\n%s", want, drill)
+		}
+	}
+	send(m, "esc")
+	send(m, "up")
+
+	// After the approval reply the wait resolves, blocker clears, and the
+	// header still reports the recorded approval count.
+	r.Append(event.Event{ID: "perm-reply", Time: time.Date(2026, 6, 1, 12, 0, 11, 0, time.UTC), Type: event.PermissionReplied, AgentID: "child:review", Data: map[string]any{"request_id": "perm-1"}}, 100)
+	r.Agents["child:review"].Blocker = ""
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	after := plainView(m)
+	if strings.Contains(after, "approval waits 1 open") || strings.Contains(after, "blocked: waiting for approval") {
+		t.Errorf("resolved approval still shown as blocker:\n%s", after)
+	}
+	if !strings.Contains(after, "approval waits 1") {
+		t.Errorf("recorded approval wait missing from header:\n%s", after)
+	}
+	assertFrameBounds(t, m)
+}
+
+func TestAgentsViewSearchFilterJumpAndEmptyStates(t *testing.T) {
+	m, _ := newTestModel(t, false)
+	r := newAgentsTestRun()
+	m.run = r
+	m.mode = ModeRunning
+	m.running = false
+
+	// Search / filters the observed timeline text and labels.
+	sendAndPump(m, "/", "a", "l", "p", "h", "a")
+	if m.Mode() != ModeRunSearch {
+		t.Fatalf("search mode=%s", m.Mode())
+	}
+	sendAndPump(m, "enter")
+	if m.Mode() != ModeRunning {
+		t.Fatalf("after search mode=%s", m.Mode())
+	}
+	if m.eventQuery != "alpha" {
+		t.Fatalf("query=%q", m.eventQuery)
+	}
+	ev := m.timelineEvents()
+	if len(ev) != 1 || ev[0].ID != "e4" {
+		t.Fatalf("search events: %+v", ev)
+	}
+	view := plainView(m)
+	if !strings.Contains(view, `search="alpha"`) || !strings.Contains(view, "1 event(s)") {
+		t.Fatalf("search not reflected in timeline header:\n%s", view)
+	}
+	// Clearing search restores all events.
+	sendAndPump(m, "/", "ctrl+u", "enter")
+	if len(m.timelineEvents()) != len(r.Events) {
+		t.Fatalf("cleared search events=%d want %d", len(m.timelineEvents()), len(r.Events))
+	}
+
+	// Filter cycle: all -> tools -> errors -> text -> tests -> all.
+	// x jumps to the failing agent and scopes to error events.
+	statusCmd := send(m, "x")
+	pump(m, statusCmd)
+	if m.selAgent != "child:test" {
+		t.Fatalf("jump selected %q", m.selAgent)
+	}
+	if m.eventFilter != "errors" || m.activityFocus != 1 {
+		t.Fatalf("jump filter=%q focus=%d", m.eventFilter, m.activityFocus)
+	}
+	for _, e := range m.timelineEvents() {
+		if e.AgentID != "child:test" {
+			t.Fatalf("jump timeline not scoped: %+v", e)
+		}
+	}
+	if !strings.Contains(plainView(m), "filter=errors") {
+		t.Fatalf("jump filter not shown:\n%s", plainView(m))
+	}
+	// x again cycles back to the only failing agent (stable, no panic).
+	send(m, "x")
+	if m.selAgent != "child:test" {
+		t.Fatalf("second jump selected %q", m.selAgent)
+	}
+	// Cycling filter moves off errors.
+	send(m, "f")
+	if m.eventFilter == "errors" {
+		t.Fatal("filter did not cycle")
+	}
+
+	// Wide/narrow frame bounds at the three inspected geometries.
+	for _, size := range [][2]int{{64, 20}, {80, 24}, {120, 40}} {
+		m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
+		assertFrameBounds(t, m)
+	}
+
+	// Empty run, missing model/workspace, unknown status, and stale run are
+	// shown as unknown/none rather than invented values.
+	stale := state.NewRun("run-stale", time.Date(2026, 6, 2, 8, 0, 0, 0, time.UTC))
+	stale.Status = state.StatusRunning
+	stale.RootAgentID = "missing-root"
+	m.run = stale
+	m.selAgent = ""
+	m.eventFilter = "all"
+	m.eventQuery = ""
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	sv := plainView(m)
+	for _, want := range []string{"phase stale · not attached", "model (none)", "live 0 · waiting 0 · done 0 · failed 0", "Active agents · none live or waiting", "Usage: tokens unknown", "Tests: none reported yet"} {
+		if !strings.Contains(sv, want) {
+			t.Errorf("stale/empty view missing %q:\n%s", want, sv)
+		}
+	}
+	// No failures observed reports clearly instead of jumping nowhere.
+	if cmd := m.jumpToFailure(); cmd == nil {
+		t.Fatal("expected status command")
+	} else {
+		pump(m, cmd)
+	}
+	if m.selAgent != "" || !strings.Contains(m.status, "No failures observed") {
+		t.Fatalf("empty jump: selected=%q status=%q", m.selAgent, m.status)
+	}
+	assertFrameBounds(t, m)
+
+	// Unknown agent fields still render without fabricating name or ID.
+	unknown := state.NewRun("run-unknown", time.Now().UTC())
+	unknown.Agents["a"] = &state.Agent{ID: "a", Name: "mystery", Status: ""}
+	m.run = unknown
+	uv := plainView(m)
+	if !strings.Contains(uv, "mystery [a] (agent)") || !strings.Contains(uv, "unknown") {
+		t.Errorf("unknown agent view:\n%s", uv)
+	}
+	assertFrameBounds(t, m)
+}

@@ -282,10 +282,68 @@ func TestDemoRunEmitsSyntheticStream(t *testing.T) {
 	if len(events) < 10 {
 		t.Fatalf("too few events: %d", len(events))
 	}
+	childAgents := map[string]bool{}
+	tools := map[string]int{}
+	tests := map[string]int{}
+	approvalAsked, approvalReplied, retries := 0, 0, 0
+	background := false
 	for _, e := range events {
-		if e.RunID != "demo-1" || e.Source != "demo" || !e.Reported {
-			t.Fatalf("demo event not labelled: %+v", e)
+		if e.RunID != "demo-1" || e.Source != "demo" || !e.Reported || e.Verified {
+			t.Fatalf("demo event not labelled synthetic: %+v", e)
 		}
+		switch e.Type {
+		case event.AgentStarted:
+			if e.ParentID != "" {
+				childAgents[e.AgentID] = true
+			}
+			if role, _ := e.Data["role"].(string); role == "background" {
+				background = true
+			}
+		case event.ToolCompleted:
+			tools[e.Name]++
+		case event.TestResult:
+			tests[e.Status]++
+		case event.PermissionAsked:
+			approvalAsked++
+		case event.PermissionReplied:
+			approvalReplied++
+		case event.Retry:
+			retries++
+		}
+	}
+	if len(childAgents) < 3 {
+		t.Fatalf("expected concurrent delegated child agents, got %v", childAgents)
+	}
+	if tools["task"] < 3 {
+		t.Fatalf("expected delegation task calls, got %v", tools)
+	}
+	if !background {
+		t.Fatal("demo has no background job")
+	}
+	if approvalAsked != 1 || approvalReplied != 1 {
+		t.Fatalf("approval demo asked=%d replied=%d", approvalAsked, approvalReplied)
+	}
+	if tests["reported fail"] < 1 || tests["reported pass"] < 1 || retries < 1 {
+		t.Fatalf("demo failure/recovery missing: tests=%v retries=%d", tests, retries)
+	}
+
+	// The scripted stream applied to run state yields a consistent tree and
+	// counts, with the failed first attempt preserved alongside recovery.
+	run := state.NewRun("demo-1", events[0].Time)
+	run.RootAgentID = "executor:executor"
+	for _, e := range events {
+		run.Append(e, 1000)
+	}
+	tree := run.AgentTree()
+	if len(tree) != len(run.Agents) || len(tree) < 5 {
+		t.Fatalf("demo tree nodes=%d agents=%d", len(tree), len(run.Agents))
+	}
+	counts := run.AgentCounts()
+	if counts.Failed < 1 || counts.Live != 0 || counts.Total != len(run.Agents) {
+		t.Fatalf("demo counts unexpected: %+v", counts)
+	}
+	if children := run.ChildAgents("executor:executor"); len(children) < 4 {
+		t.Fatalf("demo root children=%d", len(children))
 	}
 	// Cancellation path.
 	ctx, cancel := context.WithCancel(context.Background())
