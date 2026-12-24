@@ -1,0 +1,16 @@
+Run Codex non-interactively (minimal fixture: short-only sandbox, no optional flags)
+
+Usage: codex exec [OPTIONS] [PROMPT]
+
+Options:
+  -m, --model <MODEL>
+          Model the agent should use
+
+  -C, --cd <DIR>
+          Tell the agent to use the specified directory as its working root
+
+  -s <SANDBOX_MODE>
+          Select the sandbox policy [possible values: read-only, workspace-write, danger-full-access]
+
+      --json
+          Print events to stdout as JSONL

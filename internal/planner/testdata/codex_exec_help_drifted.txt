@@ -1,0 +1,30 @@
+Run Codex non-interactively (drifted fixture: no sandbox flag advertised)
+
+Usage: codex exec [OPTIONS] [PROMPT]
+       codex exec [OPTIONS] <COMMAND> [ARGS]
+
+Arguments:
+  [PROMPT]
+          Instructions for the agent. Use `-` to read instructions from stdin.
+
+Options:
+  -m, --model <MODEL>
+          Model the agent should use
+
+  -C, --cd <DIR>
+          Tell the agent to use the specified directory as its working root
+
+      --skip-git-repo-check
+          Allow running Codex outside a Git repository
+
+      --ephemeral
+          Run without persisting session files to disk
+
+      --color <COLOR>
+          Specifies color settings for use in the output
+
+      --json
+          Print events to stdout as JSONL
+
+  -h, --help
+          Print help

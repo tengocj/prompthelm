@@ -1,0 +1,29 @@
+Usage: claude [options] [command] [prompt]
+
+Claude Code - drifted fixture: no --permission-mode or --tools, aliases only
+
+Arguments:
+  prompt                                Your prompt
+
+Options:
+  --allowedTools, --allowed-tools <tools...>
+      Comma or space-separated list of tool names to allow
+
+  --append-system-prompt <prompt>       Add text to the end of the default system prompt
+
+  --model <model>                       Model for the current session
+
+  --no-session-persistence              Don't save sessions to disk (only works with --print)
+
+  --output-format <format>              Output format (only works with --print):
+                                        "text" (default), "json", or "stream-json"
+
+  -p, --print                           Print response and exit
+
+  -r, --resume [value]                  Resume a conversation by session ID
+
+  --verbose                             Override the verbose setting
+
+  -h, --help                            Display help for command
+
+  -v, --version                         Output the version number
