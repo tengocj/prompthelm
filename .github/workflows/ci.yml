@@ -1,0 +1,46 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Go ${{ matrix.go }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        go: ['1.24.x']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: true
+      - name: gofmt
+        run: |
+          files=$(gofmt -l internal cmd)
+          if [ -n "$files" ]; then echo "$files"; exit 1; fi
+      - name: vet
+        run: go vet ./...
+      - name: test (race)
+        run: go test -race ./... -count=1
+      - name: build
+        run: go build ./...
+      - name: PTY tests
+        run: go test ./cmd/prompthelm -run TestPTY -count=1
+      - name: offline demo smoke
+        run: |
+          go build -o bin/prompthelm ./cmd/prompthelm
+          env PATH=/nonexistent ./bin/prompthelm demo | grep -q "offline demo"
+          env PATH=/nonexistent ./bin/prompthelm doctor --json | grep -q '"settings_ok": true'

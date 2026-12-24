@@ -1,0 +1,72 @@
+# Security Policy
+
+PromptHelm runs local CLIs and can execute coding agents against a repository.
+This policy describes what it protects, how to report issues, and the trust
+boundaries you should know about.
+
+## Reporting a vulnerability
+
+Please report suspected vulnerabilities privately to the repository maintainers
+(for example via GitHub private vulnerability reporting or the security contact
+listed on the repository) rather than opening a public issue with exploit
+details. Include:
+
+- PromptHelm version, OS, and terminal
+- Planner/executor CLI versions if relevant
+- Reproduction steps and observed impact
+- Whether secrets, credentials, or repository history could be exposed
+
+You should receive an acknowledgement within a few business days once a
+maintainer is available. Please allow time for a fix before public disclosure.
+
+## Security model and boundaries
+
+- **Existing auth is reused.** PromptHelm reads planner capability/auth status
+  only through each CLI's documented status commands, and never inspects raw
+  credential files. Interactive login is launched only on explicit request and
+  remains under the official CLI's control.
+- **Read-only planning.** Planner runs use the CLI's read-only/tool-restricted
+  mode in a clean temporary directory populated only with context files you
+  selected. The exact payload is viewable before/while planning.
+- **Explicit execution approval.** Execution requires approval of the exact
+  prompt, destination model, agent, and working directory; any change forces
+  reconfirmation. Prompts are passed as one argument (no shell interpolation).
+- **Permissions are never silently widened.** `standard` omits OpenCode's
+  `--auto`; noninteractive permission asks are auto-rejected and surfaced with
+  a recovery hint. `permissions=auto` is only passed when configured/approved.
+- **Repository settings require trust.** `.prompthelm/config.json` is ignored
+  until you trust that repository. Overrides can change model, agent, planner,
+  permissions, concurrency, and auto-commit.
+- **Selective Git mutations.** Auto-commit is off by default. When enabled, only
+  Git-observed changed paths from a completed run are committed; pre-existing
+  changes are preserved and history is never rewritten.
+- **Resume does not replay mutations.** Resuming continues the recorded session
+  without redoing completed work; sessions without an ID are labelled as a
+  fresh continuation.
+- **Untrusted output is data.** Provider text is stripped of terminal control
+  sequences before display, and common secret shapes (tokens, keys, URL
+  credentials, private-key blocks) are redacted in stored/displayed text.
+- **Local-only telemetry.** PromptHelm sends no telemetry. Transcripts are
+  opt-in and redacted. Run journals are bounded and pruned by retention settings.
+- **Restrictive local config.** Configuration is written atomically with mode
+  `0600` in a `0700` directory (respecting umask effects on parent directories).
+
+## Data locations
+
+- Config: `~/.config/prompthelm/config.json` (override `PROMPTHELM_CONFIG_DIR`)
+- Data: `~/.local/share/prompthelm` (override `PROMPTHELM_DATA_DIR`)
+- Optional per-repository file: `.prompthelm/config.json`
+
+## Known limitations
+
+- Repositories are trusted per absolute resolved path; moving a repository may
+  require trusting it again.
+- Planner/executor CLIs evolve independently; PromptHelm probes capabilities and
+  fails closed when required flags are unsupported, but manual verification with
+  newly released CLI versions is recommended.
+- Secret redaction covers common token shapes and named assignments; it cannot
+  detect every possible secret format, so review saved briefs/transcripts before
+  sharing them.
+- OpenCode noninteractive runs cannot answer permission prompts in `standard`
+  mode; configure `permissions=auto` only when you accept tool execution without
+  prompts.

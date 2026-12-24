@@ -1,0 +1,90 @@
+# Adapter contracts
+
+PromptHelm keeps provider integration behind two small interfaces so CLIs can
+evolve without turning generated text into shell instructions. All subprocess
+invocations use argument arrays; prompts/payloads are passed as one argument or
+stdin, never via a shell.
+
+## Planner adapters
+
+Interface: `internal/planner.Adapter` (`Name`, `Probe`, `LoginCommand`, `Plan`).
+
+Contract:
+
+- **Probe** reports installed/version/auth from existing login state only. It
+  never launches an interactive login or reads credential files. Missing CLIs
+  return an actionable `Setup` hint; login hints show the official command.
+- **Only one planner is required.** `demo` is always available and needs no CLI,
+  account, or network.
+- **Plan** receives the task, transcript, exact payload (`BuildPrompt`), optional
+  model, optional previous brief (revision), isolated directory, and selected
+  context. Adapters run in read-only/tool-restricted mode with the isolated
+  directory as working directory. The planner never sees the working tree unless
+  selected files were copied into the isolated directory.
+- **Responses** are parsed tolerantly as JSON envelopes (`kind: questions` or
+  `brief`) from fenced/prose output. Invalid/empty briefs are rejected and
+  surfaced; generated text is treated as data.
+- **Capability drift** is handled by probing help output and failing with an
+  actionable error (or choosing documented supported flags), never by silently
+  enabling write tools.
+
+Adapters:
+
+- **Codex CLI** (`codex`) — `codex exec --json --sandbox read-only ...` in a clean
+  isolated dir; existing `codex login` auth reused; interactive login via
+  `codex login` only on explicit request.
+- **Claude Code** (`claude`) — `claude -p --permission-mode plan ...` with
+  read-only tool restriction where supported; existing auth reused; interactive
+  login via `claude auth login` only on explicit request.
+- **Demo** (`demo`) — built-in deterministic offline planner: two clarifying
+  questions, brief generation, and revision support. No CLI/network.
+
+Fixtures and contract tests live in `internal/planner/testdata` and
+`internal/planner/*_test.go`.
+
+## OpenCode executor
+
+Adapter: `internal/executor` (`Probe`, `DiscoverModels`, `DiscoverAgents`,
+`BuildRunArgs`, `Runner.Run`).
+
+Invocation:
+
+```sh
+opencode run --format json [--model <provider/model[#variant]>] \
+  [--agent <agent>] [--session <session-id>] [--auto] <prompt>
+```
+
+- **Capability probe** inspects `opencode --version` and `opencode run --help`.
+  `BuildRunArgs` is **fail-closed**: missing required flags (`--format`, and
+  flags needed for configured model/agent/session/auto) return an error instead
+  of guessing. `standard` omits `--auto`; `auto` passes `--auto` only when
+  advertised.
+- **Model discovery** runs `opencode models`, strips ANSI/log noise,
+  deduplicates, and preserves multi-slash IDs. `ParseModelID` splits provider
+  as the first `/` segment, keeps the remainder (including further slashes) as
+  the model name, and supports an optional `#variant` suffix.
+- **Agent discovery** runs `opencode debug agents` and tolerantly extracts the
+  JSON array even when log lines surround it.
+- **Stream parsing** consumes JSONL from `opencode run --format json` and
+  normalizes: `step_start`, `text`, `reasoning`, `tool_use` (including delegated
+  child agents and reported tests), retry/error events, background waits, and
+  `step_finish` (usage/cost). Unknown event types and plain stdout are tolerated
+  as sanitized info events. Events are deduped by stable IDs/hash keys and
+  scoped to the run ID. Callback emission is serialized so stdout/stderr
+  concurrency is race-free.
+- **Permissions** — OpenCode noninteractive runs cannot answer prompts in
+  `standard` mode. Auto-rejected permission stderr is surfaced as a structured
+  event and recovery hint to switch to `permissions=auto` in `/settings`.
+  PromptHelm never silently passes `--auto`.
+- **Failure modes** — exit 0 without `step_finish` is `incomplete`; non-zero exit
+  or error envelope is `failed` with bounded stderr/error text; context
+  cancellation stops the process group and yields `cancelled`; missing CLI
+  explains setup. Session IDs are preserved when supplied for resume.
+- **Resume** — passes `--session <id>` and a continuation prompt; completed
+  mutations are not replayed. Without a recorded session ID the UI labels the
+  resume as a fresh continuation.
+- **Demo executor** — used for offline guided demo; emits synthetic, clearly
+  labelled events and never calls OpenCode or Git.
+
+Contract tests use fake `opencode` scripts (`internal/executor/executor_test.go`)
+and must run clean under `go test -race`.
