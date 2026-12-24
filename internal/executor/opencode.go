@@ -1,0 +1,1114 @@
+// Package executor integrates with the OpenCode CLI as a subprocess adapter:
+// runtime model/agent discovery, argument-array invocation, JSON event
+// normalization, deduplication, cancellation, and resumable sessions.
+package executor
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os/exec"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/prompthelm/prompthelm/internal/event"
+	"github.com/prompthelm/prompthelm/internal/proc"
+	"github.com/prompthelm/prompthelm/internal/redact"
+)
+
+// Model is one OpenCode provider/model entry. IDs may contain multiple slashes:
+// provider is the first path segment and Name is the remainder.
+type Model struct {
+	ID       string `json:"id"`
+	Provider string `json:"provider"`
+	Name     string `json:"name"`
+	Variant  string `json:"variant,omitempty"`
+}
+
+// ParseModelID splits provider/model#variant. Provider is the first segment;
+// the rest may contain further slashes. Variant is an optional # suffix.
+func ParseModelID(id string) (provider, name, variant string) {
+	id = strings.TrimSpace(id)
+	if i := strings.LastIndex(id, "#"); i >= 0 {
+		variant = id[i+1:]
+		id = id[:i]
+	}
+	if i := strings.Index(id, "/"); i >= 0 {
+		provider = id[:i]
+		name = id[i+1:]
+	} else {
+		name = id
+	}
+	return provider, name, variant
+}
+
+// ParseModels parses `opencode models` stdout. Lines are model IDs; blank
+// lines, comments, and lines without a slash are ignored. ANSI is stripped.
+func ParseModels(stdout string) []Model {
+	seen := map[string]bool{}
+	var out []Model
+	for _, raw := range strings.Split(stdout, "\n") {
+		line := strings.TrimSpace(redact.StripANSI(raw))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.ContainsAny(line, " \t") || !strings.Contains(line, "/") {
+			continue
+		}
+		if seen[line] {
+			continue
+		}
+		seen[line] = true
+		p, n, v := ParseModelID(line)
+		out = append(out, Model{ID: line, Provider: p, Name: n, Variant: v})
+	}
+	return out
+}
+
+// AgentInfo is one OpenCode agent discovered at runtime.
+type AgentInfo struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Mode        string `json:"mode,omitempty"`
+	Hidden      bool   `json:"hidden,omitempty"`
+}
+
+// ParseAgents parses `opencode debug agents` JSON. It tolerates leading log
+// lines before the JSON array and objects wrapping an "agents" array.
+func ParseAgents(data []byte) ([]AgentInfo, error) {
+	s := redact.StripANSI(string(data))
+	start := strings.Index(s, "[")
+	if start < 0 {
+		return nil, errors.New("agent discovery returned no JSON array")
+	}
+	end := strings.LastIndex(s, "]")
+	if end <= start {
+		return nil, errors.New("agent discovery returned incomplete JSON array")
+	}
+	var raw []struct {
+		ID          string `json:"id"`
+		Name        string `json:"name"`
+		Description string `json:"description"`
+		Mode        string `json:"mode"`
+		Hidden      bool   `json:"hidden"`
+	}
+	if err := json.Unmarshal([]byte(s[start:end+1]), &raw); err != nil {
+		return nil, fmt.Errorf("parse agents JSON: %w", err)
+	}
+	out := make([]AgentInfo, 0, len(raw))
+	seen := map[string]bool{}
+	for _, a := range raw {
+		a.ID = strings.TrimSpace(a.ID)
+		if a.ID == "" || seen[a.ID] {
+			continue
+		}
+		seen[a.ID] = true
+		if strings.TrimSpace(a.Name) == "" {
+			a.Name = a.ID
+		}
+		out = append(out, AgentInfo{ID: a.ID, Name: a.Name, Description: a.Description, Mode: a.Mode, Hidden: a.Hidden})
+	}
+	return out, nil
+}
+
+// Capabilities is the probed OpenCode CLI surface.
+type Capabilities struct {
+	Name      string          `json:"name"`
+	Path      string          `json:"path,omitempty"`
+	Version   string          `json:"version,omitempty"`
+	Installed bool            `json:"installed"`
+	Flags     map[string]bool `json:"flags,omitempty"`
+	Err       string          `json:"error,omitempty"`
+	Setup     string          `json:"setup,omitempty"`
+}
+
+// HasFlag reports whether any given spelling was advertised by `run --help`.
+func (c Capabilities) HasFlag(names ...string) bool {
+	for _, n := range names {
+		if c.Flags[n] {
+			return true
+		}
+	}
+	return false
+}
+
+// ExecutorSetup is shown when the OpenCode CLI is missing.
+const ExecutorSetup = "Install OpenCode from https://opencode.ai/docs/ and ensure `opencode` is on PATH. Configure providers with `opencode auth login`, then verify with `opencode models`."
+
+// probeTimeout bounds capability probes so the TUI never hangs.
+const probeTimeout = 8 * time.Second
+
+// Probe inspects the installed OpenCode CLI safely using help/version only.
+func Probe(ctx context.Context) Capabilities {
+	c := Capabilities{Name: "opencode", Flags: map[string]bool{}, Setup: ExecutorSetup}
+	path, err := exec.LookPath("opencode")
+	if err != nil {
+		c.Err = "opencode not found on PATH"
+		return c
+	}
+	c.Path = path
+	c.Installed = true
+	cctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	if r := proc.Run(cctx, proc.Spec{Path: path, Args: []string{"--version"}, MaxTailBytes: 4096, CancelGrace: 500 * time.Millisecond}); r.ExitCode == 0 {
+		c.Version = strings.TrimSpace(redact.SanitizeLine(r.StdoutTail))
+	}
+	if r := proc.Run(cctx, proc.Spec{Path: path, Args: []string{"run", "--help"}, MaxTailBytes: 512 * 1024, CancelGrace: 500 * time.Millisecond}); r.ExitCode == 0 {
+		c.Flags = parseHelpFlags(r.StdoutTail + "\n" + r.StderrTail)
+	} else {
+		c.Err = "opencode run --help failed: " + redact.SanitizeLine(r.StderrTail)
+	}
+	return c
+}
+
+// parseHelpFlags extracts flag spellings from CLI help text.
+func parseHelpFlags(help string) map[string]bool {
+	flags := map[string]bool{}
+	fields := strings.FieldsFunc(help, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == ',' || r == '|' || r == '[' || r == ']' || r == '(' || r == ')' || r == '=' || r == '<' || r == '>'
+	})
+	for _, f := range fields {
+		f = strings.Trim(f, ";:.")
+		if len(f) < 2 || f[0] != '-' {
+			continue
+		}
+		if len(f) >= 2 && (f[1] == '-' || (f[1] >= 'a' && f[1] <= 'z') || (f[1] >= 'A' && f[1] <= 'Z')) {
+			flags[f] = true
+		}
+	}
+	return flags
+}
+
+// DiscoverModels lists real models/providers via `opencode models`.
+func DiscoverModels(ctx context.Context) ([]Model, error) {
+	path, err := exec.LookPath("opencode")
+	if err != nil {
+		return nil, errors.New("opencode not found on PATH")
+	}
+	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	r := proc.Run(cctx, proc.Spec{Path: path, Args: []string{"models"}, MaxTailBytes: 2 << 20, CancelGrace: time.Second})
+	if !r.IsSuccess() {
+		msg := redact.SanitizeLine(r.StderrTail)
+		if msg == "" {
+			msg = "exit code " + strconv.Itoa(r.ExitCode)
+		}
+		return nil, fmt.Errorf("opencode models failed: %s", msg)
+	}
+	models := ParseModels(r.StdoutTail)
+	if len(models) == 0 {
+		return nil, errors.New("opencode models returned no models; configure a provider with `opencode auth login`")
+	}
+	return models, nil
+}
+
+// DiscoverAgents lists real agents via `opencode debug agents`.
+func DiscoverAgents(ctx context.Context) ([]AgentInfo, error) {
+	path, err := exec.LookPath("opencode")
+	if err != nil {
+		return nil, errors.New("opencode not found on PATH")
+	}
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	r := proc.Run(cctx, proc.Spec{Path: path, Args: []string{"debug", "agents"}, MaxTailBytes: 2 << 20, CancelGrace: time.Second})
+	if !r.IsSuccess() {
+		msg := redact.SanitizeLine(r.StderrTail)
+		if msg == "" {
+			msg = "exit code " + strconv.Itoa(r.ExitCode)
+		}
+		return nil, fmt.Errorf("opencode debug agents failed: %s", msg)
+	}
+	agents, err := ParseAgents([]byte(r.StdoutTail))
+	if err != nil {
+		return nil, err
+	}
+	if len(agents) == 0 {
+		return nil, errors.New("opencode returned no agents")
+	}
+	return agents, nil
+}
+
+// RunRequest is one approved execution request.
+type RunRequest struct {
+	RunID       string
+	Prompt      string
+	Workspace   string
+	Model       string
+	Agent       string
+	Permissions string // "standard" or "auto"
+	SessionID   string // non-empty resumes that OpenCode session
+	Resume      bool
+	Concurrency int
+	OnEvent     func(event.Event)
+}
+
+// RunResult is the observed result of a subprocess run.
+type RunResult struct {
+	SessionID        string        `json:"session_id,omitempty"`
+	ExitCode         int           `json:"exit_code"`
+	Cancelled        bool          `json:"cancelled"`
+	Completed        bool          `json:"completed"`
+	Incomplete       bool          `json:"incomplete,omitempty"`
+	Error            string        `json:"error,omitempty"`
+	Usage            event.Usage   `json:"usage,omitempty"`
+	StderrTail       string        `json:"stderr_tail,omitempty"`
+	EventsSeen       int           `json:"events_seen"`
+	EventsEmitted    int           `json:"events_emitted"`
+	PermissionDenied bool          `json:"permission_denied,omitempty"`
+	StartedAt        time.Time     `json:"started_at"`
+	EndedAt          time.Time     `json:"ended_at"`
+	PID              int           `json:"pid,omitempty"`
+	PGID             int           `json:"pgid,omitempty"`
+	Duration         time.Duration `json:"duration,omitempty"`
+}
+
+// Runner invokes a specific OpenCode binary. Path/Flags can be set by tests.
+type Runner struct {
+	Path  string
+	Flags map[string]bool
+}
+
+// NewRunner builds a runner from probe capabilities.
+func NewRunner(c Capabilities) *Runner {
+	return &Runner{Path: c.Path, Flags: c.Flags}
+}
+
+// BuildRunArgs builds the OpenCode argument array for an approved request.
+// It fails closed if a required capability is absent rather than silently
+// dropping model/agent/session/permission intent.
+func BuildRunArgs(req RunRequest, flags map[string]bool) ([]string, error) {
+	has := func(names ...string) bool {
+		for _, n := range names {
+			if flags[n] {
+				return true
+			}
+		}
+		return false
+	}
+	if !has("--format") {
+		return nil, errors.New("installed opencode does not advertise --format; structured run events are required")
+	}
+	args := []string{"run", "--format", "json"}
+	if req.Model != "" {
+		if !has("--model", "-m") {
+			return nil, errors.New("installed opencode does not advertise --model")
+		}
+		args = append(args, "--model", req.Model)
+	}
+	if req.Agent != "" {
+		if !has("--agent") {
+			return nil, errors.New("installed opencode does not advertise --agent")
+		}
+		args = append(args, "--agent", req.Agent)
+	}
+	if req.SessionID != "" {
+		if !has("--session", "-s") {
+			return nil, errors.New("installed opencode does not advertise --session; cannot resume this session")
+		}
+		args = append(args, "--session", req.SessionID)
+	}
+	if req.Permissions == "auto" {
+		if !has("--auto") {
+			return nil, errors.New("installed opencode does not advertise --auto; cannot enable auto-approval")
+		}
+		args = append(args, "--auto")
+	}
+	if req.Prompt == "" {
+		return nil, errors.New("approved prompt is empty")
+	}
+	// OpenCode run accepts the message as positional argument(s). Pass the
+	// entire prompt as exactly one argument; no shell interpretation occurs.
+	args = append(args, req.Prompt)
+	return args, nil
+}
+
+// Run executes an approved prompt with OpenCode and normalizes JSON events.
+func (r *Runner) Run(ctx context.Context, req RunRequest) RunResult {
+	res := RunResult{StartedAt: time.Now().UTC()}
+	defer func() {
+		res.EndedAt = time.Now().UTC()
+		res.Duration = res.EndedAt.Sub(res.StartedAt)
+	}()
+	path := r.Path
+	if path == "" {
+		p, err := exec.LookPath("opencode")
+		if err != nil {
+			res.ExitCode = -1
+			res.Error = "opencode not found on PATH"
+			return res
+		}
+		path = p
+	}
+	flags := r.Flags
+	if flags == nil {
+		flags = map[string]bool{"--format": true, "--model": true, "-m": true, "--agent": true, "--session": true, "-s": true, "--auto": true}
+	}
+	args, err := BuildRunArgs(req, flags)
+	if err != nil {
+		res.ExitCode = -1
+		res.Error = err.Error()
+		return res
+	}
+	rootID := "executor"
+	rootName := req.Agent
+	if rootName == "" {
+		rootName = "executor"
+	}
+	rootID = "executor:" + rootName
+	emit := func(e event.Event) {
+		if req.OnEvent == nil {
+			return
+		}
+		if e.Source == "" {
+			e.Source = "executor"
+		}
+		if e.RunID == "" {
+			e.RunID = req.RunID
+		}
+		res.EventsEmitted++
+		req.OnEvent(e)
+	}
+
+	now := func(ts float64) time.Time {
+		if ts > 0 {
+			// OpenCode timestamps are Unix milliseconds.
+			return time.UnixMilli(int64(ts)).UTC()
+		}
+		return time.Now().UTC()
+	}
+
+	var st runStreamState
+	st.rootID = rootID
+	st.res = &res
+	st.emit = emit
+	st.now = now
+	st.req = req
+
+	res.PID = 0
+	pr := proc.Run(ctx, proc.Spec{
+		Path:         path,
+		Args:         args,
+		Dir:          req.Workspace,
+		Env:          nil,
+		MaxLineBytes: 4 << 20,
+		MaxTailBytes: 128 << 10,
+		CancelGrace:  2 * time.Second,
+		OnStart: func(pid, pgid int) {
+			res.PID = pid
+			res.PGID = pgid
+		},
+		OnStdoutLine: func(line string) {
+			st.handleLine(line)
+		},
+		OnStderrLine: func(line string) {
+			st.handleStderr(line)
+		},
+	})
+	res.ExitCode = pr.ExitCode
+	res.Cancelled = pr.Cancelled || ctx.Err() != nil
+	res.StderrTail = redact.Truncate(redact.Clean(pr.StderrTail), 4000)
+	res.EventsSeen = st.linesParsed
+	if res.SessionID == "" {
+		res.SessionID = req.SessionID
+	}
+	res.Usage = st.usage
+	res.PermissionDenied = st.permissionDenied
+
+	switch {
+	case res.Cancelled:
+		res.Error = "cancelled"
+	case pr.Err != nil:
+		res.Error = redact.SanitizeLine(pr.Err.Error())
+		if res.Error == "" {
+			res.Error = "failed to run opencode"
+		}
+	case pr.ExitCode != 0:
+		msg := st.lastError
+		if msg == "" {
+			msg = redact.SanitizeLine(pr.StderrTail)
+		}
+		if msg == "" {
+			msg = "opencode exited with code " + strconv.Itoa(pr.ExitCode)
+		}
+		res.Error = redact.Truncate(msg, 400)
+		if st.sawStepFinish && res.Error != "" {
+			// Steps ran before the failure; keep the error explicit.
+		}
+	default:
+		if st.sawStepFinish {
+			res.Completed = true
+		} else {
+			res.Incomplete = true
+			res.Error = "incomplete stream: opencode exited 0 without a step_finish event"
+		}
+	}
+	return res
+}
+
+type runStreamState struct {
+	rootID           string
+	req              RunRequest
+	res              *RunResult
+	emit             func(event.Event)
+	now              func(float64) time.Time
+	linesParsed      int
+	usage            event.Usage
+	lastError        string
+	sawStepFinish    bool
+	permissionDenied bool
+	stepCount        int
+}
+
+type ocEnvelope struct {
+	Type        string   `json:"type"`
+	Timestamp   float64  `json:"timestamp"`
+	SessionID   string   `json:"sessionID"`
+	Part        *ocPart  `json:"part"`
+	Error       *ocError `json:"error"`
+	Attempt     int      `json:"attempt"`
+	NextRetryAt float64  `json:"nextRetryAt"`
+	Jobs        []ocJob  `json:"jobs"`
+}
+
+type ocError struct {
+	Type    string `json:"type"`
+	Name    string `json:"name"`
+	Message string `json:"message"`
+}
+
+type ocJob struct {
+	ID    string `json:"id"`
+	Kind  string `json:"kind"`
+	Title string `json:"title"`
+}
+
+type ocPart struct {
+	ID        string       `json:"id"`
+	PartID    string       `json:"partID"`
+	SessionID string       `json:"sessionID"`
+	MessageID string       `json:"messageID"`
+	Type      string       `json:"type"`
+	Text      string       `json:"text"`
+	Tool      string       `json:"tool"`
+	State     *ocToolState `json:"state"`
+	Time      *ocTime      `json:"time"`
+	Reason    string       `json:"reason"`
+	Cost      *float64     `json:"cost"`
+	Tokens    *ocTokens    `json:"tokens"`
+}
+
+type ocToolState struct {
+	Status   string         `json:"status"`
+	Input    map[string]any `json:"input"`
+	Output   string         `json:"output"`
+	Title    string         `json:"title"`
+	Error    string         `json:"error"`
+	Metadata map[string]any `json:"metadata"`
+	Time     *ocTime        `json:"time"`
+}
+
+type ocTime struct {
+	Start float64 `json:"start"`
+	End   float64 `json:"end"`
+}
+
+type ocTokens struct {
+	Total     *int64 `json:"total"`
+	Input     *int64 `json:"input"`
+	Output    *int64 `json:"output"`
+	Reasoning *int64 `json:"reasoning"`
+	Cache     *struct {
+		Read  *int64 `json:"read"`
+		Write *int64 `json:"write"`
+	} `json:"cache"`
+}
+
+func (s *runStreamState) handleLine(raw string) {
+	line := strings.TrimSpace(raw)
+	if line == "" {
+		return
+	}
+	var env ocEnvelope
+	if err := json.Unmarshal([]byte(line), &env); err != nil {
+		// Non-JSON stdout is tolerated as sanitized info text.
+		s.emitNormalized(event.Event{
+			ID:       "oc:raw:" + event.Hash(line),
+			Time:     time.Now().UTC(),
+			Type:     event.Info,
+			Text:     redact.Truncate(redact.Clean(line), 400),
+			Source:   "executor",
+			AgentID:  s.rootID,
+			ParentID: "",
+			Status:   "stdout",
+		})
+		return
+	}
+	s.linesParsed++
+	if env.SessionID != "" && s.res.SessionID == "" {
+		s.res.SessionID = env.SessionID
+	}
+	ts := s.now(env.Timestamp)
+	switch env.Type {
+	case "step_start":
+		s.stepCount++
+		part := env.Part
+		id := ""
+		if part != nil {
+			id = part.ID
+		}
+		if id == "" {
+			id = "step-" + strconv.Itoa(s.stepCount)
+		}
+		if s.res.SessionID == "" && part != nil && part.SessionID != "" {
+			s.res.SessionID = part.SessionID
+		}
+		s.emitNormalized(event.Event{
+			ID:       "oc:step_start:" + id,
+			Time:     ts,
+			Type:     event.StepStarted,
+			Source:   "executor",
+			AgentID:  s.rootID,
+			Name:     "step",
+			Status:   "started",
+			Text:     "step " + strconv.Itoa(s.stepCount) + " started",
+			Reported: true,
+		})
+	case "step_finish":
+		s.sawStepFinish = true
+		part := env.Part
+		id := ""
+		reason := ""
+		var usage event.Usage
+		if part != nil {
+			id = part.ID
+			reason = part.Reason
+			if part.Tokens != nil {
+				if part.Tokens.Input != nil {
+					usage.InputTokens = event.Int64(*part.Tokens.Input)
+				}
+				if part.Tokens.Output != nil {
+					usage.OutputTokens = event.Int64(*part.Tokens.Output)
+				}
+				if part.Tokens.Reasoning != nil {
+					usage.ReasoningTokens = event.Int64(*part.Tokens.Reasoning)
+				}
+				if part.Tokens.Total != nil {
+					usage.TotalTokens = event.Int64(*part.Tokens.Total)
+				}
+				if part.Tokens.Cache != nil {
+					if part.Tokens.Cache.Read != nil {
+						usage.CacheReadTokens = event.Int64(*part.Tokens.Cache.Read)
+					}
+					if part.Tokens.Cache.Write != nil {
+						usage.CacheWriteTokens = event.Int64(*part.Tokens.Cache.Write)
+					}
+				}
+				usage.Source = "reported by opencode"
+			}
+			if part.Cost != nil {
+				usage.CostUSD = event.Float64(*part.Cost)
+				if usage.Source == "" {
+					usage.Source = "reported by opencode"
+				}
+			}
+		}
+		if id == "" {
+			id = "step-" + strconv.Itoa(s.stepCount)
+		}
+		if usage.Known() {
+			s.usage.Merge(usage)
+			s.res.Usage = s.usage
+		}
+		var up *event.Usage
+		if usage.Known() {
+			u := usage
+			up = &u
+		}
+		text := "step " + strconv.Itoa(s.stepCount) + " finished"
+		if reason != "" {
+			text += " (" + redact.SanitizeLine(reason) + ")"
+		}
+		s.emitNormalized(event.Event{
+			ID:       "oc:step_finish:" + id,
+			Time:     ts,
+			Type:     event.StepCompleted,
+			Source:   "executor",
+			AgentID:  s.rootID,
+			Name:     "step",
+			Status:   sanitizeToken(reason),
+			Text:     text,
+			Usage:    up,
+			Reported: true,
+		})
+	case "text":
+		part := env.Part
+		if part == nil {
+			return
+		}
+		text := redact.Clean(part.Text)
+		if text == "" {
+			return
+		}
+		start := ""
+		if part.Time != nil {
+			start = strconv.FormatInt(int64(part.Time.Start), 10)
+		}
+		id := event.StableID("oc:text", env.SessionID, part.MessageID, part.ID, start, part.Text)
+		s.emitNormalized(event.Event{
+			ID:       "oc:" + id,
+			Time:     ts,
+			Type:     event.Text,
+			Source:   "executor",
+			AgentID:  s.rootID,
+			Name:     "assistant",
+			Status:   "stream",
+			Text:     redact.Truncate(text, 4000),
+			Reported: true,
+		})
+	case "reasoning":
+		part := env.Part
+		if part == nil {
+			return
+		}
+		text := redact.Clean(part.Text)
+		if text == "" {
+			return
+		}
+		start := ""
+		if part.Time != nil {
+			start = strconv.FormatInt(int64(part.Time.Start), 10)
+		}
+		id := event.StableID("oc:reasoning", env.SessionID, part.MessageID, part.ID, start, part.Text)
+		s.emitNormalized(event.Event{
+			ID:       "oc:" + id,
+			Time:     ts,
+			Type:     event.Reasoning,
+			Source:   "executor",
+			AgentID:  s.rootID,
+			Name:     "reasoning",
+			Status:   "reported",
+			Text:     redact.Truncate(text, 2000),
+			Reported: true,
+		})
+	case "tool_use":
+		s.handleTool(env, ts)
+	case "retry":
+		msg := ""
+		if env.Error != nil {
+			msg = redact.SanitizeLine(env.Error.Message)
+		}
+		s.emitNormalized(event.Event{
+			ID:       "oc:retry:" + strconv.FormatInt(int64(env.Timestamp), 10) + ":" + strconv.Itoa(env.Attempt),
+			Time:     ts,
+			Type:     event.Retry,
+			Source:   "executor",
+			AgentID:  s.rootID,
+			Name:     "retry",
+			Status:   "retrying",
+			Text:     fmt.Sprintf("retry scheduled (attempt %d): %s", env.Attempt, msg),
+			Data:     map[string]any{"attempt": env.Attempt, "error": msg},
+			Reported: true,
+		})
+	case "background_wait":
+		jobs := make([]string, 0, len(env.Jobs))
+		for _, j := range env.Jobs {
+			jobs = append(jobs, j.ID)
+			title := redact.SanitizeLine(j.Title)
+			if title == "" {
+				title = redact.SanitizeLine(j.Kind)
+			}
+			name := title
+			if j.Kind != "" && !strings.Contains(strings.ToLower(title), strings.ToLower(j.Kind)) {
+				name = redact.SanitizeLine(j.Kind) + ": " + title
+			}
+			if name == "" {
+				name = "background job"
+			}
+			// A background job is tracked as an observable wait, not an
+			// active agent; its status is waiting until the run finishes.
+			s.emitNormalized(event.Event{
+				ID:       "oc:bg:" + j.ID + ":" + strconv.FormatInt(int64(env.Timestamp), 10),
+				Time:     ts,
+				Type:     event.AgentStarted,
+				Source:   "executor",
+				AgentID:  "bg:" + j.ID,
+				ParentID: s.rootID,
+				Name:     name,
+				Status:   "waiting",
+				Text:     "background job waiting: " + name,
+				Data:     map[string]any{"role": "background", "kind": j.Kind, "job_id": j.ID},
+				Reported: true,
+			})
+			// Mark waiting rather than active for background jobs.
+			s.emit(event.Event{
+				ID:       "oc:bgwait:" + j.ID + ":" + strconv.FormatInt(int64(env.Timestamp), 10),
+				Time:     ts,
+				Type:     event.BackgroundWait,
+				Source:   "executor",
+				AgentID:  "bg:" + j.ID,
+				ParentID: s.rootID,
+				Name:     name,
+				Status:   "waiting",
+				Text:     "waiting for " + name,
+				Reported: true,
+			})
+		}
+		_ = jobs
+	case "error":
+		msg := "opencode error"
+		if env.Error != nil {
+			if env.Error.Message != "" {
+				msg = redact.SanitizeLine(env.Error.Message)
+			} else if env.Error.Type != "" {
+				msg = redact.SanitizeLine(env.Error.Type)
+			}
+		}
+		s.lastError = msg
+		s.emitNormalized(event.Event{
+			ID:       "oc:error:" + strconv.FormatInt(int64(env.Timestamp), 10) + ":" + event.Hash(msg),
+			Time:     ts,
+			Type:     event.Error,
+			Source:   "executor",
+			AgentID:  s.rootID,
+			Name:     "error",
+			Status:   "error",
+			Text:     msg,
+			Data:     map[string]any{"error": msg},
+			Reported: true,
+		})
+	default:
+		// Unknown event types from future OpenCode versions are recorded as
+		// info without failing the run.
+		s.emitNormalized(event.Event{
+			ID:       "oc:unknown:" + env.Type + ":" + strconv.FormatInt(int64(env.Timestamp), 10) + ":" + event.Hash(line),
+			Time:     ts,
+			Type:     event.Info,
+			Source:   "executor",
+			AgentID:  s.rootID,
+			Name:     redact.SanitizeLine(env.Type),
+			Status:   "unknown",
+			Text:     "unhandled event type: " + redact.SanitizeLine(env.Type),
+			Reported: true,
+		})
+	}
+}
+
+func (s *runStreamState) handleTool(env ocEnvelope, ts time.Time) {
+	part := env.Part
+	if part == nil || part.State == nil {
+		return
+	}
+	st := part.State
+	callID := part.ID
+	if callID == "" {
+		callID = part.PartID
+	}
+	if callID == "" {
+		callID = event.Hash(part.Tool, st.Output, st.Error)
+	}
+	tool := redact.SanitizeLine(part.Tool)
+	if tool == "" {
+		tool = "tool"
+	}
+	// The JSON tool part may also carry the tool name under state.input/name.
+	inputSummary := summarizeInput(st.Input)
+	output := redact.Clean(st.Output)
+	if output == "" && st.Error != "" {
+		output = redact.Clean(st.Error)
+	}
+	eventTime := ts
+	if st.Time != nil && st.Time.End > 0 {
+		eventTime = s.now(st.Time.End)
+	}
+	failed := strings.EqualFold(st.Status, "error") || st.Error != ""
+	evType := event.ToolCompleted
+	status := "completed"
+	if failed {
+		evType = event.ToolFailed
+		status = "error"
+	}
+
+	lowerTool := strings.ToLower(tool)
+	isSubagent := lowerTool == "task" || lowerTool == "subagent" || lowerTool == "agent" || lowerTool == "delegate" || strings.Contains(lowerTool, "subagent")
+	childID := "child:" + callID
+	if isSubagent {
+		childName := firstInputString(st.Input, "subagent_type", "agent", "name", "description")
+		if childName == "" {
+			childName = "subagent"
+		}
+		task := firstInputString(st.Input, "description", "prompt", "task")
+		if task == "" {
+			task = inputSummary
+		}
+		startTime := eventTime
+		if st.Time != nil && st.Time.Start > 0 {
+			startTime = s.now(st.Time.Start)
+		}
+		s.emitNormalized(event.Event{
+			ID:       "oc:agent_started:" + childID,
+			Time:     startTime,
+			Type:     event.AgentStarted,
+			Source:   "executor",
+			AgentID:  childID,
+			ParentID: s.rootID,
+			Name:     redact.SanitizeLine(childName),
+			Status:   "active",
+			Text:     redact.Truncate(redact.SanitizeLine(task), 240),
+			Data:     map[string]any{"role": "subagent", "tool": tool, "call_id": callID},
+			Reported: true,
+		})
+		s.emitNormalized(event.Event{
+			ID:       "oc:tool:" + callID,
+			Time:     eventTime,
+			Type:     evType,
+			Source:   "executor",
+			AgentID:  childID,
+			ParentID: s.rootID,
+			Name:     tool,
+			Status:   status,
+			Text:     toolSummary(tool, inputSummary, output, st.Error),
+			Data: map[string]any{
+				"tool": tool, "input": inputSummary, "output": redact.Truncate(output, 2000),
+				"error": redact.SanitizeLine(st.Error), "title": redact.SanitizeLine(st.Title),
+				"subagent": true,
+			},
+			Reported: true,
+		})
+		childStatus := "done"
+		if failed {
+			childStatus = "failed"
+		}
+		s.emitNormalized(event.Event{
+			ID:       "oc:agent_completed:" + childID,
+			Time:     eventTime,
+			Type:     event.AgentCompleted,
+			Source:   "executor",
+			AgentID:  childID,
+			ParentID: s.rootID,
+			Name:     redact.SanitizeLine(childName),
+			Status:   childStatus,
+			Text:     redact.Truncate(redact.SanitizeLine(task), 240),
+			Data:     map[string]any{"role": "subagent", "error": redact.SanitizeLine(st.Error)},
+			Reported: true,
+		})
+		s.emitNormalized(event.Event{
+			ID:       "oc:parenttool:" + callID,
+			Time:     eventTime,
+			Type:     event.Info,
+			Source:   "executor",
+			AgentID:  s.rootID,
+			Name:     tool,
+			Status:   status,
+			Text:     "delegated to " + redact.SanitizeLine(childName) + " via " + tool,
+			Reported: true,
+		})
+		return
+	}
+
+	s.emitNormalized(event.Event{
+		ID:      "oc:tool:" + callID,
+		Time:    eventTime,
+		Type:    evType,
+		Source:  "executor",
+		AgentID: s.rootID,
+		Name:    tool,
+		Status:  status,
+		Text:    toolSummary(tool, inputSummary, output, st.Error),
+		Data: map[string]any{
+			"tool": tool, "input": inputSummary, "output": redact.Truncate(output, 2000),
+			"error": redact.SanitizeLine(st.Error), "title": redact.SanitizeLine(st.Title),
+		},
+		Reported: true,
+	})
+	if testName, testStatus, detail, ok := detectReportedTest(tool, inputSummary, st.Title, output, st.Error, failed); ok {
+		s.emitNormalized(event.Event{
+			ID:       "oc:test:" + callID,
+			Time:     eventTime,
+			Type:     event.TestResult,
+			Source:   "executor",
+			AgentID:  s.rootID,
+			Name:     testName,
+			Status:   testStatus,
+			Text:     testName + " — " + testStatus,
+			Data:     map[string]any{"detail": redact.Truncate(detail, 800)},
+			Reported: true,
+		})
+	}
+}
+
+func (s *runStreamState) handleStderr(raw string) {
+	line := strings.TrimSpace(redact.StripANSI(raw))
+	if line == "" {
+		return
+	}
+	lower := strings.ToLower(line)
+	if strings.Contains(lower, "permission") && (strings.Contains(lower, "auto-reject") || strings.Contains(lower, "auto reject") || strings.Contains(lower, "rejected") || strings.Contains(lower, "requested")) {
+		s.permissionDenied = true
+		s.emitNormalized(event.Event{
+			ID:      "oc:permission:" + event.Hash(line),
+			Time:    time.Now().UTC(),
+			Type:    event.PermissionAsked,
+			Source:  "executor",
+			AgentID: s.rootID,
+			Name:    "permission",
+			Status:  "auto-rejected",
+			Text:    redact.Truncate(redact.Clean(line), 300),
+			Data: map[string]any{
+				"recovery": "OpenCode non-interactive run auto-rejects permission requests; set permissions to auto (--auto) in /settings or answer in OpenCode.",
+			},
+			Reported: true,
+		})
+	}
+}
+
+func (s *runStreamState) emitNormalized(e event.Event) {
+	if e.RunID == "" {
+		e.RunID = s.req.RunID
+	}
+	if e.Time.IsZero() {
+		e.Time = time.Now().UTC()
+	}
+	if e.Reported {
+		e.Verified = false
+	}
+	s.emit(e)
+}
+
+func summarizeInput(m map[string]any) string {
+	if len(m) == 0 {
+		return ""
+	}
+	keys := []string{"command", "cmd", "filePath", "file_path", "path", "pattern", "query", "description", "prompt", "url", "subagent_type", "agent"}
+	var parts []string
+	for _, k := range keys {
+		if v, ok := m[k]; ok {
+			if str := scalarString(v); str != "" {
+				parts = append(parts, redact.SanitizeLine(str))
+			}
+		}
+	}
+	if len(parts) == 0 {
+		// Stable summary of remaining keys.
+		ks := make([]string, 0, len(m))
+		for k := range m {
+			ks = append(ks, k)
+		}
+		sort.Strings(ks)
+		for _, k := range ks {
+			if str := scalarString(m[k]); str != "" {
+				parts = append(parts, k+"="+redact.SanitizeLine(str))
+			}
+			if len(parts) >= 3 {
+				break
+			}
+		}
+	}
+	return redact.Truncate(strings.Join(parts, " · "), 300)
+}
+
+func scalarString(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case bool:
+		return strconv.FormatBool(x)
+	case []any:
+		var parts []string
+		for _, item := range x {
+			if s := scalarString(item); s != "" {
+				parts = append(parts, s)
+			}
+		}
+		return strings.Join(parts, " ")
+	}
+	return ""
+}
+
+func firstInputString(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := m[k]; ok {
+			if s := redact.SanitizeLine(scalarString(v)); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func toolSummary(tool, input, output, errMsg string) string {
+	base := tool
+	if input != "" {
+		base += " · " + input
+	}
+	if errMsg != "" {
+		base += " — " + redact.SanitizeLine(errMsg)
+	} else if output != "" {
+		first := firstNonEmptyLine(output)
+		if first != "" {
+			base += " → " + first
+		}
+	}
+	return redact.Truncate(base, 400)
+}
+
+func firstNonEmptyLine(s string) string {
+	for _, l := range strings.Split(s, "\n") {
+		if t := strings.TrimSpace(l); t != "" {
+			return redact.Truncate(t, 140)
+		}
+	}
+	return ""
+}
+
+func detectReportedTest(tool, input, title, output, errMsg string, failed bool) (name, status, detail string, ok bool) {
+	lowerTool := strings.ToLower(tool)
+	combined := strings.ToLower(input + "\n" + title + "\n" + output)
+	testTool := lowerTool == "bash" || lowerTool == "shell" || lowerTool == "execute" || lowerTool == "terminal" || strings.Contains(lowerTool, "bash") || strings.Contains(lowerTool, "shell")
+	testHint := false
+	for _, hint := range []string{"go test", "pytest", "npm test", "npm run test", "cargo test", "make test", "bun test", "vitest", "jest", "ctest", "rspec", "dotnet test", "mvn test", "gradle test"} {
+		if strings.Contains(combined, hint) {
+			testHint = true
+			break
+		}
+	}
+	if !testHint {
+		for _, l := range strings.Split(output, "\n") {
+			t := strings.TrimSpace(l)
+			if strings.HasPrefix(t, "--- PASS") || strings.HasPrefix(t, "--- FAIL") || strings.HasPrefix(t, "ok  ") || t == "PASS" || t == "FAIL" || strings.HasPrefix(t, "FAIL\t") {
+				testHint = true
+				break
+			}
+		}
+	}
+	if !testTool || !testHint {
+		return "", "", "", false
+	}
+	name = redact.SanitizeLine(title)
+	if name == "" {
+		name = redact.SanitizeLine(input)
+	}
+	if name == "" {
+		name = "test command"
+	}
+	name = redact.Truncate(name, 100)
+	status = "reported pass"
+	lowerOut := strings.ToLower(output)
+	if failed || errMsg != "" || strings.Contains(output, "--- FAIL") || strings.Contains(lowerOut, "\nfail") || strings.HasPrefix(lowerOut, "fail") || strings.Contains(output, "FAIL\t") || strings.Contains(output, "FAILED") {
+		status = "reported fail"
+	}
+	return name, status, output + "\n" + errMsg, true
+}
+
+func sanitizeToken(s string) string {
+	s = strings.ToLower(redact.SanitizeLine(s))
+	if len(s) > 32 {
+		s = s[:32]
+	}
+	return s
+}
