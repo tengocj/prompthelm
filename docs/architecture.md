@@ -20,7 +20,7 @@ approval, and reports only observed evidence from OpenCode and Git.
 | `internal/storage` | Path resolution, atomic restrictive file writes, run journal load/save/list, retention pruning, transcript storage |
 | `internal/settings` | Validated global settings, project overrides, trust list, favorites, key bindings, atomic saves |
 | `internal/redact` | Control-sequence sanitization, ANSI stripping/width helpers, secret redaction, bounded truncation |
-| `internal/tui` | Bubble Tea model, onboarding/home/planning/brief/context/preview/approval/run/settings/runs views, composer, theme, activity rendering |
+| `internal/tui` | Bubble Tea model, onboarding, home, planning, brief, context, preview, approval, run, settings, and runs views, composer, theme, and activity rendering |
 
 ## Lifecycle
 

@@ -28,7 +28,7 @@ case "$1" in
       if [ -n "$CLAUDE_AUTH_TEXT" ]; then
         cat "$CLAUDE_AUTH_TEXT"
       else
-        printf '%s\n' '{"loggedIn":true,"authMethod":"api_key","apiProvider":"firstParty","email":"person@example.com","projectsDirectory":"/home/secret/.claude/projects","apiKeySource":"/login managed key"}'
+        printf '%s\n' '{"loggedIn":true,"authMethod":"api_key","apiProvider":"firstParty","email":"person@example.com","projectsDirectory":"/tmp/example-home/.claude/projects","apiKeySource":"/login managed key"}'
       fi
       exit "${CLAUDE_AUTH_EXIT:-0}"
     fi

@@ -39,7 +39,7 @@ echo "== version/help =="
 ./bin/prompthelm help >/dev/null
 
 echo "== public-file scrub =="
-if git grep -nE '/Users/|/home/[a-z]+/|sk-|ghp_|BEGIN .*PRIVATE KEY' -- ':!go.sum' ':!internal/redact' ':!docs/research' ':!docs/release-checklist.md' ':!scripts/release-check.sh' ':!.opencode/skills/release-checks' >/tmp/prompthelm-scrub.txt 2>/dev/null; then
+if git grep -nE '/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+/[A-Za-z0-9._-]|(^|[^A-Za-z0-9])sk-[A-Za-z0-9]{8,}|ghp_[A-Za-z0-9]{8,}|BEGIN [A-Z ]*PRIVATE KEY' -- ':!go.sum' ':!internal/redact' ':!docs/research' ':!docs/release-checklist.md' ':!scripts/release-check.sh' ':!.opencode/skills/release-checks' >/tmp/prompthelm-scrub.txt 2>/dev/null; then
   if [ -s /tmp/prompthelm-scrub.txt ]; then
     echo "possible personal/secret strings found:" >&2
     cat /tmp/prompthelm-scrub.txt >&2

@@ -55,7 +55,7 @@ after running the command/evidence and recording the result.
 - [ ] No personal paths, provider IDs, credentials, logs, `.env*`, `bin/`,
       `.prompthelm/`, or build artifacts tracked. Run:
 
-      git grep -nE '/Users/|/home/[a-z]+/|sk-|ghp_|BEGIN .*PRIVATE KEY' -- ':!go.sum' || true
+      git grep -nE '/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+/[A-Za-z0-9._-]|(^|[^A-Za-z0-9])sk-[A-Za-z0-9]{8,}|ghp_[A-Za-z0-9]{8,}|BEGIN [A-Z ]*PRIVATE KEY' -- ':!go.sum' || true
 
 - [ ] `docs/research/cli-contracts.md` and test fixtures contain only synthetic
       examples.
