@@ -1,0 +1,1672 @@
+package tui
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/prompthelm/prompthelm/internal/app"
+	"github.com/prompthelm/prompthelm/internal/brief"
+	"github.com/prompthelm/prompthelm/internal/event"
+	"github.com/prompthelm/prompthelm/internal/executor"
+	"github.com/prompthelm/prompthelm/internal/git"
+	"github.com/prompthelm/prompthelm/internal/planner"
+	"github.com/prompthelm/prompthelm/internal/redact"
+	"github.com/prompthelm/prompthelm/internal/settings"
+	"github.com/prompthelm/prompthelm/internal/state"
+	"github.com/prompthelm/prompthelm/internal/storage"
+)
+
+func (m *Model) tickCmd(seq int) tea.Cmd {
+	return tea.Tick(120*time.Millisecond, func(time.Time) tea.Msg {
+		return tickMsg{seq: seq}
+	})
+}
+
+func (m *Model) waitPlanEvent(ch <-chan event.Event, id int) tea.Cmd {
+	return func() tea.Msg {
+		ev, ok := <-ch
+		if !ok {
+			return nil
+		}
+		return planEventMsg{ev: ev, reqID: id}
+	}
+}
+
+func (m *Model) waitRunEvent(ch <-chan event.Event, runID string) tea.Cmd {
+	return func() tea.Msg {
+		ev, ok := <-ch
+		if !ok {
+			return execClosedMsg{runID: runID}
+		}
+		return execEventMsg{ev: ev, runID: runID}
+	}
+}
+
+// ---- Home ----
+
+func (m *Model) updateHome(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+	if key == m.svc.Settings.Keys.Palette {
+		m.openPalette()
+		return m, nil
+	}
+	switch key {
+	case "esc":
+		if m.composer.Value() != "" {
+			m.composer.Reset()
+			return m, nil
+		}
+	case "ctrl+o":
+		return m.openContext(ModeHome)
+	}
+	submitted := m.composer.HandleKey(msg)
+	if submitted {
+		val := strings.TrimSpace(m.composer.Value())
+		if val == "" {
+			return m, nil
+		}
+		if strings.HasPrefix(val, "/") {
+			m.composer.Reset()
+			return m.executeCommandFrom(parseSlash(val), ModeHome)
+		}
+		m.composer.Reset()
+		m.startTask(val)
+		return m, m.startPlanning(false, m.task)
+	}
+	return m, nil
+}
+
+func parseSlash(val string) string {
+	f := strings.Fields(val)
+	if len(f) == 0 {
+		return ""
+	}
+	name := strings.TrimPrefix(f[0], "/")
+	return strings.ToLower(name)
+}
+
+func (m *Model) startTask(task string) {
+	m.task = task
+	m.transcript = []planner.Turn{{Role: "user", Text: task}}
+	m.questions = nil
+	m.questionsMsg = ""
+	m.plannerBrief = nil
+	m.prevPlannerBrief = nil
+	m.brief = nil
+	m.briefVersion = 0
+	m.fieldIdx = 0
+	m.approvalDirty = false
+	m.approvalReason = ""
+	m.pendingResume = nil
+	m.plannerUsage = nil
+	m.planEvents = nil
+	run := m.svc.NewRun(m.now(), m.isDemoPlanner(), task)
+	run.Planner = m.planner
+	run.ExecutorModel = m.model
+	run.AgentName = m.agent
+	m.run = run
+	m.saveRunQuiet()
+}
+
+func (m *Model) isDemoPlanner() bool {
+	return m.planner == settings.PlannerDemo
+}
+
+func (m *Model) isDemoExecution() bool {
+	if m.opt.Demo {
+		return true
+	}
+	return m.planner == settings.PlannerDemo && (m.model == "" || m.model == "demo/synthetic")
+}
+
+func (m *Model) selectedContextPaths() []string {
+	var out []string
+	for p := range m.selected {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (m *Model) selectedBytes() int64 {
+	var total int64
+	for _, c := range m.candidates {
+		if m.selected[c.Path] {
+			total += c.Size
+		}
+	}
+	return total
+}
+
+func (m *Model) viewHome() string {
+	body := []string{}
+	body = append(body, m.st.Title.Render("What should we build?"))
+	body = append(body, "")
+
+	plannerLine := m.planner
+	_, _, capsLine := m.capabilitySummary(m.planner)
+	body = append(body, m.st.Muted.Render("Planner    ")+m.st.Text.Render(plannerLine)+m.st.Subtle.Render(" · "+capsLine))
+	model := m.model
+	if model == "" {
+		model = "(choose in /model before executing)"
+	}
+	if m.isDemoExecution() {
+		model = "demo/synthetic (offline simulation)"
+	}
+	body = append(body, m.st.Muted.Render("Executor   ")+m.st.Text.Render("OpenCode")+m.st.Muted.Render(" · model ")+m.st.Text.Render(model))
+	ctx := fmt.Sprintf("%d file(s) · %s", len(m.selected), humanSize(m.selectedBytes()))
+	body = append(body, m.st.Muted.Render("Context    ")+m.st.Text.Render(ctx)+m.st.Subtle.Render(" · /context to pick files copied into the isolated planner dir"))
+	body = append(body, m.st.Muted.Render("Policy     ")+m.st.Text.Render(m.svc.Settings.Permissions)+m.st.Subtle.Render(" permissions · auto-commit ")+m.st.Text.Render(onOff(m.svc.Settings.AutoCommit)))
+	if len(m.transcript) > 0 && m.brief == nil {
+		body = append(body, m.st.Muted.Render("Conversation ")+m.st.Text.Render(fmt.Sprintf("%d turn(s) · /brief resumes the brief", len(m.transcript))))
+	}
+	if m.opt.Demo {
+		body = append(body, m.st.Accent.Render("Offline guided demo — synthetic planner + executor, no network or CLI needed."))
+	}
+	if m.svc.ProjectOK && !m.svc.Trusted {
+		body = append(body, m.st.Warning.Render("▲ Repository settings present but untrusted — /trust to review (.prompthelm/config.json)"))
+	}
+	body = append(body, "")
+
+	// Composer block with a restrained focus rule.
+	compLines := strings.Split(m.composer.View(m.st), "\n")
+	for i, l := range compLines {
+		prefix := "  "
+		if m.composer.Focused() && i == 0 {
+			prefix = m.st.Accent.Render("▸ ")
+		} else {
+			prefix = m.st.Subtle.Render("│ ")
+		}
+		body = append(body, prefix+l)
+	}
+	body = append(body, m.st.Subtle.Render("  ── enter send · ctrl+j newline · paste supported · /help commands"))
+	hints := "type a task or /command · ctrl+k palette · ctrl+o context · /help"
+	return m.frame(body, hints)
+}
+
+func onOff(b bool) string {
+	if b {
+		return "on"
+	}
+	return "off"
+}
+
+// ---- Planning lifecycle ----
+
+func (m *Model) startPlanning(revision bool, taskForRequest string) tea.Cmd {
+	files, err := app.ReadContextFiles(m.workspace, m.selectedContextPaths())
+	if err != nil {
+		return m.setError("context: " + err.Error())
+	}
+	base := filepath.Join(m.opt.Paths.DataDir, "tmp")
+	dir, err := app.PrepareIsolatedDir(base, files)
+	if err != nil {
+		return m.setError("planner dir: " + err.Error())
+	}
+	adapter, err := app.PlannerFor(m.planner)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return m.setError(err.Error())
+	}
+	transcript := append([]planner.Turn(nil), m.transcript...)
+	req := planner.Request{
+		Task:        taskForRequest,
+		Transcript:  transcript,
+		IsolatedDir: dir,
+		Context:     files,
+		Revision:    revision,
+	}
+	if !m.isDemoPlanner() {
+		req.Model = m.plannerModel
+	}
+	if revision && m.brief != nil {
+		prev := m.brief.Clone()
+		req.PreviousBrief = &prev
+	}
+	m.planID++
+	id := m.planID
+	ch := make(chan event.Event, 256)
+	m.planCh = ch
+	req.OnEvent = func(e event.Event) {
+		select {
+		case ch <- e:
+		default:
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.cancelPlan = cancel
+	m.planElapsed = m.now()
+	m.planEvents = nil
+	m.errMsg = ""
+	m.status = ""
+	m.mode = ModeThinking
+	m.tickSeq++
+	seq := m.tickSeq
+	planCmd := func() tea.Msg {
+		resp, perr := adapter.Plan(ctx, req)
+		close(ch)
+		_ = os.RemoveAll(dir)
+		return planDoneMsg{resp: resp, err: perr, reqID: id, revision: revision}
+	}
+	return tea.Batch(m.waitPlanEvent(ch, id), planCmd, m.tickCmd(seq))
+}
+
+func (m *Model) handlePlanDone(msg planDoneMsg) tea.Cmd {
+	if msg.err != nil {
+		if msg.revision && m.brief != nil {
+			m.mode = ModeBrief
+		} else {
+			m.mode = ModeHome
+			m.composer.Focus(true)
+		}
+		return m.setError("planning " + m.planner + " failed: " + redact.SanitizeLine(msg.err.Error()))
+	}
+	resp := msg.resp
+	if resp.Usage != nil {
+		m.plannerUsage = resp.Usage
+	}
+	reply := resp.Reply
+	switch reply.Kind {
+	case "questions":
+		m.questions = reply.Questions
+		m.questionsMsg = redact.Clean(reply.Message)
+		m.transcript = append(m.transcript, planner.Turn{Role: "planner", Text: strings.Join(reply.Questions, "\n")})
+		m.answer.Reset()
+		m.layoutComposers()
+		m.answer.Focus(true)
+		m.composer.Focus(false)
+		m.mode = ModeQuestions
+		m.errMsg = ""
+		return nil
+	case "brief":
+		if reply.Brief == nil {
+			m.mode = ModeHome
+			return m.setError("planner returned an empty brief")
+		}
+		if msg.revision {
+			if m.plannerBrief != nil {
+				m.prevPlannerBrief = m.plannerBrief
+			}
+		} else {
+			m.prevPlannerBrief = nil
+		}
+		b := reply.Brief.Clone()
+		b.Normalize()
+		m.plannerBrief = &b
+		work := b.Clone()
+		m.brief = &work
+		m.briefVersion++
+		m.fieldIdx = 0
+		m.approvalDirty = false
+		m.approvalReason = ""
+		m.prompt = work.Render()
+		m.questions = nil
+		if reply.Message != "" {
+			m.transcript = append(m.transcript, planner.Turn{Role: "planner", Text: redact.Clean(reply.Message)})
+		}
+		if m.run == nil {
+			m.run = m.svc.NewRun(m.now(), m.isDemoPlanner(), m.task)
+		}
+		runBrief := work.Clone()
+		m.run.Brief = &runBrief
+		m.run.Prompt = m.prompt
+		m.run.PromptHash = event.Hash(m.prompt)
+		m.run.Planner = m.planner
+		m.run.Status = state.StatusReady
+		m.run.UpdatedAt = m.now()
+		m.saveRunQuiet()
+		m.mode = ModeBrief
+		m.errMsg = ""
+		return m.setStatus(fmt.Sprintf("Brief ready (v%d) — review, edit, or approve", m.briefVersion))
+	}
+	m.mode = ModeHome
+	return m.setError("planner returned an unexpected reply")
+}
+
+func (m *Model) updateThinking(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		if m.cancelPlan != nil {
+			m.cancelPlan()
+		}
+		m.planID++
+		m.mode = ModeHome
+		m.composer.Focus(true)
+		return m, m.setStatus("Planning cancelled")
+	}
+	return m, nil
+}
+
+func (m *Model) viewThinking() string {
+	spinner := []string{"◐", "◓", "◑", "◒"}
+	frame := spinner[m.spinnerFrame%len(spinner)]
+	elapsed := m.now().Sub(m.planElapsed).Round(100 * time.Millisecond)
+	body := []string{
+		m.st.Title.Render(frame + " Planning with " + m.planner + "…"),
+		"",
+		m.st.Text.Render(fmt.Sprintf("Elapsed %s · read-only · tool-restricted · isolated directory", elapsed)),
+		m.st.Muted.Render(fmt.Sprintf("Context: %d file(s) · %s copied into a clean temp dir", len(m.selected), humanSize(m.selectedBytes()))),
+		m.st.Muted.Render("The planner never sees your working tree unless you selected files."),
+		"",
+	}
+	if m.isDemoPlanner() {
+		body = append(body, m.st.Accent.Render("Offline demo planner — deterministic scripted reply, no model call."))
+	} else {
+		body = append(body, m.st.Muted.Render("Exact payload is viewable from the composer with /preview."))
+	}
+	body = append(body, "")
+	if len(m.planEvents) > 0 {
+		body = append(body, m.st.Heading.Render("Observed planner activity"))
+		for _, l := range m.planEvents {
+			body = append(body, m.st.Subtle.Render(clipPlain(l, max(10, m.w-2))))
+		}
+	} else {
+		body = append(body, m.st.Subtle.Render("Waiting for the first observed planner event…"))
+	}
+	return m.frame(body, "esc cancel planning")
+}
+
+func (m *Model) updateQuestions(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if msg.String() == "esc" {
+		m.mode = ModeHome
+		m.answer.Focus(false)
+		m.composer.Focus(true)
+		return m, m.setStatus("Clarification cancelled — task kept in composer")
+	}
+	if m.answer.HandleKey(msg) {
+		val := strings.TrimSpace(m.answer.Value())
+		if val == "" {
+			return m, nil
+		}
+		m.answer.Reset()
+		m.answer.Focus(false)
+		m.transcript = append(m.transcript, planner.Turn{Role: "user", Text: val})
+		m.task = val
+		if m.run != nil {
+			m.run.Task = m.task
+			m.run.Planner = m.planner
+		}
+		return m, m.startPlanning(false, m.task)
+	}
+	return m, nil
+}
+
+func (m *Model) viewQuestions() string {
+	body := []string{m.st.Title.Render("The planner needs a little context")}
+	if m.questionsMsg != "" {
+		body = append(body, m.st.Muted.Render(clipPlain(redact.Clean(m.questionsMsg), max(10, m.w-2))))
+	}
+	body = append(body, "")
+	for i, q := range m.questions {
+		for j, line := range wrapPlain(fmt.Sprintf("%d. %s", i+1, redact.Clean(q)), max(10, m.w-4)) {
+			if j == 0 {
+				body = append(body, m.st.Accent.Render("◆ ")+m.st.Text.Render(line))
+			} else {
+				body = append(body, "  "+m.st.Text.Render(line))
+			}
+		}
+	}
+	body = append(body, "")
+	body = append(body, m.st.Muted.Render("Your answer (multiline paste supported; ctrl+j newline):"))
+	compLines := strings.Split(m.answer.View(m.st), "\n")
+	for i, l := range compLines {
+		prefix := m.st.Subtle.Render("│ ")
+		if m.answer.Focused() && i == 0 {
+			prefix = m.st.Accent.Render("▸ ")
+		}
+		body = append(body, prefix+l)
+	}
+	return m.frame(body, "enter send answer · ctrl+j newline · esc cancel · ctrl+c cancel")
+}
+
+// ---- Brief ----
+
+func equalBrief(a, b *brief.Brief) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Render() == b.Render()
+}
+
+func (m *Model) updateBrief(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	fields := m.briefFields()
+	switch msg.String() {
+	case "up", "k":
+		if m.fieldIdx > 0 {
+			m.fieldIdx--
+		}
+	case "down", "j":
+		if m.fieldIdx < len(fields)-1 {
+			m.fieldIdx++
+		}
+	case "e", "enter":
+		if m.brief == nil {
+			return m, nil
+		}
+		m.editField = fields[m.fieldIdx]
+		m.editor.Reset()
+		m.editor.SetValue(m.brief.Get(m.editField))
+		m.editor.SetWidth(max(8, m.w-2))
+		m.editor.SetMaxLines(12)
+		m.editor.Focus(true)
+		m.mode = ModeBriefEdit
+		m.errMsg = ""
+	case "a":
+		if m.brief == nil {
+			return m, nil
+		}
+		cp := m.brief.Clone()
+		cp.Normalize()
+		if err := cp.Validate(); err != nil {
+			return m, m.setError(err.Error() + " — press e to edit the objective")
+		}
+		m.brief = &cp
+		m.enterApproval()
+		return m, nil
+	case "r":
+		if m.brief == nil {
+			return m, nil
+		}
+		m.revise.Reset()
+		m.revise.SetWidth(max(8, m.w-2))
+		m.revise.SetMaxLines(5)
+		m.revise.Focus(true)
+		m.mode = ModeRevise
+		m.errMsg = ""
+	case "d":
+		m.openBriefDiff()
+	case "c":
+		if m.brief == nil {
+			return m, nil
+		}
+		if err := app.CopyToClipboard(m.brief.Render()); err != nil {
+			return m, m.setError(err.Error())
+		}
+		return m, m.setStatus("Copied the exact prompt to the clipboard")
+	case "s":
+		if m.brief == nil {
+			return m, nil
+		}
+		return m, m.saveBrief()
+	case "p":
+		return m.openPreview(ModeBrief)
+	case "esc":
+		m.brief = nil
+		m.mode = ModeHome
+		m.composer.Focus(true)
+		return m, m.setStatus("Brief cancelled — task kept in composer")
+	}
+	return m, nil
+}
+
+func (m *Model) briefFields() []brief.Field {
+	if m.brief == nil {
+		return (&brief.Brief{}).Fields()
+	}
+	return m.brief.Fields()
+}
+
+func (m *Model) openBriefDiff() {
+	if m.brief == nil {
+		return
+	}
+	var from *brief.Brief
+	title := "Brief diff"
+	switch {
+	case !equalBrief(m.brief, m.plannerBrief) && m.plannerBrief != nil:
+		from = m.plannerBrief
+		title = "Brief diff — edits since planner output ( - planner · + current )"
+	case m.prevPlannerBrief != nil:
+		from = m.prevPlannerBrief
+		title = "Brief diff — planner revision ( - previous · + revised )"
+	default:
+		from = nil
+		title = "Brief diff — initial brief (no previous version)"
+	}
+	m.diffText = brief.Diff(from, *m.brief)
+	m.diffTitle = title
+	m.diffStyled = true
+	m.diffReturn = ModeBrief
+	m.diffScroll = 0
+	m.mode = ModeDiff
+}
+
+func (m *Model) saveBrief() tea.Cmd {
+	if m.brief == nil {
+		return nil
+	}
+	if m.run == nil {
+		m.run = m.svc.NewRun(m.now(), m.isDemoPlanner(), m.task)
+	}
+	dir := filepath.Join(m.opt.Paths.DataDir, "briefs")
+	path := filepath.Join(dir, m.run.ID+".md")
+	if err := storage.AtomicWriteFile(path, []byte(m.brief.Render()), 0o600); err != nil {
+		return m.setError("save brief: " + err.Error())
+	}
+	return m.setStatus("Brief saved: " + path)
+}
+
+func (m *Model) viewBrief() string {
+	if m.brief == nil {
+		return m.frame([]string{m.st.Muted.Render("No brief loaded.")}, "esc back")
+	}
+	body := []string{}
+	meta := fmt.Sprintf("Planner: %s · brief v%d · editable copy", m.planner, m.briefVersion)
+	if m.plannerUsage != nil && m.plannerUsage.Known() {
+		meta += " · planner " + m.usageBrief(*m.plannerUsage)
+	}
+	body = append(body, m.st.Title.Render("Review the execution brief"))
+	body = append(body, m.st.Muted.Render(clipPlain(meta, max(10, m.w-2))))
+	body = append(body, "")
+	fields := m.briefFields()
+	changed := !equalBrief(m.brief, m.plannerBrief)
+	for i, f := range fields {
+		label := brief.Label(f)
+		val := m.brief.Get(f)
+		if f == brief.FieldCommitPolicy && val == "" {
+			val = "(default: do not commit)"
+		}
+		if i == m.fieldIdx {
+			body = append(body, m.st.Selected.Render("▸ "+label))
+			wrapped := wrapPlain(val, max(8, m.w-4))
+			if len(wrapped) > 5 {
+				wrapped = append(wrapped[:5], "…")
+			}
+			if len(wrapped) == 1 && wrapped[0] == "" {
+				wrapped = []string{"(empty — press e to edit)"}
+			}
+			for _, l := range wrapped {
+				body = append(body, "    "+m.st.Text.Render(l))
+			}
+		} else {
+			one := strings.Join(strings.Fields(val), " ")
+			if one == "" {
+				one = "(empty)"
+			}
+			body = append(body, "  "+m.st.Muted.Render(fmt.Sprintf("%-17s ", label))+m.st.Subtle.Render(clipPlain(one, max(8, m.w-22))))
+		}
+	}
+	body = append(body, "")
+	if changed {
+		body = append(body, m.st.Warning.Render("▲ Edited since planner output — approve to reconfirm the exact prompt."))
+	} else {
+		body = append(body, m.st.Subtle.Render("Generated text is data only; nothing is executed until you approve."))
+	}
+	hints := "↑↓ field · e edit · a approve · r revise · d diff · c copy · s save · p payload · esc cancel"
+	return m.frame(body, hints)
+}
+
+func (m *Model) updateBriefEdit(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if msg.String() == "esc" {
+		m.editor.Focus(false)
+		m.mode = ModeBrief
+		return m, nil
+	}
+	if m.editor.HandleKey(msg) {
+		val := m.editor.Value()
+		cp := m.brief.Clone()
+		cp.Set(m.editField, val)
+		cp.Normalize()
+		if err := cp.Validate(); err != nil {
+			return m, m.setError(err.Error())
+		}
+		worked := m.brief
+		m.brief = &cp
+		if !equalBrief(worked, m.brief) {
+			m.briefVersion++
+			m.approvalDirty = true
+			m.approvalReason = "brief edited (" + string(m.editField) + ")"
+			m.prompt = m.brief.Render()
+			if m.run != nil {
+				rb := m.brief.Clone()
+				m.run.Brief = &rb
+				m.run.Prompt = m.prompt
+				m.run.PromptHash = event.Hash(m.prompt)
+				m.run.Status = state.StatusReady
+				m.saveRunQuiet()
+			}
+		}
+		m.editor.Focus(false)
+		m.mode = ModeBrief
+		return m, m.setStatus("Updated " + brief.Label(m.editField) + " (brief v" + fmt.Sprint(m.briefVersion) + ")")
+	}
+	return m, nil
+}
+
+func (m *Model) viewBriefEdit() string {
+	body := []string{
+		m.st.Title.Render("Edit " + brief.Label(m.editField)),
+		m.st.Muted.Render("Enter saves · Ctrl+J or Alt+Enter inserts a newline · Esc cancels"),
+	}
+	if brief.IsList(m.editField) {
+		body = append(body, m.st.Subtle.Render("One list item per line."))
+	}
+	body = append(body, "")
+	compLines := strings.Split(m.editor.View(m.st), "\n")
+	for i, l := range compLines {
+		prefix := m.st.Subtle.Render("│ ")
+		if i == 0 {
+			prefix = m.st.Accent.Render("▸ ")
+		}
+		body = append(body, prefix+l)
+	}
+	return m.frame(body, "enter save · ctrl+j newline · esc cancel")
+}
+
+func (m *Model) updateRevise(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if msg.String() == "esc" {
+		m.revise.Focus(false)
+		m.mode = ModeBrief
+		return m, nil
+	}
+	if m.revise.HandleKey(msg) {
+		val := strings.TrimSpace(m.revise.Value())
+		if val == "" {
+			return m, nil
+		}
+		m.revise.Reset()
+		m.revise.Focus(false)
+		m.transcript = append(m.transcript, planner.Turn{Role: "user", Text: val})
+		return m, m.startPlanning(true, val)
+	}
+	return m, nil
+}
+
+func (m *Model) viewRevise() string {
+	body := []string{
+		m.st.Title.Render("Revise the brief with " + m.planner),
+		m.st.Muted.Render("The planner receives the previous brief JSON plus your instruction."),
+		"",
+	}
+	if m.brief != nil {
+		body = append(body, m.st.Subtle.Render("Current: "+clipPlain(m.brief.Summary(max(12, m.w-12)), max(10, m.w-11))))
+		body = append(body, "")
+	}
+	compLines := strings.Split(m.revise.View(m.st), "\n")
+	for i, l := range compLines {
+		prefix := m.st.Subtle.Render("│ ")
+		if i == 0 {
+			prefix = m.st.Accent.Render("▸ ")
+		}
+		body = append(body, prefix+l)
+	}
+	return m.frame(body, "enter request revision · ctrl+j newline · esc back")
+}
+
+func (m *Model) usageBrief(u event.Usage) string {
+	var parts []string
+	if t := u.TokenTotal(); t != nil {
+		parts = append(parts, fmt.Sprintf("%d tokens", *t))
+	}
+	if u.CostUSD != nil {
+		parts = append(parts, fmt.Sprintf("$%.4f", *u.CostUSD))
+	}
+	if len(parts) == 0 {
+		return "usage unknown"
+	}
+	return strings.Join(parts, " · ")
+}
+
+// ---- Context picker ----
+
+func (m *Model) openContext(returnMod Mode) (tea.Model, tea.Cmd) {
+	m.candidates = app.ListContextCandidates(context.Background(), m.workspace)
+	m.ctxFilter = ""
+	m.ctxIdx = 0
+	m.ctxPreview = false
+	m.ctxReturn = returnMod
+	if m.ctxReturn == "" {
+		m.ctxReturn = ModeHome
+	}
+	m.mode = ModeContext
+	m.errMsg = ""
+	return m, nil
+}
+
+func (m *Model) filteredCandidates() []app.Candidate {
+	q := strings.ToLower(strings.TrimSpace(m.ctxFilter))
+	if q == "" {
+		return m.candidates
+	}
+	var out []app.Candidate
+	for _, c := range m.candidates {
+		if strings.Contains(strings.ToLower(c.Path), q) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (m *Model) clampCtxIdx() {
+	n := len(m.filteredCandidates())
+	if m.ctxIdx >= n {
+		m.ctxIdx = n - 1
+	}
+	if m.ctxIdx < 0 {
+		m.ctxIdx = 0
+	}
+}
+
+func (m *Model) updateContext(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+	filtered := m.filteredCandidates()
+	switch key {
+	case "esc":
+		m.mode = m.ctxReturn
+		if m.mode == ModeContext {
+			m.mode = ModeHome
+		}
+		if m.mode == ModeHome {
+			m.composer.Focus(true)
+		}
+		return m, nil
+	case "up":
+		m.ctxIdx--
+	case "down":
+		m.ctxIdx++
+	case "pgup":
+		m.ctxIdx -= 8
+	case "pgdown":
+		m.ctxIdx += 8
+	case "home":
+		m.ctxIdx = 0
+	case "end":
+		m.ctxIdx = len(filtered) - 1
+	case "ctrl+p":
+		m.ctxPreview = !m.ctxPreview
+	case " ":
+		if len(filtered) > 0 {
+			c := filtered[m.ctxIdx]
+			if m.selected[c.Path] {
+				delete(m.selected, c.Path)
+			} else {
+				if len(m.selected) >= app.MaxContextFiles {
+					return m, m.setError(fmt.Sprintf("At most %d context files", app.MaxContextFiles))
+				}
+				if m.selectedBytes()+c.Size > app.MaxContextBytes {
+					return m, m.setError(fmt.Sprintf("Selected context would exceed %d KiB", app.MaxContextBytes/1024))
+				}
+				m.selected[c.Path] = true
+			}
+		}
+	case "ctrl+a":
+		for _, c := range filtered {
+			if len(m.selected) >= app.MaxContextFiles {
+				break
+			}
+			if m.selected[c.Path] {
+				continue
+			}
+			if m.selectedBytes()+c.Size > app.MaxContextBytes {
+				break
+			}
+			m.selected[c.Path] = true
+		}
+	case "ctrl+x":
+		m.selected = map[string]bool{}
+	case "enter":
+		if _, err := app.ReadContextFiles(m.workspace, m.selectedContextPaths()); err != nil {
+			return m, m.setError(err.Error())
+		}
+		ret := m.ctxReturn
+		m.mode = ret
+		if m.mode == ModeHome {
+			m.composer.Focus(true)
+		}
+		if m.brief != nil {
+			m.approvalDirty = true
+			m.approvalReason = "planning context changed"
+		}
+		return m, m.setStatus(fmt.Sprintf("Context set: %d file(s) · %s", len(m.selected), humanSize(m.selectedBytes())))
+	case "backspace", "ctrl+h":
+		r := []rune(m.ctxFilter)
+		if len(r) > 0 {
+			m.ctxFilter = string(r[:len(r)-1])
+			m.ctxIdx = 0
+		}
+	case "ctrl+u":
+		m.ctxFilter = ""
+		m.ctxIdx = 0
+	default:
+		if msg.Type == tea.KeyRunes && len(msg.Runes) > 0 {
+			m.ctxFilter += string(msg.Runes)
+			m.ctxIdx = 0
+		}
+	}
+	m.clampCtxIdx()
+	return m, nil
+}
+
+func (m *Model) readPreviewSnippet(path string, maxLines int) []string {
+	data, err := os.ReadFile(filepath.Join(m.workspace, filepath.FromSlash(path)))
+	if err != nil {
+		return []string{"(unreadable: " + err.Error() + ")"}
+	}
+	if len(data) > 4096 {
+		data = data[:4096]
+	}
+	lines := strings.Split(redact.Clean(string(data)), "\n")
+	if len(lines) > maxLines {
+		lines = append(lines[:maxLines], "…")
+	}
+	for i := range lines {
+		lines[i] = clipPlain(strings.ReplaceAll(lines[i], "\t", "  "), max(8, m.w-4))
+	}
+	return lines
+}
+
+func (m *Model) viewContext() string {
+	filtered := m.filteredCandidates()
+	body := []string{
+		m.st.Title.Render("Context for the planner"),
+		m.st.Muted.Render(fmt.Sprintf("%d selected · %s of %d KiB budget · %d/%d files — copied into a clean isolated dir (read-only planning)",
+			len(m.selected), humanSize(m.selectedBytes()), app.MaxContextBytes/1024, len(m.selected), app.MaxContextFiles)),
+	}
+	if m.ctxFilter == "" {
+		body = append(body, m.st.Muted.Render("⌕ ")+m.st.Subtle.Render("type to filter project files…"))
+	} else {
+		body = append(body, m.st.Accent.Render("⌕ ")+m.st.Text.Render(m.ctxFilter))
+	}
+	body = append(body, "")
+	avail := m.bodyHeight() - len(body)
+	if m.ctxPreview {
+		avail -= 8
+	}
+	if avail < 1 {
+		avail = 1
+	}
+	if len(filtered) == 0 {
+		body = append(body, m.st.Muted.Render("No matching files in this workspace."))
+	}
+	start := 0
+	if m.ctxIdx >= avail {
+		start = m.ctxIdx - avail + 1
+	}
+	for i := start; i < len(filtered) && i < start+avail; i++ {
+		c := filtered[i]
+		box := "[ ]"
+		if m.selected[c.Path] {
+			box = "[x]"
+		}
+		arrow := "  "
+		if i == m.ctxIdx {
+			arrow = "▸ "
+		}
+		row := fmt.Sprintf("%s%s %s  %s", arrow, box, clipPlain(c.Path, max(10, m.w-26)), humanSize(c.Size))
+		if i == m.ctxIdx {
+			body = append(body, m.st.Selected.Render(row))
+		} else if m.selected[c.Path] {
+			body = append(body, m.st.Accent.Render(row))
+		} else {
+			body = append(body, m.st.Text.Render(row))
+		}
+	}
+	if m.ctxPreview && len(filtered) > 0 {
+		body = append(body, "")
+		body = append(body, m.st.Heading.Render("Preview: "+clipPlain(filtered[m.ctxIdx].Path, max(10, m.w-12))))
+		snip := m.readPreviewSnippet(filtered[m.ctxIdx].Path, 6)
+		for _, l := range snip {
+			body = append(body, m.st.Subtle.Render("  "+l))
+		}
+	}
+	hints := "type filter · space toggle · ctrl+a all · ctrl+x clear · ctrl+p preview · enter confirm · esc cancel"
+	return m.frame(body, hints)
+}
+
+// ---- Planner payload preview ----
+
+func (m *Model) computePreview() (string, error) {
+	files, err := app.ReadContextFiles(m.workspace, m.selectedContextPaths())
+	if err != nil {
+		return "", err
+	}
+	req := planner.Request{
+		Task:        m.task,
+		Transcript:  append([]planner.Turn(nil), m.transcript...),
+		IsolatedDir: "(clean isolated planner directory)",
+		Context:     files,
+	}
+	if !m.isDemoPlanner() {
+		req.Model = m.plannerModel
+	}
+	return planner.BuildPrompt(req), nil
+}
+
+func (m *Model) openPreview(returnMod Mode) (tea.Model, tea.Cmd) {
+	text, err := m.computePreview()
+	if err != nil {
+		return m, m.setError("preview: " + err.Error())
+	}
+	m.previewText = text
+	m.previewReturn = returnMod
+	if m.previewReturn == "" {
+		m.previewReturn = ModeHome
+	}
+	m.previewScroll = 0
+	m.mode = ModePreview
+	return m, nil
+}
+
+func (m *Model) previewLines() []string {
+	var out []string
+	for _, l := range strings.Split(m.previewText, "\n") {
+		out = append(out, wrapPlain(redact.Clean(l), max(8, m.w))...)
+	}
+	return out
+}
+
+func (m *Model) updatePreview(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	maxScroll := len(m.previewLines()) - m.bodyHeight()
+	switch msg.String() {
+	case "esc", "q", "enter":
+		m.mode = m.previewReturn
+	case "up", "k":
+		m.previewScroll--
+	case "down", "j":
+		m.previewScroll++
+	case "pgup":
+		m.previewScroll -= 10
+	case "pgdown", " ":
+		m.previewScroll += 10
+	case "g":
+		m.previewScroll = 0
+	case "G":
+		m.previewScroll = maxScroll
+	}
+	if m.previewScroll < 0 {
+		m.previewScroll = 0
+	}
+	if m.previewScroll > maxScroll {
+		m.previewScroll = maxScroll
+	}
+	return m, nil
+}
+
+func (m *Model) viewPreview() string {
+	lines := m.previewLines()
+	wrapped := make([]string, 0, len(lines)+4)
+	wrapped = append(wrapped, m.st.Title.Render("Exact planner payload (stdin to "+m.planner+")"))
+	wrapped = append(wrapped, m.st.Muted.Render("The planner gets only this text plus your selected files in the isolated directory."))
+	wrapped = append(wrapped, "")
+	for _, l := range lines {
+		if strings.HasPrefix(l, "#") {
+			wrapped = append(wrapped, m.st.Accent.Render(l))
+		} else {
+			wrapped = append(wrapped, l)
+		}
+	}
+	// The title block is 3 lines; adjust scroll to include it.
+	mh := m.bodyHeight()
+	scroll := m.previewScroll + 3
+	win, off := viewport(wrapped, scroll, mh)
+	// Allow scrolling up into the header block.
+	if m.previewScroll == 0 {
+		win, _ = viewport(wrapped, 0, mh)
+	} else {
+		m.previewScroll = off - 3
+		if m.previewScroll < 0 {
+			m.previewScroll = 0
+		}
+	}
+	body := make([]string, mh)
+	copy(body, win)
+	return m.frame(body, "↑↓/pgup/pgdn scroll · esc back")
+}
+
+// ---- Approval ----
+
+func (m *Model) enterApproval() {
+	if m.pendingResume != nil {
+		old := m.pendingResume
+		base := old.Prompt
+		if old.Brief == nil || (m.brief != nil && m.brief.Render() != old.Brief.Render()) {
+			if m.brief != nil {
+				base = m.brief.Render()
+			}
+		}
+		m.prompt = app.ResumePrompt(base, true)
+	} else if m.brief != nil {
+		m.prompt = m.brief.Render()
+	}
+	m.approvalDirty = false
+	m.approvalReason = ""
+	m.approvalScroll = 0
+	m.mode = ModeApproval
+	m.errMsg = ""
+	if m.run != nil && m.pendingResume == nil && m.brief != nil {
+		rb := m.brief.Clone()
+		m.run.Brief = &rb
+		m.run.Prompt = m.prompt
+		m.run.PromptHash = event.Hash(m.prompt)
+		m.run.Workspace = m.workspace
+		m.saveRunQuiet()
+	}
+}
+
+func (m *Model) invalidateApproval(reason string) {
+	m.approvalDirty = true
+	m.approvalReason = reason
+}
+
+func (m *Model) approvalPromptLines() []string {
+	var out []string
+	for _, l := range strings.Split(m.prompt, "\n") {
+		for _, w := range wrapPlain(l, max(8, m.w-2)) {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+func (m *Model) metaWrapped(label, value, note string) []string {
+	width := max(8, m.w-2)
+	plain := label + value + note
+	var out []string
+	for i, line := range wrapPlain(plain, width) {
+		if i == 0 && strings.HasPrefix(line, label) {
+			out = append(out, m.st.Muted.Render(label)+m.st.Text.Render(strings.TrimPrefix(line, label)))
+		} else {
+			out = append(out, m.st.Text.Render(line))
+		}
+	}
+	return out
+}
+
+func (m *Model) approvalMeta() []string {
+	var out []string
+	width := max(8, m.w-2)
+	if m.pendingResume != nil {
+		old := m.pendingResume
+		if old.SessionID != "" {
+			text := "Resume " + old.ID + " → session " + old.SessionID + " (continues without replaying completed mutations)"
+			for _, l := range wrapPlain(text, width) {
+				out = append(out, m.st.Accent.Render(l))
+			}
+		} else {
+			text := "▲ Retry " + old.ID + " — no OpenCode session recorded; starts a fresh continuation"
+			for _, l := range wrapPlain(text, width) {
+				out = append(out, m.st.Warning.Render(l))
+			}
+		}
+	}
+	model := m.model
+	if m.isDemoExecution() {
+		model = "demo/synthetic (offline simulation — nothing is executed or written)"
+	} else if model == "" {
+		model = "▲ none selected — press m to choose a model"
+	}
+	agent := m.agent
+	if agent == "" {
+		agent = "(default agent)"
+	}
+	perm := m.svc.Settings.Permissions
+	permNote := "standard · OpenCode non-interactive auto-rejects permission asks"
+	if perm == settings.PermissionsAuto {
+		permNote = "auto · --auto (tools run without asking)"
+	}
+	out = append(out, m.metaWrapped("Destination model  ", model, "")...)
+	out = append(out, m.metaWrapped("Agent              ", agent, "")...)
+	out = append(out, m.metaWrapped("Working directory  ", m.workspace, "")...)
+	out = append(out, m.metaWrapped("Permissions        ", permNote, "")...)
+	out = append(out, m.metaWrapped("Auto-commit        ", onOff(m.svc.Settings.AutoCommit), " (off by default; commits only changed paths after a completed run)")...)
+	out = append(out, m.metaWrapped("Planner            ", m.planner, fmt.Sprintf(" · context %d file(s)", len(m.selected)))...)
+	if m.approvalDirty {
+		reason := m.approvalReason
+		if reason == "" {
+			reason = "something changed"
+		}
+		for _, l := range wrapPlain("▲ Changed since last review — reconfirm ("+reason+")", width) {
+			out = append(out, m.st.Warning.Render(l))
+		}
+	} else {
+		for _, l := range wrapPlain("Exact prompt sent to OpenCode as one argument (data only, no shell):", width) {
+			out = append(out, m.st.Muted.Render(l))
+		}
+	}
+	return out
+}
+func (m *Model) updateApproval(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	promptLines := m.approvalPromptLines()
+	// title (1) + metadata + blank (1) + prompt lines - viewport height.
+	maxScroll := 1 + len(m.approvalMeta()) + 1 + len(promptLines) - m.bodyHeight()
+	if maxScroll < 0 {
+		maxScroll = 0
+	}
+	switch msg.String() {
+	case "enter", "a":
+		if m.brief == nil {
+			return m, nil
+		}
+		if err := m.brief.Validate(); err != nil {
+			return m, m.setError(err.Error())
+		}
+		if !m.isDemoExecution() && m.model == "" {
+			return m, m.setError("Choose a destination model first — press m")
+		}
+		m.tickSeq++
+		return m, m.startRun(m.tickSeq)
+	case "m":
+		m.openModelPicker(ModeApproval)
+		return m, m.discoverModelsCmd()
+	case "g":
+		m.openAgentPicker(ModeApproval)
+		return m, m.discoverAgentsCmd()
+	case "w":
+		m.editor.Reset()
+		m.editor.SetValue(m.workspace)
+		m.editor.SetWidth(max(8, m.w-2))
+		m.editor.SetMaxLines(1)
+		m.editor.Focus(true)
+		m.mode = ModeWorkspace
+		m.errMsg = ""
+	case "p":
+		return m.openPreview(ModeApproval)
+	case "b", "esc":
+		m.mode = ModeBrief
+	case "up", "k":
+		m.approvalScroll--
+	case "down", "j":
+		m.approvalScroll++
+	case "pgup":
+		m.approvalScroll -= 8
+	case "pgdown", " ":
+		m.approvalScroll += 8
+	}
+	if m.approvalScroll < 0 {
+		m.approvalScroll = 0
+	}
+	if m.approvalScroll > maxScroll {
+		m.approvalScroll = maxScroll
+	}
+	return m, nil
+}
+
+func (m *Model) viewApproval() string {
+	body := []string{m.st.Title.Render("Approve execution")}
+	body = append(body, m.approvalMeta()...)
+	body = append(body, "")
+	for _, l := range m.approvalPromptLines() {
+		body = append(body, l)
+	}
+	mh := m.bodyHeight()
+	win, off := viewport(body, m.approvalScroll, mh)
+	m.approvalScroll = off
+	if len(win) > 0 && m.approvalScroll < len(body)-mh {
+		// Keep the indicator inside the fixed-height frame instead of appending
+		// a line that would be clipped away.
+		win[len(win)-1] = m.st.Subtle.Render(clipPlain("↓ more below — pgdown to scroll", max(8, m.w)))
+	}
+	hints := "enter approve & run · m model · g agent · w working dir · b brief · p payload · esc brief"
+	return m.frame(win, hints)
+}
+
+func (m *Model) updateWorkspace(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if msg.String() == "esc" {
+		m.editor.Focus(false)
+		m.mode = ModeApproval
+		return m, nil
+	}
+	if m.editor.HandleKey(msg) {
+		val := strings.TrimSpace(m.editor.Value())
+		if val == "" {
+			return m, m.setError("working directory cannot be empty")
+		}
+		if strings.HasPrefix(val, "~") {
+			if home, err := os.UserHomeDir(); err == nil {
+				if val == "~" {
+					val = home
+				} else if strings.HasPrefix(val, "~/") {
+					val = filepath.Join(home, val[2:])
+				}
+			}
+		}
+		abs, err := filepath.Abs(val)
+		if err != nil {
+			return m, m.setError(err.Error())
+		}
+		if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+			abs = resolved
+		}
+		info, err := os.Stat(abs)
+		if err != nil || !info.IsDir() {
+			return m, m.setError("not a directory: " + abs)
+		}
+		changed := abs != m.workspace
+		m.workspace = abs
+		m.runBase = git.Observe(context.Background(), abs)
+		if changed {
+			// Reload repository settings/trust for the new working directory so
+			// approval and execution use its overlay, not the previous repo's.
+			if svc, err := app.LoadService(m.opt.Paths, abs); err == nil {
+				m.svc = svc
+				m.plannerModel = svc.Settings.PlannerModel
+				m.syncAllFromSettings()
+				m.setProject, m.setHasProj, _ = settings.LoadProject(abs)
+				if m.setProject.Version == 0 {
+					m.setProject.Version = 1
+				}
+			} else {
+				m.invalidateApproval("working directory changed")
+				return m, m.setError("settings for new working directory: " + err.Error())
+			}
+			m.invalidateApproval("working directory changed")
+		}
+		if m.run != nil {
+			m.run.Workspace = abs
+		}
+		m.editor.Focus(false)
+		m.mode = ModeApproval
+		return m, m.setStatus("Working directory: " + abs)
+	}
+	return m, nil
+}
+
+func (m *Model) viewWorkspace() string {
+	body := []string{
+		m.st.Title.Render("Change working directory"),
+		m.st.Muted.Render("OpenCode runs here. Git evidence is verified against this directory's repository."),
+		"",
+		"▸ " + m.editor.View(m.st),
+	}
+	return m.frame(body, "enter confirm · esc back")
+}
+
+// ---- Execution ----
+
+func (m *Model) startRun(tickSeq int) tea.Cmd {
+	if m.brief == nil {
+		return m.setError("no brief to execute")
+	}
+	demo := m.isDemoExecution()
+	if !demo && m.model == "" {
+		return m.setError("choose a destination model first (press m)")
+	}
+	now := m.now()
+	var run *state.Run
+	if old := m.pendingResume; old != nil {
+		run = m.svc.NewRun(now, demo, old.Task)
+		if m.brief != nil {
+			rb := m.brief.Clone()
+			run.Brief = &rb
+		} else if old.Brief != nil {
+			rb := old.Brief.Clone()
+			run.Brief = &rb
+		}
+		run.Prompt = m.prompt
+		if run.Prompt == "" {
+			base := old.Prompt
+			if base == "" && m.brief != nil {
+				base = m.brief.Render()
+			}
+			run.Prompt = app.ResumePrompt(base, true)
+		}
+		run.ResumeOf = old.ID
+		run.SessionID = old.SessionID
+		run.ResumedSession = old.SessionID != ""
+	} else {
+		run = m.svc.NewRun(now, demo, m.task)
+		rb := m.brief.Clone()
+		run.Brief = &rb
+		run.Prompt = m.prompt
+		if run.Prompt == "" {
+			run.Prompt = m.brief.Render()
+		}
+	}
+	run.Workspace = m.workspace
+	run.Planner = m.planner
+	run.PlannerModel = m.plannerModel
+	run.ExecutorModel = m.model
+	if demo && run.ExecutorModel == "" {
+		run.ExecutorModel = "demo/synthetic"
+	}
+	prov, _, _ := executor.ParseModelID(run.ExecutorModel)
+	run.Provider = prov
+	run.AgentName = m.agent
+	run.Permissions = m.svc.Settings.Permissions
+	run.Concurrency = m.svc.Settings.Concurrency
+	run.AutoCommit = m.svc.Settings.AutoCommit && !demo
+	run.Demo = demo
+	run.Task = m.task
+	run.PromptHash = event.Hash(run.Prompt)
+	run.ApprovedAt = now
+	run.StartedAt = now
+	run.Status = state.StatusRunning
+	run.UpdatedAt = now
+	m.runBase = git.Snapshot{}
+	if !demo {
+		m.runBase = git.Observe(context.Background(), run.Workspace)
+		run.BaseHead = m.runBase.Head
+		run.Branch = m.runBase.Branch
+		run.Preexisting = m.runBase.Paths()
+	}
+	rootName := run.AgentName
+	if rootName == "" {
+		rootName = "executor"
+	}
+	run.RootAgentID = "executor:" + rootName
+	run.EnsureAgent(state.Agent{
+		ID:        run.RootAgentID,
+		Name:      rootName,
+		Role:      "executor",
+		Task:      m.brief.Summary(120),
+		Status:    state.AgentActive,
+		StartedAt: now,
+	}, now)
+	m.run = run
+	m.activeRun = run
+	m.pendingResume = nil
+	m.approvalDirty = false
+	m.approvalReason = ""
+	m.eventsClosed = false
+	m.pendingResult = nil
+	m.running = true
+	m.runPersistTick = 0
+	m.selAgent = ""
+	m.agentIdx = 0
+	m.activityFocus = 0
+	m.timelineScroll = 0
+	m.eventFilter = "all"
+	m.fromRuns = false
+	m.mode = ModeRunning
+	m.errMsg = ""
+	m.status = "Running OpenCode…"
+	m.saveRunQuiet()
+
+	ch := make(chan event.Event, 1024)
+	m.runEvCh = ch
+	ctx, cancel := context.WithCancel(context.Background())
+	m.cancelRun = cancel
+	req := executor.RunRequest{
+		RunID:       run.ID,
+		Prompt:      run.Prompt,
+		Workspace:   run.Workspace,
+		Model:       run.ExecutorModel,
+		Agent:       run.AgentName,
+		Permissions: run.Permissions,
+		Concurrency: run.Concurrency,
+		OnEvent: func(e event.Event) {
+			select {
+			case ch <- e:
+			case <-ctx.Done():
+			}
+		},
+	}
+	if run.ResumedSession {
+		req.SessionID = run.SessionID
+		req.Resume = true
+	}
+	runID := run.ID
+	runCmd := func() tea.Msg {
+		var res executor.RunResult
+		if demo {
+			res = executor.DemoRun(ctx, req)
+		} else {
+			caps := executor.Probe(ctx)
+			if !caps.Installed {
+				res = executor.RunResult{ExitCode: -1, Error: "OpenCode CLI missing — " + executor.ExecutorSetup, StartedAt: time.Now().UTC()}
+			} else {
+				runner := executor.NewRunner(caps)
+				res = runner.Run(ctx, req)
+			}
+		}
+		close(ch)
+		return execDoneMsg{res: res, runID: runID}
+	}
+	return tea.Batch(m.waitRunEvent(ch, runID), runCmd, m.tickCmd(tickSeq))
+}
+
+func (m *Model) cancelActiveRun() {
+	if m.cancelRun != nil {
+		m.cancelRun()
+		m.status = "Cancelling run — stopping process group…"
+		m.errMsg = ""
+	}
+}
+
+func (m *Model) ingestEvent(run *state.Run, e event.Event) {
+	if run == nil {
+		return
+	}
+	maxEvents := m.svc.Settings.Retention.MaxEvents
+	if maxEvents <= 0 {
+		maxEvents = 2000
+	}
+	added := run.Append(e, maxEvents)
+	if !added {
+		return
+	}
+	if e.Type == event.PermissionAsked && e.Status == "auto-rejected" {
+		m.status = "▲ Permission auto-rejected by non-interactive OpenCode — enable permissions=auto in /settings to allow tools"
+		m.errMsg = ""
+	}
+	important := e.Type == event.AgentStarted || e.Type == event.AgentCompleted || e.Type == event.Error ||
+		e.Type == event.Retry || e.Type == event.PermissionAsked || e.Type == event.StepStarted || e.Type == event.StepCompleted
+	if important || run.EventsTotal%8 == 0 {
+		m.saveRunQuiet()
+	}
+}
+
+func (m *Model) maybeFinalizeRun() tea.Cmd {
+	if m.pendingResult == nil || !m.eventsClosed {
+		return nil
+	}
+	run := m.activeRun
+	if run == nil {
+		run = m.run
+	}
+	if run == nil {
+		return nil
+	}
+	res := *m.pendingResult
+	m.pendingResult = nil
+	m.eventsClosed = false
+	m.running = false
+	m.cancelRun = nil
+	m.activeRun = nil
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	m.svc.FinalizeRunFrom(ctx, run, res, m.runBase)
+	// Persist transcript only when opted in.
+	var transcript []byte
+	if m.svc.Settings.Privacy.Transcripts {
+		transcript = app.SanitizeTranscript(run)
+	}
+	_ = m.svc.SaveRun(run, transcript)
+	m.runEvCh = nil
+	var msg string
+	switch run.Status {
+	case state.StatusCompleted:
+		msg = "✓ Run completed"
+		if run.AutoCommitted {
+			msg += " · auto-committed changed paths"
+		}
+	case state.StatusIncomplete:
+		msg = "▲ Run incomplete: " + redact.SanitizeLine(run.Error)
+	case state.StatusCancelled:
+		msg = "◆ Run cancelled — session saved for /resume"
+	case state.StatusFailed:
+		msg = "✕ Run failed: " + redact.SanitizeLine(run.Error)
+	default:
+		msg = "Run finished: " + string(run.Status)
+	}
+	if run.PermissionDenied && run.Status == state.StatusCompleted {
+		msg += " · ▲ permission requests were auto-rejected"
+	}
+	return m.setStatus(msg)
+}
+
+// ---- Slash command execution ----
+
+func (m *Model) executeCommandFrom(id string, ret Mode) (tea.Model, tea.Cmd) {
+	if ret == "" {
+		ret = ModeHome
+	}
+	switch id {
+	case "help":
+		m.returnMod = ret
+		m.helpScroll = 0
+		m.mode = ModeHelp
+	case "home":
+		m.mode = ModeHome
+		m.composer.Focus(true)
+		m.layoutComposers()
+	case "connect":
+		m.connectIdx = m.plannerIndex()
+		m.mode = ModeConnect
+		return m, tea.Batch(m.probeCmd(), m.setStatus("Probing planners and OpenCode…"))
+	case "context":
+		m.composer.Focus(false)
+		return m.openContext(ret)
+	case "preview":
+		return m.openPreview(ret)
+	case "brief":
+		if m.brief == nil {
+			return m, m.setError("No brief yet — describe a task first")
+		}
+		m.mode = ModeBrief
+		m.fieldIdx = 0
+	case "revise":
+		if m.brief == nil {
+			return m, m.setError("No brief yet — describe a task first")
+		}
+		m.revise.Reset()
+		m.revise.Focus(true)
+		m.revise.SetWidth(max(8, m.w-2))
+		m.revise.SetMaxLines(5)
+		m.mode = ModeRevise
+	case "approve":
+		if m.brief == nil {
+			return m, m.setError("No brief yet — describe a task first")
+		}
+		m.enterApproval()
+	case "model":
+		m.openModelPicker(ret)
+		return m, m.discoverModelsCmd()
+	case "agents":
+		if ret == ModeRunning && m.run != nil {
+			m.drillAgentIdx = 0
+			m.drillScroll = 0
+			m.drillFilter = "all"
+			m.mode = ModeAgentDrill
+		} else {
+			m.openAgentPicker(ret)
+			return m, m.discoverAgentsCmd()
+		}
+	case "runs":
+		m.returnMod = ret
+		m.reloadRuns()
+		m.runIdx = 0
+		m.mode = ModeRuns
+	case "diff":
+		dir := m.workspace
+		switch ret {
+		case ModeRunning:
+			if m.run != nil && m.run.Workspace != "" {
+				dir = m.run.Workspace
+			}
+		case ModeRuns:
+			if m.runIdx >= 0 && m.runIdx < len(m.runs) && m.runs[m.runIdx] != nil && m.runs[m.runIdx].Workspace != "" {
+				dir = m.runs[m.runIdx].Workspace
+			}
+		}
+		m.returnMod = ret
+		m.status = "Reading observed Git diff…"
+		return m, func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			text, err := git.WorkingDiff(ctx, dir, 256*1024)
+			return diffDoneMsg{text: text, err: err}
+		}
+	case "settings":
+		m.mode = ModeSettings
+		m.setIdx = 0
+		m.setScope = "global"
+		m.setProject, m.setHasProj, _ = settings.LoadProject(m.workspace)
+		if m.setProject.Version == 0 {
+			m.setProject.Version = 1
+		}
+		m.errMsg = ""
+	case "trust":
+		return m.openTrust(ret)
+	case "stop":
+		return m.stopActiveWork()
+	case "resume", "runs-resume":
+		m.returnMod = ret
+		m.reloadRuns()
+		m.mode = ModeRuns
+		m.runIdx = 0
+	case "copy":
+		if m.brief == nil {
+			return m, m.setError("No brief to copy")
+		}
+		if err := app.CopyToClipboard(m.brief.Render()); err != nil {
+			return m, m.setError(err.Error())
+		}
+		return m, m.setStatus("Copied the exact prompt to the clipboard")
+	case "save":
+		if m.brief == nil {
+			return m, m.setError("No brief to save")
+		}
+		return m, m.saveBrief()
+	case "palette":
+		m.openPalette()
+	case "clear":
+		m.brief = nil
+		m.plannerBrief = nil
+		m.prevPlannerBrief = nil
+		m.transcript = nil
+		m.questions = nil
+		m.task = ""
+		m.composer.Reset()
+		m.composer.Focus(true)
+		m.mode = ModeHome
+		return m, m.setStatus("Cleared planning state")
+	case "demo":
+		m.planner = settings.PlannerDemo
+		m.model = "demo/synthetic"
+		if m.task == "" {
+			m.task = "Add a safe divide helper to the calculator"
+		}
+		m.transcript = []planner.Turn{{Role: "user", Text: m.task}}
+		m.plannerBrief = nil
+		m.prevPlannerBrief = nil
+		m.brief = nil
+		m.questions = nil
+		m.pendingResume = nil
+		m.run = m.svc.NewRun(m.now(), true, m.task)
+		m.run.Planner = settings.PlannerDemo
+		m.run.ExecutorModel = m.model
+		return m, m.startPlanning(false, m.task)
+	case "quit":
+		return m, tea.Quit
+	default:
+		return m, m.setError("Unknown command /" + id + " — try /help or ctrl+k palette")
+	}
+	return m, nil
+}
+
+func (m *Model) executeCommand(id string, arg string) (tea.Model, tea.Cmd) {
+	return m.executeCommandFrom(id, ModeHome)
+}
+
+func (m *Model) saveRunQuiet() {
+	run := m.run
+	if m.running && m.activeRun != nil {
+		run = m.activeRun
+	}
+	if run == nil {
+		return
+	}
+	var transcript []byte
+	if m.svc.Settings.Privacy.Transcripts {
+		transcript = app.SanitizeTranscript(run)
+	}
+	_ = m.svc.SaveRun(run, transcript)
+}
