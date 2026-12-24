@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -129,9 +130,18 @@ func (s *ptySession) output() string {
 
 func (s *ptySession) waitFor(sub string, timeout time.Duration) {
 	s.t.Helper()
+	s.waitForSince(sub, 0, timeout)
+}
+
+func (s *ptySession) waitForSince(sub string, from int, timeout time.Duration) {
+	s.t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		if strings.Contains(s.output(), sub) {
+		out := s.output()
+		if from < 0 || from > len(out) {
+			from = 0
+		}
+		if strings.Contains(out[from:], sub) {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -189,14 +199,44 @@ func TestPTYGuidedDemoFlowMultipleSizes(t *testing.T) {
 		t.Run(fmt.Sprintf("%dx%d", size.cols, size.rows), func(t *testing.T) {
 			s := startPTYSession(t, size.cols, size.rows)
 			s.waitFor("What should we build?", 5*time.Second)
+			home := s.output()
+			for _, want := range []string{"Offline guided demo", "ctrl+k palette", "ctrl+o context"} {
+				if !strings.Contains(home, want) {
+					t.Fatalf("home frame missing %q at %dx%d:\n%s", want, size.cols, size.rows, s.tail(2000))
+				}
+			}
 			s.send("\r")
 			s.waitFor("planner needs a little context", 5*time.Second)
+			questions := s.output()
+			for _, want := range []string{"Your answer", "enter send answer", "esc cancel"} {
+				if !strings.Contains(questions, want) {
+					t.Fatalf("questions frame missing %q at %dx%d:\n%s", want, size.cols, size.rows, s.tail(2000))
+				}
+			}
 			s.send("Use table tests and handle division by zero.\r")
 			s.waitFor("Review the execution brief", 5*time.Second)
+			brief := s.output()
+			for _, want := range []string{"a approve", "e edit", "esc cancel"} {
+				if !strings.Contains(brief, want) {
+					t.Fatalf("brief frame missing %q at %dx%d:\n%s", want, size.cols, size.rows, s.tail(2000))
+				}
+			}
 			s.send("a")
 			s.waitFor("Approve execution", 5*time.Second)
+			approval := s.output()
+			for _, want := range []string{"Destination model", "enter approve & run", "esc brief"} {
+				if !strings.Contains(approval, want) {
+					t.Fatalf("approval frame missing %q at %dx%d:\n%s", want, size.cols, size.rows, s.tail(2000))
+				}
+			}
 			s.send("\r")
 			s.waitFor("Run completed", 6*time.Second)
+			runFrame := s.output()
+			for _, want := range []string{"TIMELINE", "Evidence", "synthetic"} {
+				if !strings.Contains(strings.ToLower(runFrame), strings.ToLower(want)) {
+					t.Fatalf("run frame missing %q at %dx%d:\n%s", want, size.cols, size.rows, s.tail(2000))
+				}
+			}
 			s.send("\x03")
 			code := s.waitExit(4 * time.Second)
 			if code != 0 {
@@ -249,5 +289,47 @@ func TestPTYStartupWithoutTerminalResponse(t *testing.T) {
 	s.send("\x03")
 	if code := s.waitExit(3 * time.Second); code != 0 {
 		t.Fatalf("exit code=%d", code)
+	}
+}
+
+func TestPTYResizeHelpAndRestore(t *testing.T) {
+	if testing.Short() {
+		t.Skip("pty integration test")
+	}
+	s := startPTYSession(t, 80, 24)
+	s.waitFor("What should we build?", 5*time.Second)
+	from := len(s.output())
+	if err := pty.Setsize(s.ptmx, &pty.Winsize{Rows: 20, Cols: 64}); err != nil {
+		t.Fatalf("resize pty: %v", err)
+	}
+	if err := s.cmd.Process.Signal(syscall.SIGWINCH); err != nil {
+		t.Fatalf("signal SIGWINCH: %v", err)
+	}
+	s.waitForSince("What should we build?", from, 3*time.Second)
+
+	from = len(s.output())
+	s.send("\x0b") // ctrl+k opens palette
+	s.waitForSince("Command palette", from, 3*time.Second)
+	s.send("\x1b")
+	s.send("\x15") // ctrl+u clears the prefilled demo task
+	from = len(s.output())
+	s.send("/help\r")
+	s.waitForSince("PromptHelm help", from, 3*time.Second)
+	from = len(s.output())
+	s.send("\x1b[F") // end: jump to the bottom of help
+	s.waitForSince("Evidence", from, 3*time.Second)
+	s.send("\x1b")
+	from = len(s.output())
+	s.waitForSince("What should we build?", from, 3*time.Second)
+	s.send("\x03")
+	if code := s.waitExit(3 * time.Second); code != 0 {
+		t.Fatalf("exit code=%d", code)
+	}
+	out := s.output()
+	if strings.Contains(out, "\x1b]11;?") || strings.Contains(out, "\x1b[6n") {
+		t.Fatalf("unexpected terminal status query:\n%s", s.tail(800))
+	}
+	if !strings.Contains(out, "\x1b[?1049h") || !strings.Contains(out, "\x1b[?1049l") || !strings.Contains(out, "\x1b[?25h") {
+		t.Fatalf("terminal restore sequences missing after resize/help flow; tail:\n%s", s.tail(1500))
 	}
 }

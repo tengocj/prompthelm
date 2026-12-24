@@ -205,6 +205,10 @@ func (m *Model) updateSettings(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.setIdx < len(defs)-1 {
 			m.setIdx++
 		}
+	case "home":
+		m.setIdx = 0
+	case "end":
+		m.setIdx = len(defs) - 1
 	case "pgup":
 		m.setIdx -= 6
 		if m.setIdx < 0 {
@@ -215,6 +219,21 @@ func (m *Model) updateSettings(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.setIdx >= len(defs) {
 			m.setIdx = len(defs) - 1
 		}
+	case "u":
+		if m.setScope != "repo" {
+			return m, m.setStatus("Only repository overrides can be cleared — press p for Repository scope")
+		}
+		if m.setIdx >= len(defs) {
+			m.setIdx = len(defs) - 1
+		}
+		if m.setIdx < 0 {
+			return m, nil
+		}
+		def := defs[m.setIdx]
+		if err := m.clearRepoOverride(def.Key); err != nil {
+			return m, m.setError(err.Error())
+		}
+		return m, m.setStatus("Cleared repository override for " + def.Label + " — inherits global")
 	case "enter", " ":
 		if m.setIdx >= len(defs) {
 			m.setIdx = len(defs) - 1
@@ -455,6 +474,47 @@ func (m *Model) applyRepoSetting(key, value string) error {
 	return nil
 }
 
+// clearRepoOverride removes one repository override so the setting inherits
+// the global value again. The repository file is rewritten atomically.
+func (m *Model) clearRepoOverride(key string) error {
+	if m.setScope != "repo" {
+		return fmt.Errorf("only repository overrides can be cleared — press p for Repository scope")
+	}
+	if !m.svc.Trusted {
+		return fmt.Errorf("repository settings need trust — press t first")
+	}
+	cand := m.setProject
+	cand.Version = 1
+	switch key {
+	case "planner":
+		cand.Planner = nil
+	case "executor_model":
+		cand.ExecutorModel = nil
+	case "executor_agent":
+		cand.ExecutorAgent = nil
+	case "permissions":
+		cand.Permissions = nil
+	case "auto_commit":
+		cand.AutoCommit = nil
+	case "concurrency":
+		cand.Concurrency = nil
+	default:
+		return fmt.Errorf("unknown repository setting %q", key)
+	}
+	if err := settings.SaveProject(m.workspace, m.svc.Global, cand); err != nil {
+		return err
+	}
+	m.setProject = cand
+	m.setHasProj = true
+	m.svc.Project = &cand
+	m.svc.ProjectOK = true
+	if merged, err := settings.ApplyProject(m.svc.Global, cand); err == nil {
+		m.svc.Settings = merged
+	}
+	m.syncActiveFromSettings(key)
+	return nil
+}
+
 func (m *Model) syncActiveFromSettings(key string) {
 	eff := m.svc.Settings
 	switch key {
@@ -523,7 +583,7 @@ func (m *Model) updateSetEdit(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 func (m *Model) viewSetEdit() string {
 	label := m.setEditKey
-	for _, d := range globalSettingDefs() {
+	for _, d := range m.settingDefs() {
 		if d.Key == m.setEditKey {
 			label = d.Label
 		}
@@ -532,7 +592,13 @@ func (m *Model) viewSetEdit() string {
 		m.st.Title.Render("Edit " + label),
 		m.st.Muted.Render("Setting: " + m.setEditKey + " · scope " + m.setScope + " · Enter saves, Esc cancels"),
 		"",
-		"▸ " + m.editor.View(m.st),
+	}
+	for i, l := range strings.Split(m.editor.View(m.st), "\n") {
+		prefix := m.st.Subtle.Render("│ ")
+		if i == 0 {
+			prefix = m.st.Accent.Render("▸ ")
+		}
+		body = append(body, prefix+l)
 	}
 	return m.frame(body, "enter save · esc cancel")
 }
@@ -590,6 +656,6 @@ func (m *Model) viewSettings() string {
 	if m.setIdx >= 0 && m.setIdx < len(defs) {
 		body = append(body, clipANSI(m.st.Subtle.Render(clipPlain("  "+defs[m.setIdx].Hint, max(10, m.w))), m.w))
 	}
-	hints := "↑↓ select · enter edit/toggle · p global/repo · t trust · esc back"
+	hints := "↑↓ select · enter edit · p scope · u clear · t trust · esc back"
 	return m.frame(body, hints)
 }

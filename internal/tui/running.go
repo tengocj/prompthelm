@@ -483,12 +483,13 @@ func (m *Model) agentRowLine(a *state.Agent, selected bool, width, depth int) st
 	}
 	var parts []string
 	parts = append(parts, fmt.Sprintf("%s [%s] (%s)", redact.SanitizeLine(a.Name), redact.SanitizeLine(a.ID), role))
-	parts = append(parts, "elapsed "+m.agentElapsedLabel(a))
-	// Blockers come early so a blocked/failed row stays readable in narrow
-	// terminals; full task/last-action values remain available in detail.
+	// Blockers come immediately after identity so a blocked/failed row stays
+	// readable in narrow terminals; elapsed, task, and last-action values
+	// follow and remain available in drill-down detail.
 	if blocker := m.blockerFor(a); blocker != "" {
 		parts = append(parts, "blocked: "+redact.SanitizeLine(blocker))
 	}
+	parts = append(parts, "elapsed "+m.agentElapsedLabel(a))
 	last := ""
 	if a.LastAction != "" {
 		last = redact.SanitizeLine(a.LastAction)
@@ -874,17 +875,36 @@ func (m *Model) viewRunning() string {
 		updated = run.UpdatedAt.Local().Format("15:04:05")
 	}
 	counts := run.AgentCounts()
-	header := m.st.Title.Render(fmt.Sprintf("%s Run %s", g, run.ID)) + " " + st.Render(label) +
-		m.st.Muted.Render(fmt.Sprintf(" · phase %s · elapsed %s · updated %s", phase, elapsed, updated))
+	width := max(10, m.w)
+	glyph := g
+	glyphStyle := st
+	glyphText := g
 	if active {
 		frames := []string{"◐", "◓", "◑", "◒"}
-		header = m.st.Accent.Render(frames[m.spinnerFrame%len(frames)]+" Run "+run.ID) + " " + st.Render(label) +
-			m.st.Muted.Render(fmt.Sprintf(" · phase %s · elapsed %s · updated %s", phase, elapsed, updated))
-	} else if m.running && m.activeRun != nil {
-		header += m.st.Accent.Render(" · active " + m.activeRun.ID + " continues")
+		glyphText = frames[m.spinnerFrame%len(frames)]
+		glyph = glyphText
+		glyphStyle = m.st.Accent
 	}
-	// Counts and approval state get their own line so they stay visible on
-	// narrow terminals; workspace/model details follow on the next line.
+	headerParts := []string{
+		glyphText + " Run " + run.ID + " " + label,
+		"phase " + phase,
+		"elapsed " + elapsed,
+		"updated " + updated,
+	}
+	if !active && m.running && m.activeRun != nil {
+		headerParts = append(headerParts, "active "+m.activeRun.ID+" continues")
+	}
+	headerLines, _ := packSegments(headerParts, width, 2)
+	headerBlock := make([]string, 0, 6)
+	for i, line := range headerLines {
+		if i == 0 && strings.HasPrefix(line, glyph+" ") {
+			headerBlock = append(headerBlock, glyphStyle.Render(glyph)+m.st.Text.Render(line[len(glyph):]))
+		} else {
+			headerBlock = append(headerBlock, m.st.Muted.Render(line))
+		}
+	}
+	// Counts and approval state stay on their own line so all distinct counts
+	// remain visible on narrow terminals.
 	countParts := []string{
 		fmt.Sprintf("live %d · waiting %d · done %d · failed %d", counts.Live, counts.Waiting, counts.Done, counts.Failed),
 	}
@@ -896,18 +916,38 @@ func (m *Model) viewRunning() string {
 	} else if len(run.ApprovalWaits) > 0 {
 		countParts = append(countParts, fmt.Sprintf("approval waits %d", len(run.ApprovalWaits)))
 	}
+	demoMarker := "offline demo (synthetic events)"
+	if run.Demo {
+		countParts = append(countParts, demoMarker)
+	}
+	countLines, _ := packSegments(countParts, width, 2)
+	for _, line := range countLines {
+		if run.Demo && strings.Contains(line, demoMarker) {
+			idx := strings.Index(line, demoMarker)
+			headerBlock = append(headerBlock, m.st.Muted.Render(line[:idx])+m.st.Accent.Render(line[idx:]))
+		} else {
+			headerBlock = append(headerBlock, m.st.Muted.Render(line))
+		}
+	}
 	metaParts := []string{
 		"workspace " + run.Workspace,
 		"model " + orDash(run.ExecutorModel),
 		"permissions " + orDash(run.Permissions),
 		"auto-commit " + onOff(run.AutoCommit),
 	}
-	metaCounts := m.st.Muted.Render(clipPlain(strings.Join(countParts, " · "), max(10, m.w)))
-	meta := m.st.Muted.Render(clipPlain(strings.Join(metaParts, " · "), max(10, m.w)))
-	if run.Demo {
-		metaCounts += m.st.Accent.Render(" · offline demo (synthetic events)")
+	var metaLines []string
+	if w := m.w; w >= 100 || strWidth(metaParts[0])+3+strWidth(metaParts[1]) > width {
+		// When the full workspace path alone crowds out the model (or there is
+		// room in the wide layout), wrap metadata so workspace, model,
+		// permissions, and auto-commit all stay visible instead of clipping.
+		metaLines, _ = packSegments(metaParts, width, 2)
+	} else {
+		metaLines, _ = packSegments(metaParts, width, 1)
 	}
-	mh := m.bodyHeight() - 2
+	for _, line := range metaLines {
+		headerBlock = append(headerBlock, m.st.Muted.Render(line))
+	}
+	mh := m.bodyHeight() - len(headerBlock)
 	if mh < 3 {
 		mh = 3
 	}
@@ -927,8 +967,10 @@ func (m *Model) viewRunning() string {
 		}
 		left := m.leftPaneLines(run, leftW)
 		right := m.rightPaneLines(run, rightW, mh)
-		body := make([]string, 0, mh+2)
-		body = append(body, clipANSI(header, w), clipANSI(metaCounts, w), clipANSI(meta, w))
+		body := make([]string, 0, len(headerBlock)+mh)
+		for _, l := range headerBlock {
+			body = append(body, clipANSI(l, w))
+		}
 		for i := 0; i < mh; i++ {
 			l := ""
 			if i < len(left) {
@@ -944,15 +986,23 @@ func (m *Model) viewRunning() string {
 	}
 
 	// Narrow layout: summary block then timeline window.
-	body := []string{clipANSI(header, w), clipANSI(metaCounts, w), clipANSI(meta, w)}
+	body := append([]string{}, headerBlock...)
 	top := m.agentSectionLines(w)
 	top = append(top, m.evidenceLines(w)...)
-	if len(top) > mh-4 {
-		top = top[:mh-4]
+	budget := m.bodyHeight() - len(headerBlock)
+	if budget < 3 {
+		budget = 3
+	}
+	maxTop := budget - 2
+	if maxTop < 1 {
+		maxTop = 1
+	}
+	if len(top) > maxTop {
+		top = top[:maxTop]
 	}
 	body = append(body, top...)
 	body = append(body, m.timelineHeaderLines(w)...)
-	remaining := mh - len(body)
+	remaining := budget - len(body)
 	if remaining < 1 {
 		remaining = 1
 	}
@@ -963,9 +1013,6 @@ func (m *Model) viewRunning() string {
 	} else {
 		win, off := viewport(lines, m.timelineScrollOrBottom(len(lines), remaining), remaining)
 		m.timelineScroll = off
-		if m.timelineScroll >= len(lines)-remaining && remaining > 0 {
-			// clamp offset; follow-bottom state is represented by -1 only when set by user
-		}
 		body = append(body, win...)
 	}
 	return m.frame(body, hints)
@@ -1363,6 +1410,22 @@ func (m *Model) updateModels(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.modelIdx < len(list)-1 {
 			m.modelIdx++
 		}
+	case "home":
+		m.modelIdx = 0
+	case "end":
+		if len(list) > 0 {
+			m.modelIdx = len(list) - 1
+		}
+	case "pgup":
+		m.modelIdx -= 8
+		if m.modelIdx < 0 {
+			m.modelIdx = 0
+		}
+	case "pgdown":
+		m.modelIdx += 8
+		if len(list) > 0 && m.modelIdx >= len(list) {
+			m.modelIdx = len(list) - 1
+		}
 	case "enter":
 		if len(list) == 0 {
 			return m, nil
@@ -1425,7 +1488,10 @@ func (m *Model) updateModels(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.modelFilter = ""
 		m.modelIdx = 0
 	default:
-		if msg.Type == tea.KeyRunes && len(msg.Runes) > 0 {
+		if msg.Type == tea.KeySpace {
+			m.modelFilter += " "
+			m.modelIdx = 0
+		} else if msg.Type == tea.KeyRunes && len(msg.Runes) > 0 {
 			m.modelFilter += string(msg.Runes)
 			m.modelIdx = 0
 		}
@@ -1445,7 +1511,11 @@ func (m *Model) viewModels() string {
 	} else {
 		body = append(body, m.st.Accent.Render("⌕ ")+m.st.Text.Render(m.modelFilter))
 	}
-	meta := fmt.Sprintf("%d discovered · filter %q · favorites only %s · current %s", len(m.models), m.modelFilter, onOff(m.modelFavOnly), orDash(m.model))
+	body = append(body, clipANSI(m.st.Muted.Render("Current ")+m.st.Text.Render(clipPlain(orDash(m.model), max(8, m.w-10))), max(10, m.w)))
+	meta := fmt.Sprintf("%d discovered · filter %q · favorites only %s", len(m.models), m.modelFilter, onOff(m.modelFavOnly))
+	if m.modelsLoading {
+		meta += " · refreshing…"
+	}
 	body = append(body, m.st.Muted.Render(clipPlain(meta, max(10, m.w-2))))
 	body = append(body, "")
 	list := m.filteredModels()
@@ -1457,7 +1527,11 @@ func (m *Model) viewModels() string {
 		body = append(body, m.st.Muted.Render("Ensure `opencode` is installed, on PATH, and a provider is configured (`opencode auth login`)."))
 		body = append(body, m.st.Muted.Render("Press ctrl+r to retry · esc back"))
 	case len(list) == 0:
-		body = append(body, m.st.Muted.Render("No models match this search/filter."))
+		if strings.TrimSpace(m.modelFilter) == "" && !m.modelFavOnly {
+			body = append(body, m.st.Muted.Render("No models discovered yet. Press ctrl+r to refresh or configure an OpenCode provider."))
+		} else {
+			body = append(body, m.st.Muted.Render("No models match this search/filter."))
+		}
 	default:
 		avail := m.bodyHeight() - len(body)
 		if avail < 1 {
@@ -1493,7 +1567,7 @@ func (m *Model) viewModels() string {
 			_ = row
 		}
 	}
-	hints := "type filter · ↑↓ select · enter choose · ctrl+f favorite · ctrl+t favorites · ctrl+r refresh · esc back"
+	hints := "filter · ↑↓ select · enter choose · ctrl+r refresh · ctrl+f ★ · ctrl+t fav · esc back"
 	return m.frame(body, hints)
 }
 
@@ -1551,6 +1625,22 @@ func (m *Model) updateAgents(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.agentPickIdx < len(rows)-1 {
 			m.agentPickIdx++
 		}
+	case "home":
+		m.agentPickIdx = 0
+	case "end":
+		if len(rows) > 0 {
+			m.agentPickIdx = len(rows) - 1
+		}
+	case "pgup":
+		m.agentPickIdx -= 8
+		if m.agentPickIdx < 0 {
+			m.agentPickIdx = 0
+		}
+	case "pgdown":
+		m.agentPickIdx += 8
+		if len(rows) > 0 && m.agentPickIdx >= len(rows) {
+			m.agentPickIdx = len(rows) - 1
+		}
 	case "enter":
 		if len(rows) == 0 {
 			return m, nil
@@ -1597,7 +1687,10 @@ func (m *Model) updateAgents(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.agentFilterStr = ""
 		m.agentPickIdx = 0
 	default:
-		if msg.Type == tea.KeyRunes && len(msg.Runes) > 0 {
+		if msg.Type == tea.KeySpace {
+			m.agentFilterStr += " "
+			m.agentPickIdx = 0
+		} else if msg.Type == tea.KeyRunes && len(msg.Runes) > 0 {
 			m.agentFilterStr += string(msg.Runes)
 			m.agentPickIdx = 0
 		}
@@ -1657,7 +1750,7 @@ func (m *Model) viewAgents() string {
 			}
 		}
 	}
-	hints := "type filter · ↑↓ select · enter choose · ctrl+r refresh · esc back"
+	hints := "filter · ↑↓ select · enter choose · ctrl+r refresh · ctrl+f ★ · esc back"
 	return m.frame(body, hints)
 }
 
@@ -1684,6 +1777,14 @@ func (m *Model) updateAgentDrill(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.drillAgentIdx++
 			m.drillScroll = 0
 		}
+	case "home":
+		m.drillAgentIdx = 0
+		m.drillScroll = 0
+	case "end":
+		if len(agents) > 0 {
+			m.drillAgentIdx = len(agents) - 1
+			m.drillScroll = 0
+		}
 	case "f":
 		m.drillFilterCycle()
 		m.drillScroll = 0
@@ -1706,15 +1807,71 @@ func (m *Model) updateAgentDrill(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// agentDrillDetailLines renders the focused agent's observed fields. On short
+// terminals it omits zero-valued metrics so the scoped event list stays
+// visible instead of being clipped below the fold.
+func (m *Model) agentDrillDetailLines(a *state.Agent, width int, compact bool) []string {
+	if !compact {
+		return m.agentDetailLines(a, width)
+	}
+	if a == nil {
+		return nil
+	}
+	var out []string
+	status := string(a.Status)
+	if status == "" {
+		status = "unknown"
+	}
+	role := a.Role
+	if role == "" {
+		role = "agent"
+	}
+	out = append(out, clipANSI(m.st.Title.Render(clipPlain(a.Name, max(8, width-12)))+" "+m.st.Muted.Render("("+role+")"), width))
+	out = append(out, clipANSI(m.st.Muted.Render("ID ")+m.st.Text.Render(clipPlain(a.ID, max(8, width-4)))+"  "+m.styledStatus(status), width))
+	if a.Task != "" {
+		out = append(out, clipANSI(m.st.Muted.Render("Task ")+m.st.Text.Render(clipPlain(redact.SanitizeLine(a.Task), max(8, width-6))), width))
+	}
+	if path := m.agentPath(a); path != "" {
+		out = append(out, clipANSI(m.st.Muted.Render("Path ")+m.st.Text.Render(clipPlain(path, max(8, width-6))), width))
+	} else if a.ParentID != "" {
+		parent := a.ParentID
+		if p, ok := m.run.Agents[a.ParentID]; ok && p != nil {
+			parent = p.Name + " (" + p.ID + ")"
+		}
+		out = append(out, clipANSI(m.st.Muted.Render("Parent ")+m.st.Text.Render(clipPlain(parent, max(8, width-8))), width))
+	}
+	out = append(out, clipANSI(m.st.Muted.Render(fmt.Sprintf("Elapsed %s · %s", shortDur(m.agentElapsed(a)), lastActivity(a))), width))
+	if a.LastAction != "" {
+		out = append(out, clipANSI(m.st.Muted.Render("Last action ")+m.st.Text.Render(clipPlain(redact.SanitizeLine(a.LastAction), max(8, width-13))), width))
+	}
+	if blocker := m.blockerFor(a); blocker != "" {
+		out = append(out, clipANSI(m.st.Warning.Render("▲ Blocked ")+m.st.Text.Render(clipPlain(redact.SanitizeLine(blocker), max(8, width-11))), width))
+	}
+	if a.ToolCalls > 0 || a.Retries > 0 || a.Attempts > 0 {
+		metrics := fmt.Sprintf("Tools %d", a.ToolCalls)
+		if a.LastTool != "" {
+			metrics += " (last " + redact.SanitizeLine(a.LastTool) + ")"
+		}
+		metrics += fmt.Sprintf(" · retries %d · attempts %d", a.Retries, a.Attempts)
+		out = append(out, clipANSI(m.st.Muted.Render(metrics), width))
+	}
+	if a.SessionID != "" {
+		out = append(out, clipANSI(m.st.Muted.Render("Session "+a.SessionID), width))
+	}
+	if a.Error != "" {
+		out = append(out, clipANSI(m.st.Danger.Render("✕ "+clipPlain(redact.SanitizeLine(a.Error), max(8, width-2))), width))
+	}
+	return out
+}
+
 func (m *Model) viewAgentDrill() string {
 	if m.run == nil {
 		return m.frame([]string{"No run loaded."}, "esc back")
 	}
 	agents := m.drillAgents()
-	body := []string{
-		m.st.Title.Render("Observed agents · drill-down"),
-		m.st.Muted.Render("Every row is an observed parent, child, or background job. f cycles event filter."),
-		"",
+	body := []string{m.st.Title.Render("Observed agents · drill-down")}
+	if m.bodyHeight() >= 22 {
+		body = append(body, m.st.Muted.Render("Every row is an observed parent, child, or background job. f cycles event filter."), "")
 	}
 	if len(agents) == 0 {
 		body = append(body, m.st.Muted.Render("No agents observed yet."))
@@ -1726,7 +1883,9 @@ func (m *Model) viewAgentDrill() string {
 	// Compact agent list (windowed around selection).
 	listRows := 5
 	if m.bodyHeight() < 18 {
-		listRows = 3
+		listRows = 2
+	} else if m.bodyHeight() < 22 {
+		listRows = 4
 	}
 	start := 0
 	if m.drillAgentIdx >= listRows {
@@ -1755,7 +1914,7 @@ func (m *Model) viewAgentDrill() string {
 	}
 	body = append(body, "")
 	sel := agents[m.drillAgentIdx]
-	body = append(body, m.agentDetailLines(sel, m.w)...)
+	body = append(body, m.agentDrillDetailLines(sel, m.w, m.bodyHeight() < 22)...)
 	events := m.filteredEvents(sel.ID, m.drillFilter, m.drillQuery)
 	filterLabel := m.drillFilter
 	if strings.TrimSpace(m.drillQuery) != "" {
@@ -1809,6 +1968,22 @@ func (m *Model) updateRuns(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "down", "j":
 		if m.runIdx < len(m.runs)-1 {
 			m.runIdx++
+		}
+	case "home":
+		m.runIdx = 0
+	case "end":
+		if len(m.runs) > 0 {
+			m.runIdx = len(m.runs) - 1
+		}
+	case "pgup":
+		m.runIdx -= 5
+		if m.runIdx < 0 {
+			m.runIdx = 0
+		}
+	case "pgdown":
+		m.runIdx += 5
+		if len(m.runs) > 0 && m.runIdx >= len(m.runs) {
+			m.runIdx = len(m.runs) - 1
 		}
 	case "enter":
 		if len(m.runs) == 0 {
@@ -1929,9 +2104,10 @@ func (m *Model) viewRuns() string {
 	if m.runIdx >= len(m.runs) {
 		m.runIdx = len(m.runs) - 1
 	}
-	avail := m.bodyHeight() - 2
-	if avail < 1 {
-		avail = 1
+	const detailRows = 5
+	avail := m.bodyHeight() - 1 - detailRows
+	if avail < 2 {
+		avail = 2
 	}
 	start := 0
 	if m.runIdx >= avail {
@@ -1980,7 +2156,35 @@ func (m *Model) viewRuns() string {
 		}
 		body = append(body, m.st.Subtle.Render(clipPlain(detail, max(10, m.w))))
 	}
-	hints := "↑↓ select · enter view activity · r resume · d git diff · R refresh · esc back"
+	selected := m.runs[m.runIdx]
+	status := string(selected.Status)
+	if selected.Status == state.StatusRunning && !(m.running && m.activeRun != nil && m.activeRun.ID == selected.ID) {
+		status = "incomplete"
+	}
+	session := orDash(selected.SessionID)
+	if selected.SessionID == "" {
+		session = "unknown"
+	}
+	sessionLine := "session " + session
+	if selected.ResumeOf != "" {
+		sessionLine += " · resume of " + selected.ResumeOf
+	}
+	if selected.ResumedSession {
+		sessionLine += " · resumed without replay"
+	}
+	body = append(body, "", clipANSI(m.st.Heading.Render("Selected ")+m.st.Text.Render(clipPlain(selected.ID+" · "+m.st.StatusLabel(mapRunStatus(status)), max(12, m.w-9))), m.w))
+	body = append(body, clipANSI(m.st.Muted.Render("  "+clipPlain(sessionLine, max(12, m.w-2))), m.w))
+	detail := "  workspace " + selected.Workspace + " · model " + orDash(selected.ExecutorModel)
+	if selected.EventsTotal > 0 {
+		detail += fmt.Sprintf(" · %d event(s)", selected.EventsTotal)
+	}
+	body = append(body, clipANSI(m.st.Muted.Render(clipPlain(detail, max(12, m.w))), m.w))
+	prompt := strings.TrimSpace(selected.Prompt)
+	if i := strings.IndexByte(prompt, '\n'); i >= 0 {
+		prompt = prompt[:i]
+	}
+	body = append(body, clipANSI(m.st.Muted.Render(clipPlain("  prompt "+orDash(redact.SanitizeLine(prompt)), max(12, m.w))), m.w))
+	hints := "↑↓/pg/home/end select · enter view · r resume · d git diff · R refresh · esc back"
 	return m.frame(body, hints)
 }
 

@@ -3,6 +3,9 @@ package tui
 import (
 	"strings"
 	"unicode"
+
+	"github.com/charmbracelet/x/ansi"
+	"github.com/mattn/go-runewidth"
 )
 
 // runeWidth approximates terminal cell width without pulling in a new direct
@@ -18,42 +21,14 @@ func runeWidth(r rune) int {
 	if r < 0x20 || r == 0x7f {
 		return 0
 	}
-	switch {
-	case r >= 0x1100 && r <= 0x115f,
-		r >= 0x2e80 && r <= 0xa4cf,
-		r >= 0xac00 && r <= 0xd7a3,
-		r >= 0xf900 && r <= 0xfaff,
-		r >= 0xfe30 && r <= 0xfe4f,
-		r >= 0xff00 && r <= 0xff60,
-		r >= 0xffe0 && r <= 0xffe6,
-		r >= 0x1f300 && r <= 0x1faff,
-		r >= 0x20000 && r <= 0x3fffd:
-		return 2
-	}
-	return 1
+	return runewidth.RuneWidth(r)
 }
 
 // strWidth returns display width of plain or ANSI-styled single-line text.
+// It uses the same grapheme-aware width calculation as lipgloss/ansi so
+// padding and frame bounds never disagree on emoji or combining sequences.
 func strWidth(s string) int {
-	w := 0
-	inEsc := false
-	for _, r := range s {
-		if inEsc {
-			if r >= 0x40 && r <= 0x7e {
-				inEsc = false
-			}
-			continue
-		}
-		if r == 0x1b {
-			inEsc = true
-			continue
-		}
-		if r == '\n' || r == '\r' {
-			continue
-		}
-		w += runeWidth(r)
-	}
-	return w
+	return ansi.StringWidth(s)
 }
 
 // clipANSI truncates a single line to at most w terminal cells while
@@ -63,43 +38,14 @@ func clipANSI(s string, w int) string {
 	if w <= 0 {
 		return ""
 	}
-	var sb strings.Builder
-	cells := 0
-	sawEsc := false
-	truncated := false
-	for i := 0; i < len(s); {
-		if s[i] == 0x1b {
-			j := i + 1
-			if j < len(s) && s[j] == '[' {
-				j++
-				for j < len(s) && (s[j] < 0x40 || s[j] > 0x7e) {
-					j++
-				}
-				if j < len(s) {
-					j++
-				}
-			} else if j < len(s) {
-				j++
-			}
-			sb.WriteString(s[i:j])
-			sawEsc = true
-			i = j
-			continue
-		}
-		r, size := decodeRune(s[i:])
-		rw := runeWidth(r)
-		if cells+rw > w {
-			truncated = true
-			break
-		}
-		sb.WriteString(s[i : i+size])
-		cells += rw
-		i += size
+	if strWidth(s) <= w {
+		return s
 	}
-	if truncated && sawEsc {
-		sb.WriteString("\x1b[0m")
+	out := ansi.Truncate(s, w, "")
+	if strings.Contains(s, "\x1b") {
+		out += "\x1b[0m"
 	}
-	return sb.String()
+	return out
 }
 
 func decodeRune(s string) (rune, int) {
@@ -121,21 +67,7 @@ func clipPlain(s string, w int) string {
 	if strWidth(s) <= w {
 		return s
 	}
-	if w == 1 {
-		return "…"
-	}
-	var sb strings.Builder
-	cells := 0
-	for _, r := range s {
-		rw := runeWidth(r)
-		if cells+rw > w-1 {
-			break
-		}
-		sb.WriteRune(r)
-		cells += rw
-	}
-	sb.WriteString("…")
-	return sb.String()
+	return ansi.Truncate(s, w, "…")
 }
 
 // padANSI clips or pads an ANSI-styled single line to exactly w cells.
@@ -287,4 +219,59 @@ func itoa(n int64) string {
 		n /= 10
 	}
 	return string(buf[i:])
+}
+
+// packSegments greedily packs " · "-separated hint/meta segments into at most
+// maxLines lines no wider than width cells. Segments are never split in the
+// middle, and a trailing ellipsis marks omitted content.
+func packSegments(parts []string, width, maxLines int) ([]string, bool) {
+	if width < 1 {
+		width = 1
+	}
+	if maxLines < 1 {
+		maxLines = 1
+	}
+	var lines []string
+	cur := ""
+	truncated := false
+	for _, raw := range parts {
+		if raw == "" {
+			continue
+		}
+		p := clipPlain(raw, width)
+		if strWidth(raw) > width {
+			truncated = true
+		}
+		if cur == "" {
+			cur = p
+			continue
+		}
+		if strWidth(cur)+3+strWidth(p) <= width {
+			cur += " · " + p
+			continue
+		}
+		lines = append(lines, cur)
+		cur = ""
+		if len(lines) == maxLines {
+			truncated = true
+			break
+		}
+		cur = p
+	}
+	if cur != "" {
+		if len(lines) < maxLines {
+			lines = append(lines, cur)
+		} else {
+			truncated = true
+		}
+	}
+	if truncated && len(lines) > 0 {
+		last := lines[len(lines)-1]
+		if strWidth(last)+2 <= width {
+			lines[len(lines)-1] = last + " …"
+		} else {
+			lines[len(lines)-1] = clipPlain(last+"…", width)
+		}
+	}
+	return lines, truncated
 }

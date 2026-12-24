@@ -467,8 +467,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case loginDoneMsg:
-		m.status = "Login flow for " + msg.planner + " finished; re-probing capabilities"
-		m.errMsg = ""
+		if msg.err != nil {
+			m.errMsg = "Login flow for " + msg.planner + " failed: " + redact.SanitizeLine(msg.err.Error())
+			m.status = ""
+		} else {
+			m.status = "Login flow for " + msg.planner + " finished; re-probing capabilities"
+			m.errMsg = ""
+		}
 		return m, tea.Batch(m.probeCmd(), m.clearStatusSoon())
 
 	case planEventMsg:
@@ -617,6 +622,15 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.mode = ModeHome
 			m.planID++
 			return m, m.setStatus("Planning cancelled")
+		case ModeQuestions:
+			m.answer.Focus(false)
+			m.mode = ModeHome
+			m.composer.Focus(true)
+			return m, m.setStatus("Clarification cancelled — task kept in composer")
+		case ModeWorkspace:
+			m.editor.Focus(false)
+			m.mode = ModeApproval
+			return m, m.setStatus("Working directory unchanged")
 		case ModeBriefEdit, ModeSetEdit:
 			m.mode = m.parentEditMode()
 			return m, nil
@@ -802,6 +816,30 @@ func (m *Model) renderRule() string {
 	return m.st.Rule.Render(strings.Repeat("─", m.w))
 }
 
+// prioritizeEscapeHint moves a back/escape binding next to the first hint so
+// narrow footers with a transient status line still surface the way out.
+func prioritizeEscapeHint(parts []string) []string {
+	esc := -1
+	for i, p := range parts {
+		if strings.Contains(p, "esc") {
+			esc = i
+			break
+		}
+	}
+	if esc <= 1 {
+		return parts
+	}
+	out := make([]string, 0, len(parts))
+	out = append(out, parts[0], parts[esc])
+	for i, p := range parts {
+		if i == 0 || i == esc {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
 func (m *Model) renderFooter(hints string) []string {
 	status := ""
 	switch {
@@ -810,15 +848,28 @@ func (m *Model) renderFooter(hints string) []string {
 	case m.status != "":
 		status = m.st.Accent.Render("◆ " + clipPlain(m.status, m.w-2))
 	}
-	if status == "" {
-		status = m.st.Subtle.Render(clipPlain(hints, m.w))
-		hints = ""
+	parts := prioritizeEscapeHint(strings.Split(hints, " · "))
+	if status != "" {
+		hintLine := ""
+		if hints != "" {
+			packed, _ := packSegments(parts, m.w, 1)
+			if len(packed) > 0 {
+				hintLine = m.st.Muted.Render(packed[0])
+			}
+		}
+		return []string{padANSI(status, m.w), padANSI(hintLine, m.w)}
 	}
-	lines := []string{padANSI(status, m.w)}
-	if hints != "" {
-		lines = append(lines, padANSI(m.st.Muted.Render(clipPlain(hints, m.w)), m.w))
-	} else {
-		lines = append(lines, "")
+	// Without a transient status message, both footer rows are available for
+	// shortcuts so narrow terminals keep every key visible instead of clipping
+	// the hint line mid-binding.
+	packed, _ := packSegments(parts, m.w, 2)
+	lines := make([]string, 0, 2)
+	for i := 0; i < 2; i++ {
+		if i < len(packed) {
+			lines = append(lines, padANSI(m.st.Muted.Render(packed[i]), m.w))
+		} else {
+			lines = append(lines, strings.Repeat(" ", m.w))
+		}
 	}
 	return lines
 }
@@ -931,6 +982,10 @@ func (m *Model) updateOnboarding(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.connectIdx < len(plannerOrder)-1 {
 			m.connectIdx++
 		}
+	case "home":
+		m.connectIdx = 0
+	case "end":
+		m.connectIdx = len(plannerOrder) - 1
 	case "r":
 		return m, tea.Batch(m.probeCmd(), m.setStatus("Probing installed planners…"))
 	case "l":
@@ -944,6 +999,7 @@ func (m *Model) updateOnboarding(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "?":
 		m.mode = ModeHelp
 		m.returnMod = ModeOnboarding
+		m.helpScroll = 0
 	case "q":
 		return m, tea.Quit
 	}
@@ -980,12 +1036,24 @@ func (m *Model) updateConnect(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.connectIdx < len(plannerOrder)-1 {
 			m.connectIdx++
 		}
+	case "home":
+		m.connectIdx = 0
+	case "end":
+		m.connectIdx = len(plannerOrder) - 1
 	case "r":
 		return m, tea.Batch(m.probeCmd(), m.setStatus("Re-probing planners and OpenCode…"))
 	case "l":
 		return m.startLogin(plannerOrder[m.connectIdx])
 	case "enter":
 		return m.choosePlanner(plannerOrder[m.connectIdx])
+	case "t":
+		if m.svc.ProjectOK && !m.svc.Trusted {
+			return m.openTrust(ModeConnect)
+		}
+	case "?":
+		m.returnMod = ModeConnect
+		m.helpScroll = 0
+		m.mode = ModeHelp
 	case "esc":
 		m.mode = ModeHome
 	case "q":
@@ -1094,12 +1162,17 @@ func (m *Model) viewPlannerList(selected int) []string {
 func (m *Model) viewOnboarding() string {
 	body := []string{}
 	body = append(body, m.st.Title.Render("Turn a conversation into a reviewed coding brief."))
-	body = append(body, m.st.Muted.Render("Plan read-only, edit the brief, approve the exact prompt, then run OpenCode."))
+	for _, l := range wrapPlain("Plan read-only, edit the brief, approve the exact prompt, then run OpenCode.", max(10, m.w)) {
+		body = append(body, m.st.Muted.Render(l))
+	}
 	body = append(body, "")
 	body = append(body, m.st.Heading.Render("Choose a planner — only one is required"))
 	body = append(body, m.viewPlannerList(m.connectIdx)...)
 	body = append(body, "")
 	body = append(body, m.st.Muted.Render("Your workspace: ")+clipPlain(m.workspace, max(10, m.w-16)))
+	if m.probeErr != nil {
+		body = append(body, m.st.Warning.Render("▲ Probe: "+clipPlain(redact.SanitizeLine(m.probeErr.Error()), max(10, m.w-10))))
+	}
 	if m.svc.ProjectOK && !m.svc.Trusted {
 		body = append(body, m.st.Warning.Render("▲ Repository settings detected — press t to review trust before they apply."))
 	}
@@ -1110,7 +1183,9 @@ func (m *Model) viewOnboarding() string {
 func (m *Model) viewConnect() string {
 	body := []string{}
 	body = append(body, m.st.Title.Render("Connect a planner"))
-	body = append(body, m.st.Muted.Render("Auth is reused as-is. Login runs the official interactive CLI flow only when you press l."))
+	for _, l := range wrapPlain("Auth is reused as-is. Login runs the official interactive CLI flow only when you press l.", max(10, m.w)) {
+		body = append(body, m.st.Muted.Render(l))
+	}
 	body = append(body, "")
 	body = append(body, m.viewPlannerList(m.connectIdx)...)
 	body = append(body, "")
@@ -1129,10 +1204,14 @@ func (m *Model) viewConnect() string {
 	}
 	body = append(body, m.st.Heading.Render("Executor: OpenCode"))
 	body = append(body, ocStyle.Render(ocGlyph)+" "+m.st.Text.Render(clipPlain(ocLine, max(10, m.w-2))))
-	if m.svc.ProjectOK && !m.svc.Trusted {
-		body = append(body, m.st.Warning.Render("▲ Repository settings present and not trusted — /trust to review."))
+	body = append(body, m.st.Muted.Render("Workspace ")+clipPlain(m.workspace, max(10, m.w-11)))
+	if m.probeErr != nil {
+		body = append(body, m.st.Warning.Render("▲ Probe: "+clipPlain(redact.SanitizeLine(m.probeErr.Error()), max(10, m.w-10))))
 	}
-	hints := "↑↓ select · enter use planner · l official login · r re-probe · esc back"
+	if m.svc.ProjectOK && !m.svc.Trusted {
+		body = append(body, m.st.Warning.Render("▲ Repository settings present and not trusted — press t or /trust to review."))
+	}
+	hints := "↑↓ select · enter use · l login · r re-probe · t trust · ? help · esc back"
 	return m.frame(body, hints)
 }
 
@@ -1188,6 +1267,7 @@ func (m *Model) filteredPalette() []paletteItem {
 }
 
 func (m *Model) updatePalette(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	items := m.filteredPalette()
 	switch msg.String() {
 	case "esc":
 		m.mode = m.returnMod
@@ -1199,9 +1279,24 @@ func (m *Model) updatePalette(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.paletteIdx--
 		}
 	case "down", "ctrl+n":
-		items := m.filteredPalette()
 		if m.paletteIdx < len(items)-1 {
 			m.paletteIdx++
+		}
+	case "home":
+		m.paletteIdx = 0
+	case "end":
+		if len(items) > 0 {
+			m.paletteIdx = len(items) - 1
+		}
+	case "pgup":
+		m.paletteIdx -= 6
+		if m.paletteIdx < 0 {
+			m.paletteIdx = 0
+		}
+	case "pgdown":
+		m.paletteIdx += 6
+		if len(items) > 0 && m.paletteIdx >= len(items) {
+			m.paletteIdx = len(items) - 1
 		}
 	case "enter":
 		items := m.filteredPalette()
@@ -1231,7 +1326,10 @@ func (m *Model) updatePalette(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.paletteFilter = ""
 		m.paletteIdx = 0
 	default:
-		if msg.Type == tea.KeyRunes && len(msg.Runes) > 0 {
+		if msg.Type == tea.KeySpace {
+			m.paletteFilter += " "
+			m.paletteIdx = 0
+		} else if msg.Type == tea.KeyRunes && len(msg.Runes) > 0 {
 			m.paletteFilter += string(msg.Runes)
 			m.paletteIdx = 0
 		}
@@ -1287,7 +1385,7 @@ func (m *Model) viewPalette() string {
 			body = append(body, clipANSI(m.st.Accent.Render(arrow+fmt.Sprintf("%-10s", it.Name)), m.w)+" "+m.st.Muted.Render(clipPlain(it.Desc, max(4, m.w-14))))
 		}
 	}
-	return m.frame(body, "type to filter · ↑↓ select · enter run · esc close")
+	return m.frame(body, "type to filter · ↑↓/pgup/pgdn · enter run · esc close")
 }
 
 func (m *Model) updateHelp(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -1310,65 +1408,90 @@ func (m *Model) updateHelp(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case "pgdown", " ":
 		m.helpScroll += 8
+	case "home":
+		m.helpScroll = 0
+	case "end":
+		m.helpScroll = 1 << 20
 	}
 	return m, nil
 }
 
 func (m *Model) viewHelp() string {
-	lines := []string{
-		m.st.Title.Render("PromptHelm help"),
-		"",
-		m.st.Heading.Render("Flow"),
-		"  compose → clarify → brief → approve → run → review",
-		"  Planning is read-only in a clean isolated directory with only selected context.",
-		"  Execution requires approval of the exact prompt, destination model, and working dir.",
-		"  Any change invalidates approval and asks you to reconfirm.",
-		"",
-		m.st.Heading.Render("Slash commands"),
-		"  /help      this help                 /connect  planner login & status",
-		"  /context   choose context files      /preview  exact planner payload",
-		"  /brief     open editable brief       /revise   ask planner to revise",
-		"  /approve   review & approve prompt   /model    choose destination model",
-		"  /agents    pick/inspect agents       /runs     saved runs & resume",
-		"  /diff      observed Git diff         /settings all settings",
-		"  /stop      cancel active work        /resume   resume a saved run",
-		"  /trust     trust repository settings /copy /save /clear /palette /quit",
-		"",
-		m.st.Heading.Render("Keys"),
-		"  enter submit · ctrl+j or alt+enter newline in a message",
-		"  ctrl+k / " + m.svc.Settings.Keys.Palette + "  command palette",
-		"  ctrl+c cancel active planning/run, or quit outside a run",
-		"  brief: ↑↓ field · e edit · a approve · r revise · d diff · c copy · s save",
-		"  run: tab focus panes · ↑↓ select/scroll · enter drill down · f filter",
-		"       d git diff · r runs · /stop cancel · esc back",
-		"  pickers: type to filter · ↑↓ move · enter select",
-		"",
-		m.st.Heading.Render("Status symbols (always paired with text)"),
-		"  ✓ done / ok / completed      ◆ active / running",
-		"  ▲ waiting / incomplete       ✕ failed / missing / denied",
-		"  ○ inactive / unknown         ★ favorite model",
-		"",
-		m.st.Heading.Render("Evidence"),
-		"  Test results are labelled reported unless run by Git/PromptHelm.",
-		"  Commits and working-tree changes are Git-verified observations.",
-		"  Usage/cost show unknown when the provider supplies none.",
-		"  No telemetry is sent; transcripts are opt-in.",
+	body := []string{m.st.Title.Render("PromptHelm help"), ""}
+	add := func(line string) {
+		leading := len(line) - len(strings.TrimLeft(line, " "))
+		cont := leading + 2
+		if cont > 12 {
+			cont = 12
+		}
+		wrapped := wrapPlain(line, max(16, m.w))
+		if len(wrapped) == 0 {
+			body = append(body, "")
+			return
+		}
+		body = append(body, wrapped[0])
+		pad := strings.Repeat(" ", cont)
+		for _, l := range wrapped[1:] {
+			body = append(body, pad+strings.TrimLeft(l, " "))
+		}
 	}
-	maxW := max(20, m.w)
+	body = append(body, m.st.Heading.Render("Flow"))
+	add("  compose → clarify → brief → approve → run → review")
+	add("  Planning is read-only in a clean isolated directory with only selected context.")
+	add("  Execution requires approval of the exact prompt, destination model, and working dir.")
+	add("  Any change invalidates approval and asks you to reconfirm.")
+	body = append(body, "")
+	body = append(body, m.st.Heading.Render("Slash commands (type at home composer)"))
+	for _, it := range paletteItems {
+		prefix := fmt.Sprintf("  %-10s ", it.Name)
+		descW := max(12, m.w-strWidth(prefix))
+		lines := wrapPlain(it.Desc, descW)
+		body = append(body, prefix+lines[0])
+		for _, l := range lines[1:] {
+			body = append(body, strings.Repeat(" ", strWidth(prefix))+l)
+		}
+	}
+	body = append(body, "  / outside a message opens the searchable palette; ctrl+k works from the composer too.")
+	body = append(body, "")
+	body = append(body, m.st.Heading.Render("Keys"))
+	add("  enter submit · ctrl+j or alt+enter newline in a message · esc backs out")
+	add("  ctrl+k / " + m.svc.Settings.Keys.Palette + "  command palette · " + m.svc.Settings.Keys.Help + " help")
+	add("  ctrl+c cancels active planning/run, or quits outside a run")
+	add("  brief: ↑↓ field · e edit · a approve · r revise · d diff · c copy · s save · p payload")
+	add("  approval: enter approve · m model · g agent · w dir · b brief · p payload · ↑↓/pg scroll")
+	add("  run: tab focus · ↑↓ select/scroll · enter drill · f filter · / search · x failure")
+	add("       d git diff · r runs · p payload · ctrl+c cancel · esc back")
+	add("  lists: type to filter · ↑↓/pgup/pgdn/home/end move · enter select · esc back")
+	add("  help: ↑↓/pgup/pgdn/home/end scroll · esc close")
+	body = append(body, "")
+	body = append(body, m.st.Heading.Render("Status symbols (always paired with text)"))
+	add("  ✓ done / ok / completed      ◆ active / running")
+	add("  ▲ waiting / incomplete       ✕ failed / missing / denied")
+	add("  ○ inactive / unknown         ★ favorite model")
+	body = append(body, "")
+	body = append(body, m.st.Heading.Render("Evidence"))
+	add("  Test results are labelled reported unless run by Git/PromptHelm.")
+	add("  Commits and working-tree changes are Git-verified observations.")
+	add("  Usage/cost show unknown when the provider supplies none.")
+	add("  No telemetry is sent; transcripts are opt-in.")
 	var wrapped []string
-	for _, l := range lines {
-		// Preserve alignment for plain lines; clip instead of wrap.
-		wrapped = append(wrapped, clipANSI(l, maxW))
+	for _, l := range body {
+		wrapped = append(wrapped, clipANSI(l, max(20, m.w)))
 	}
 	mh := m.bodyHeight()
 	win, off := viewport(wrapped, m.helpScroll, mh)
 	m.helpScroll = off
-	body := make([]string, mh)
-	copy(body, win)
-	hints := "↑↓/pgup/pgdn scroll · esc close"
-	return m.frame(body, hints)
+	filled := make([]string, mh)
+	copy(filled, win)
+	if off > 0 {
+		filled[0] = m.st.Subtle.Render(clipPlain("↑ more above — home/pgup", max(8, m.w)))
+	}
+	if off+mh < len(wrapped) {
+		filled[mh-1] = m.st.Subtle.Render(clipPlain("↓ more below — pgdown/end", max(8, m.w)))
+	}
+	hints := "↑↓/pgup/pgdn/home/end scroll · esc close"
+	return m.frame(filled, hints)
 }
-
 func (m *Model) openTrust(returnMod Mode) (tea.Model, tea.Cmd) {
 	m.trustReturn = returnMod
 	m.mode = ModeTrust
@@ -1422,27 +1545,29 @@ func (m *Model) viewTrust() string {
 		"",
 		m.st.Text.Render("File: ") + clipPlain(settings.ProjectPath(m.workspace), max(10, m.w-8)),
 		"",
-		"The repository file may override planner, destination model, agent,",
-		"permissions, concurrency, and auto-commit. Untrusted settings are never applied.",
-		"",
 	}
+	for _, l := range wrapPlain("The repository file may override planner, destination model, agent, permissions, concurrency, and auto-commit. Untrusted settings are never applied.", max(10, m.w)) {
+		body = append(body, m.st.Text.Render(l))
+	}
+	body = append(body, "")
 	if m.svc.ProjectOK {
 		body = append(body, m.st.Muted.Render("Preview of requested overrides:"))
 		p := m.setProject
+		trim := func(v string) string { return clipPlain(redact.SanitizeLine(v), max(10, m.w-20)) }
 		if p.AutoCommit != nil {
 			body = append(body, fmt.Sprintf("  auto_commit = %v", *p.AutoCommit))
 		}
 		if p.Permissions != nil {
-			body = append(body, "  permissions = "+*p.Permissions)
+			body = append(body, "  permissions = "+trim(*p.Permissions))
 		}
 		if p.ExecutorModel != nil {
-			body = append(body, "  executor_model = "+*p.ExecutorModel)
+			body = append(body, "  executor_model = "+trim(*p.ExecutorModel))
 		}
 		if p.ExecutorAgent != nil {
-			body = append(body, "  executor_agent = "+*p.ExecutorAgent)
+			body = append(body, "  executor_agent = "+trim(*p.ExecutorAgent))
 		}
 		if p.Planner != nil {
-			body = append(body, "  planner = "+*p.Planner)
+			body = append(body, "  planner = "+trim(*p.Planner))
 		}
 		if p.Concurrency != nil {
 			body = append(body, fmt.Sprintf("  concurrency = %d", *p.Concurrency))
@@ -1450,7 +1575,7 @@ func (m *Model) viewTrust() string {
 	} else {
 		body = append(body, m.st.Muted.Render("No .prompthelm/config.json found in this workspace."))
 	}
-	body = append(body, "", m.st.Muted.Render("Trusted repos: "+strings.Join(m.svc.Global.TrustedList(), ", ")))
+	body = append(body, "", m.st.Muted.Render(clipPlain("Trusted repos: "+strings.Join(m.svc.Global.TrustedList(), ", "), max(10, m.w))))
 	return m.frame(body, "y trust · n untrust · esc cancel")
 }
 

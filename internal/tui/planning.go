@@ -370,7 +370,7 @@ func (m *Model) viewThinking() string {
 	} else {
 		body = append(body, m.st.Subtle.Render("Waiting for the first observed planner event…"))
 	}
-	return m.frame(body, "esc cancel planning")
+	return m.frame(body, "esc or ctrl+c cancel planning")
 }
 
 func (m *Model) updateQuestions(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -445,6 +445,20 @@ func (m *Model) updateBrief(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "down", "j":
 		if m.fieldIdx < len(fields)-1 {
 			m.fieldIdx++
+		}
+	case "home":
+		m.fieldIdx = 0
+	case "end":
+		m.fieldIdx = len(fields) - 1
+	case "pgup":
+		m.fieldIdx -= 3
+		if m.fieldIdx < 0 {
+			m.fieldIdx = 0
+		}
+	case "pgdown":
+		m.fieldIdx += 3
+		if m.fieldIdx >= len(fields) {
+			m.fieldIdx = len(fields) - 1
 		}
 	case "e", "enter":
 		if m.brief == nil {
@@ -567,6 +581,8 @@ func (m *Model) viewBrief() string {
 	body = append(body, "")
 	fields := m.briefFields()
 	changed := !equalBrief(m.brief, m.plannerBrief)
+	var fieldLines []string
+	selStart, selEnd := 0, 0
 	for i, f := range fields {
 		label := brief.Label(f)
 		val := m.brief.Get(f)
@@ -574,7 +590,8 @@ func (m *Model) viewBrief() string {
 			val = "(default: do not commit)"
 		}
 		if i == m.fieldIdx {
-			body = append(body, m.st.Selected.Render("▸ "+label))
+			selStart = len(fieldLines)
+			fieldLines = append(fieldLines, m.st.Selected.Render("▸ "+label))
 			wrapped := wrapPlain(val, max(8, m.w-4))
 			if len(wrapped) > 5 {
 				wrapped = append(wrapped[:5], "…")
@@ -583,21 +600,52 @@ func (m *Model) viewBrief() string {
 				wrapped = []string{"(empty — press e to edit)"}
 			}
 			for _, l := range wrapped {
-				body = append(body, "    "+m.st.Text.Render(l))
+				fieldLines = append(fieldLines, "    "+m.st.Text.Render(l))
 			}
+			selEnd = len(fieldLines)
 		} else {
 			one := strings.Join(strings.Fields(val), " ")
 			if one == "" {
 				one = "(empty)"
 			}
-			body = append(body, "  "+m.st.Muted.Render(fmt.Sprintf("%-17s ", label))+m.st.Subtle.Render(clipPlain(one, max(8, m.w-22))))
+			fieldLines = append(fieldLines, "  "+m.st.Muted.Render(fmt.Sprintf("%-17s ", label))+m.st.Subtle.Render(clipPlain(one, max(8, m.w-22))))
 		}
 	}
+	// Window the field list around the selected field so every field stays
+	// reachable on narrow/short terminals.
+	avail := m.bodyHeight() - len(body) - 3
+	if avail < 2 {
+		avail = 2
+	}
+	start := 0
+	if len(fieldLines) > avail {
+		if selEnd > avail {
+			start = selEnd - avail
+		}
+		if selStart < start {
+			start = selStart
+		}
+		if start+avail > len(fieldLines) {
+			start = len(fieldLines) - avail
+		}
+		if start < 0 {
+			start = 0
+		}
+	}
+	end := start + avail
+	if end > len(fieldLines) {
+		end = len(fieldLines)
+	}
+	body = append(body, fieldLines[start:end]...)
 	body = append(body, "")
+	note := "Generated text is data only; nothing is executed until you approve."
+	noteStyle := m.st.Subtle
 	if changed {
-		body = append(body, m.st.Warning.Render("▲ Edited since planner output — approve to reconfirm the exact prompt."))
-	} else {
-		body = append(body, m.st.Subtle.Render("Generated text is data only; nothing is executed until you approve."))
+		note = "▲ Edited since planner output — approve to reconfirm the exact prompt."
+		noteStyle = m.st.Warning
+	}
+	for _, l := range wrapPlain(note, max(8, m.w-2)) {
+		body = append(body, noteStyle.Render(l))
 	}
 	hints := "↑↓ field · e edit · a approve · r revise · d diff · c copy · s save · p payload · esc cancel"
 	return m.frame(body, hints)
@@ -835,7 +883,10 @@ func (m *Model) updateContext(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.ctxFilter = ""
 		m.ctxIdx = 0
 	default:
-		if msg.Type == tea.KeyRunes && len(msg.Runes) > 0 {
+		if msg.Type == tea.KeySpace {
+			m.ctxFilter += " "
+			m.ctxIdx = 0
+		} else if msg.Type == tea.KeyRunes && len(msg.Runes) > 0 {
 			m.ctxFilter += string(msg.Runes)
 			m.ctxIdx = 0
 		}
@@ -1203,7 +1254,7 @@ func (m *Model) viewApproval() string {
 		// a line that would be clipped away.
 		win[len(win)-1] = m.st.Subtle.Render(clipPlain("↓ more below — pgdown to scroll", max(8, m.w)))
 	}
-	hints := "enter approve & run · m model · g agent · w working dir · b brief · p payload · esc brief"
+	hints := "enter approve & run · ↑↓/pgup/pgdn scroll · m model · g agent · w working dir · b brief · p payload · ? help · esc brief"
 	return m.frame(win, hints)
 }
 
@@ -1273,9 +1324,15 @@ func (m *Model) viewWorkspace() string {
 		m.st.Title.Render("Change working directory"),
 		m.st.Muted.Render("OpenCode runs here. Git evidence is verified against this directory's repository."),
 		"",
-		"▸ " + m.editor.View(m.st),
 	}
-	return m.frame(body, "enter confirm · esc back")
+	for i, l := range strings.Split(m.editor.View(m.st), "\n") {
+		prefix := m.st.Subtle.Render("│ ")
+		if i == 0 {
+			prefix = m.st.Accent.Render("▸ ")
+		}
+		body = append(body, prefix+l)
+	}
+	return m.frame(body, "enter confirm · esc or ctrl+c cancel")
 }
 
 // ---- Execution ----
