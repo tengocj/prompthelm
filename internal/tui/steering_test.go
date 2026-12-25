@@ -161,6 +161,25 @@ func TestSteeringDemoFlowInspectDeltaApprovalResetAndPersistence(t *testing.T) {
 	if savedCont.Summary == nil || savedCont.Summary.Outcome == "" || len(savedCont.Summary.NextActions) == 0 || savedCont.Summary.Usage == "" {
 		t.Fatalf("saved summary missing persisted outcome: %+v", savedCont.Summary)
 	}
+	// The synthetic demo evolves tasks, surfaces nested verifier work and a
+	// resolved approval blocker, and runs a distinct follow-up script that
+	// preserves prior work.
+	if got := old.Agents[old.RootAgentID].Task; !strings.Contains(got, "verify recovery") {
+		t.Fatalf("demo root task did not evolve: %q", got)
+	}
+	if len(cont.Agents) < 2 || len(cont.Tests) == 0 || !strings.Contains(cont.Tests[0].Status, "pass") {
+		t.Fatalf("demo follow-up nested verification missing: agents=%d tests=%+v", len(cont.Agents), cont.Tests)
+	}
+	sawFollowUp := false
+	for _, e := range cont.Events {
+		if strings.Contains(e.Text, "demo follow-up") {
+			sawFollowUp = true
+			break
+		}
+	}
+	if !sawFollowUp || len(cont.Events) < 10 || len(cont.Steps) < 2 {
+		t.Fatalf("demo follow-up script not observed: events=%d steps=%d", len(cont.Events), len(cont.Steps))
+	}
 	tr, err := m.svc.Store.LoadTranscript(cont.ID)
 	if err != nil {
 		t.Fatalf("opted-in continuation transcript missing: %v", err)

@@ -13,6 +13,9 @@ import (
 	"time"
 
 	"github.com/creack/pty"
+
+	"github.com/prompthelm/prompthelm/internal/event"
+	"github.com/prompthelm/prompthelm/internal/state"
 )
 
 var (
@@ -48,6 +51,8 @@ type ptySession struct {
 	t    *testing.T
 	ptmx *os.File
 	cmd  *exec.Cmd
+	root string
+	ws   string
 
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -87,12 +92,19 @@ func startPTYSessionEnv(t *testing.T, cols, rows uint16, extraEnv []string) *pty
 
 func startPTYSessionArgs(t *testing.T, cols, rows uint16, args, extraEnv []string) *ptySession {
 	t.Helper()
-	bin := buildTestBinary(t)
 	ws := t.TempDir()
 	if err := os.WriteFile(filepath.Join(ws, "calc.go"), []byte("package calc\n\nfunc Add(a, b int) int { return a + b }\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	root := t.TempDir()
+	return startPTYSessionAt(t, cols, rows, args, extraEnv, ws, t.TempDir())
+}
+
+// startPTYSessionAt runs the built binary in a PTY against a caller-provided
+// workspace and config/data root. Provider PTY flows use it with isolated
+// temporary Git workspaces and saved settings.
+func startPTYSessionAt(t *testing.T, cols, rows uint16, args, extraEnv []string, ws, root string) *ptySession {
+	t.Helper()
+	bin := buildTestBinary(t)
 	cmd := exec.Command(bin, append(append([]string{}, args...), "--dir", ws)...)
 	env := []string{
 		"PROMPTHELM_CONFIG_DIR=" + filepath.Join(root, "cfg"),
@@ -103,7 +115,7 @@ func startPTYSessionArgs(t *testing.T, cols, rows uint16, args, extraEnv []strin
 	if err != nil {
 		t.Fatalf("pty start: %v", err)
 	}
-	s := &ptySession{t: t, ptmx: ptmx, cmd: cmd}
+	s := &ptySession{t: t, ptmx: ptmx, cmd: cmd, root: root, ws: ws}
 	go func() {
 		b := make([]byte, 8192)
 		for {
@@ -199,6 +211,7 @@ func TestPTYGuidedDemoFlowMultipleSizes(t *testing.T) {
 		{80, 24},
 		{120, 40},
 		{64, 20},
+		{250, 32},
 	}
 	for _, size := range sizes {
 		t.Run(fmt.Sprintf("%dx%d", size.cols, size.rows), func(t *testing.T) {
@@ -274,6 +287,114 @@ func TestPTYGuidedDemoFlowMultipleSizes(t *testing.T) {
 			from = len(s.output())
 			s.send("\r")
 			s.waitForSince("TIMELINE", from, 3*time.Second)
+
+			// The demo run evolves root work, spawns nested children, waits on
+			// and resolves an approval blocker, recovers from a failed test
+			// pass, and finishes with a distinct follow-up session.
+			runs := loadPTYRuns(t, filepath.Join(s.root, "data"))
+			var original state.Run
+			foundOriginal := false
+			for _, r := range runs {
+				if r.Status == state.StatusCompleted && r.ResumeOf == "" {
+					original = r
+					foundOriginal = true
+				}
+			}
+			if !foundOriginal {
+				t.Fatalf("demo run missing from saved runs: %+v", runs)
+			}
+			if original.Agents[original.RootAgentID] == nil ||
+				!strings.Contains(original.Agents[original.RootAgentID].Task, "verify recovery") {
+				t.Fatalf("demo root task did not evolve: %+v", original.Agents[original.RootAgentID])
+			}
+			if len(original.Agents) < 4 {
+				t.Fatalf("demo nested/background agents missing: %+v", original.Agents)
+			}
+			sawAsked, sawReplied, sawPass, sawFail := false, false, false, false
+			for _, e := range original.Events {
+				switch e.Type {
+				case event.PermissionAsked:
+					sawAsked = true
+				case event.PermissionReplied:
+					sawReplied = true
+				case event.TestResult:
+					if strings.Contains(e.Status, "pass") {
+						sawPass = true
+					}
+					if strings.Contains(e.Status, "fail") {
+						sawFail = true
+					}
+				}
+			}
+			if !sawAsked || !sawReplied || !sawPass || !sawFail || original.PermissionDenied {
+				t.Fatalf("demo blocker/recovery evidence incomplete: asked=%v replied=%v pass=%v fail=%v denied=%v",
+					sawAsked, sawReplied, sawPass, sawFail, original.PermissionDenied)
+			}
+			originalPrompt, originalApproval := original.Prompt, original.ApprovalHash
+
+			// Follow-up flow: u opens steering, typing plus enter refines the
+			// brief, a opens approval with reset provenance, enter launches.
+			from = len(s.output())
+			s.send("u")
+			s.waitForSince("Follow up ·", from, 4*time.Second)
+			from = len(s.output())
+			s.send("Make the zero guard return an explicit error\r")
+			s.waitForSince("Review the execution brief", from, 4*time.Second)
+			for _, want := range []string{"Follow up of " + original.ID, "Original follow-up:", "Approval reset"} {
+				s.waitForSince(want, from, 4*time.Second)
+			}
+			from = len(s.output())
+			s.send("a")
+			s.waitForSince("Approve execution", from, 4*time.Second)
+			from = len(s.output())
+			s.send("\r")
+			s.waitForSince("Run completed", from, 6*time.Second)
+			from = len(s.output())
+			s.send("s")
+			s.waitForSince("Run summary", from, 4*time.Second)
+			waitLabels(from, 4*time.Second, "Remaining / unresolved")
+
+			runs = loadPTYRuns(t, filepath.Join(s.root, "data"))
+			var cont state.Run
+			foundCont := false
+			for _, r := range runs {
+				if r.ResumeOf == original.ID {
+					cont = r
+					foundCont = true
+				}
+			}
+			if !foundCont {
+				t.Fatalf("demo follow-up run missing from saved runs: %+v", runs)
+			}
+			if cont.Status != state.StatusCompleted || cont.ID == original.ID || cont.FollowUp == "" ||
+				!strings.Contains(cont.Prompt, "Start a fresh continuation") {
+				t.Fatalf("demo follow-up provenance wrong: %+v", cont)
+			}
+			if len(cont.Agents) < 2 || len(cont.Tests) == 0 || !strings.Contains(cont.Tests[0].Status, "pass") {
+				t.Fatalf("demo follow-up nested verification missing: agents=%d tests=%+v", len(cont.Agents), cont.Tests)
+			}
+			if len(cont.Steps) < 2 {
+				t.Fatalf("demo follow-up steps missing: %+v", cont.Steps)
+			}
+			sawFollowUp := false
+			for _, e := range cont.Events {
+				if strings.Contains(e.Text, "demo follow-up") {
+					sawFollowUp = true
+					break
+				}
+			}
+			if !sawFollowUp {
+				t.Fatalf("demo follow-up script events missing: %d events", len(cont.Events))
+			}
+			for _, r := range runs {
+				if r.ID == original.ID && (r.Prompt != originalPrompt || r.ApprovalHash != originalApproval || r.Status != state.StatusCompleted) {
+					t.Fatalf("original demo run mutated by follow-up: %+v", r)
+				}
+			}
+
+			from = len(s.output())
+			s.send("\r")
+			s.waitForSince("TIMELINE", from, 3*time.Second)
 			s.send("\x03")
 			code := s.waitExit(4 * time.Second)
 			if code != 0 {
@@ -287,6 +408,66 @@ func TestPTYGuidedDemoFlowMultipleSizes(t *testing.T) {
 				t.Fatalf("cursor show sequence missing on exit")
 			}
 		})
+	}
+}
+
+func TestPTYResizeRunAndSummaryFrames(t *testing.T) {
+	if testing.Short() {
+		t.Skip("pty integration test")
+	}
+	s := startPTYSession(t, 80, 24)
+	s.waitFor("What should we build?", 5*time.Second)
+	s.send("\r")
+	s.waitFor("planner needs a little context", 5*time.Second)
+	s.send("Use table tests and handle division by zero.\r")
+	s.waitFor("Review the execution brief", 5*time.Second)
+	s.send("a")
+	s.waitFor("Approve execution", 5*time.Second)
+	s.send("\r")
+	s.waitFor("Run completed", 6*time.Second)
+
+	resize := func(cols, rows uint16, want string) {
+		t.Helper()
+		from := len(s.output())
+		if err := pty.Setsize(s.ptmx, &pty.Winsize{Rows: rows, Cols: cols}); err != nil {
+			t.Fatalf("resize pty: %v", err)
+		}
+		if err := s.cmd.Process.Signal(syscall.SIGWINCH); err != nil {
+			t.Fatalf("signal SIGWINCH: %v", err)
+		}
+		s.waitForSince(want, from, 3*time.Second)
+	}
+	for _, sz := range []struct{ cols, rows uint16 }{{64, 20}, {120, 40}, {250, 32}, {80, 24}, {64, 20}} {
+		resize(sz.cols, sz.rows, "TIMELINE")
+	}
+
+	from := len(s.output())
+	s.send("s")
+	s.waitForSince("Run summary", from, 4*time.Second)
+	for _, sz := range []struct{ cols, rows uint16 }{{250, 32}, {120, 40}, {80, 24}, {64, 20}, {250, 32}} {
+		resize(sz.cols, sz.rows, "Completed (observed)")
+	}
+	// Pinned bottom summary remains usable after resizing back to narrow.
+	resize(64, 20, "Run summary")
+	s.send("\x1b[F")
+	from = len(s.output())
+	if err := pty.Setsize(s.ptmx, &pty.Winsize{Rows: 32, Cols: 250}); err != nil {
+		t.Fatalf("resize pty: %v", err)
+	}
+	if err := s.cmd.Process.Signal(syscall.SIGWINCH); err != nil {
+		t.Fatalf("signal SIGWINCH: %v", err)
+	}
+	s.waitForSince("Actions", from, 3*time.Second)
+	from = len(s.output())
+	s.send("\r")
+	s.waitForSince("TIMELINE", from, 3*time.Second)
+	s.send("\x03")
+	if code := s.waitExit(4 * time.Second); code != 0 {
+		t.Fatalf("exit code=%d", code)
+	}
+	out := s.output()
+	if !strings.Contains(out, "\x1b[?1049h") || !strings.Contains(out, "\x1b[?1049l") || !strings.Contains(out, "\x1b[?25h") {
+		t.Fatalf("terminal restore sequences missing after resize flow; tail:\n%s", s.tail(1500))
 	}
 }
 
@@ -376,6 +557,16 @@ func TestPTYResizeHelpAndRestore(t *testing.T) {
 	}
 	s := startPTYSession(t, 80, 24)
 	s.waitFor("What should we build?", 5*time.Second)
+	for _, sz := range []struct{ cols, rows uint16 }{{120, 40}, {250, 32}, {64, 20}, {80, 24}} {
+		from := len(s.output())
+		if err := pty.Setsize(s.ptmx, &pty.Winsize{Rows: sz.rows, Cols: sz.cols}); err != nil {
+			t.Fatalf("resize pty: %v", err)
+		}
+		if err := s.cmd.Process.Signal(syscall.SIGWINCH); err != nil {
+			t.Fatalf("signal SIGWINCH: %v", err)
+		}
+		s.waitForSince("What should we build?", from, 3*time.Second)
+	}
 	from := len(s.output())
 	if err := pty.Setsize(s.ptmx, &pty.Winsize{Rows: 20, Cols: 64}); err != nil {
 		t.Fatalf("resize pty: %v", err)

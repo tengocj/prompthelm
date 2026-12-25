@@ -31,8 +31,9 @@ maintainer is available. Please allow time for a fix before public disclosure.
 - **Explicit execution approval.** Execution requires approval of the exact
   prompt, destination model, agent, working directory, permissions, Git commit
   policy, setup mode, selected context paths and contents, trust state, and
-  resume target/session, and (for steering) the follow-up, continuation mode,
-  and fallback reason; any material change forces reconfirmation. Approval
+  resume target/session, and (for follow-ups) the refined brief, follow-up,
+  continuation mode, and fallback reason; any material change forces
+  reconfirmation. Approval
   displays a binding hash of all material inputs, and the exact approved hash is
   persisted on the run. A steer continuation always starts from a new approval hash;
   stale approval is never reused. Original runs are preserved and never
@@ -94,3 +95,7 @@ maintainer is available. Please allow time for a fix before public disclosure.
 - Hands-free setup logs conservative assumptions for clarifying questions; review
   the brief/assumptions before relying on the run, or use step/end Git policy
   for review checkpoints.
+- Follow-up continuations reuse a recorded session only when the source run is
+  terminal and the workspace and destination model still match; otherwise a
+  fresh continuation is labelled with the visible reason and verified work is
+  carried into the new brief rather than replaying the original run.

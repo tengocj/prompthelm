@@ -346,8 +346,25 @@ func TestDemoRunEmitsSyntheticStream(t *testing.T) {
 	// counts, with the failed first attempt preserved alongside recovery.
 	run := state.NewRun("demo-1", events[0].Time)
 	run.RootAgentID = "executor:executor"
+	rootTasks := map[string]bool{}
+	blockerSeen := false
 	for _, e := range events {
 		run.Append(e, 1000)
+		if e.Type == event.AgentStarted && e.AgentID == "executor:executor" && e.Text != "" {
+			rootTasks[e.Text] = true
+		}
+		if run.BlockerFor("child:demo-review-1") != "" {
+			blockerSeen = true
+		}
+	}
+	if len(rootTasks) < 3 {
+		t.Fatalf("demo root task did not evolve: %v", rootTasks)
+	}
+	if !blockerSeen {
+		t.Fatal("demo did not observe the approval blocker on the reviewer")
+	}
+	if got := run.Agents["executor:executor"].Task; !strings.Contains(got, "verify recovery") {
+		t.Fatalf("final root task not recorded: %q", got)
 	}
 	tree := run.AgentTree()
 	if len(tree) != len(run.Agents) || len(tree) < 5 {
@@ -360,6 +377,59 @@ func TestDemoRunEmitsSyntheticStream(t *testing.T) {
 	if children := run.ChildAgents("executor:executor"); len(children) < 4 {
 		t.Fatalf("demo root children=%d", len(children))
 	}
+	// Follow-up demo script evolves the task, preserves prior work, resolves a
+	// visible blocker, verifies through a nested child, and completes.
+	var followEvents []event.Event
+	followRes := DemoRun(context.Background(), RunRequest{
+		RunID: "demo-follow", Prompt: "follow-up prompt", FollowUp: "Handle divisor zero at the caller too.", ResumeOf: "demo-1",
+		OnEvent: func(e event.Event) { followEvents = append(followEvents, e) },
+	})
+	if !followRes.Completed || followRes.SessionID == res.SessionID || len(followEvents) < 10 {
+		t.Fatalf("follow-up demo res=%+v events=%d", followRes, len(followEvents))
+	}
+	followRun := state.NewRun("demo-follow", followEvents[0].Time)
+	followRun.RootAgentID = "executor:executor"
+	followRootTasks := map[string]bool{}
+	followBlocker := false
+	followChild := false
+	followPass := false
+	for _, e := range followEvents {
+		if e.RunID != "demo-follow" || e.Source != "demo" || !e.Reported || e.Verified {
+			t.Fatalf("follow-up demo event not synthetic: %+v", e)
+		}
+		if e.Type == event.TestResult && e.Status == "reported pass" {
+			followPass = true
+		}
+		followRun.Append(e, 1000)
+		if e.Type == event.AgentStarted && e.AgentID == "executor:executor" && e.Text != "" {
+			followRootTasks[e.Text] = true
+		}
+		if a := followRun.Agents[e.AgentID]; a != nil && a.ParentID != "" {
+			followChild = true
+		}
+		if followRun.BlockerFor("child:demo-followup-verify-1") != "" {
+			followBlocker = true
+		}
+	}
+	if len(followRootTasks) < 2 || !followBlocker || !followChild || !followPass {
+		t.Fatalf("follow-up demo coverage missing: tasks=%v blocker=%v child=%v pass=%v", followRootTasks, followBlocker, followChild, followPass)
+	}
+	sawRequest := false
+	for task := range followRootTasks {
+		if strings.Contains(task, "caller too") {
+			sawRequest = true
+		}
+	}
+	if !sawRequest {
+		t.Fatalf("follow-up task evolution missing operator request: %v", followRootTasks)
+	}
+	if followRun.Status == "" {
+		t.Fatal("follow-up events did not apply")
+	}
+	if len(followRun.Tests) == 0 || !strings.Contains(followRun.Tests[0].Status, "pass") {
+		t.Fatalf("follow-up tests missing: %+v", followRun.Tests)
+	}
+
 	// Cancellation path.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

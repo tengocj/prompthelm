@@ -2,9 +2,11 @@ package executor
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/prompthelm/prompthelm/internal/event"
+	"github.com/prompthelm/prompthelm/internal/redact"
 )
 
 // DemoRun emits a scripted, clearly synthetic event stream for the offline
@@ -67,7 +69,10 @@ func DemoRun(ctx context.Context, req RunRequest) RunResult {
 	if !sleep() {
 		return cancelled()
 	}
-	emit(event.Event{Type: event.AgentStarted, AgentID: rootID, Name: rootName, Status: "active", Text: "demo: execute the approved brief", Data: map[string]any{"role": "executor", "synthetic": true}})
+	if followUp := strings.TrimSpace(redact.SanitizeLine(req.FollowUp)); followUp != "" {
+		return demoFollowUpRun(req, followUp, rootID, rootName, res, sleep, emit, cancelled)
+	}
+	emit(event.Event{Type: event.AgentStarted, AgentID: rootID, Name: rootName, Status: "active", Text: "demo: inspect calc.go and plan safe division", Data: map[string]any{"role": "executor", "synthetic": true}})
 	emit(event.Event{Type: event.StepStarted, AgentID: rootID, Name: "step", Status: "started", Text: "step 1 started (demo)"})
 	emit(event.Event{Type: event.Text, AgentID: rootID, Name: "assistant", Status: "stream", Text: "Demo: reading calc.go and delegating tests plus review in parallel."})
 	if !sleep() {
@@ -83,6 +88,8 @@ func DemoRun(ctx context.Context, req RunRequest) RunResult {
 	emit(event.Event{Type: event.AgentStarted, AgentID: testID, ParentID: rootID, Name: "test-runner", Status: "active", Text: "Write and run edge-case tests for safe division", Data: map[string]any{"role": "subagent", "synthetic": true}})
 	emit(event.Event{Type: event.ToolCompleted, AgentID: rootID, Name: "task", Status: "completed", Text: "task · delegate to reviewer: review division-by-zero plan (demo)", Data: map[string]any{"tool": "task", "subagent_type": "reviewer", "synthetic": true}})
 	emit(event.Event{Type: event.AgentStarted, AgentID: reviewID, ParentID: rootID, Name: "reviewer", Status: "active", Text: "Review division-by-zero handling and error contract", Data: map[string]any{"role": "subagent", "synthetic": true}})
+	// The root's current task evolves as observed work progresses.
+	emit(event.Event{Type: event.AgentStarted, AgentID: rootID, Name: rootName, Status: "active", Text: "demo: prepare divide-by-zero guard while tests and review run", Data: map[string]any{"role": "executor", "synthetic": true}})
 
 	// Background job waits separately from active agents.
 	bgID := "bg:demo-lint"
@@ -115,6 +122,7 @@ func DemoRun(ctx context.Context, req RunRequest) RunResult {
 
 	// Recovery: the root edits the helper, retries, and delegates a fresh
 	// verification run. The reviewer completes after its approval wait.
+	emit(event.Event{Type: event.AgentStarted, AgentID: rootID, Name: rootName, Status: "active", Text: "demo: add divide-by-zero guard and rerun failed tests (attempt 2)", Data: map[string]any{"role": "executor", "synthetic": true}})
 	emit(event.Event{Type: event.Text, AgentID: rootID, Name: "assistant", Status: "stream", Text: "Demo: first test run failed for divisor 0; adding the guard and retrying."})
 	emit(event.Event{Type: event.ToolCompleted, AgentID: rootID, Name: "edit", Status: "completed", Text: "edit · calc.go → added divide-by-zero guard (demo)", Data: map[string]any{"tool": "edit", "input": "calc.go", "output": "updated 1 hunk", "synthetic": true}})
 	emit(event.Event{Type: event.FileChange, AgentID: rootID, Name: "calc.go", Status: "M", Text: "reported file change: calc.go (demo, not Git-verified)"})
@@ -133,6 +141,7 @@ func DemoRun(ctx context.Context, req RunRequest) RunResult {
 	emit(event.Event{Type: event.AgentCompleted, AgentID: verifyID, ParentID: rootID, Name: "verifier", Status: "done", Text: "Re-ran tests after guard", Data: map[string]any{"role": "subagent", "synthetic": true}})
 	emit(event.Event{Type: event.ToolCompleted, AgentID: bgID, ParentID: rootID, Name: "bash", Status: "completed", Text: "bash · go vet ./... → PASS (demo)", Data: map[string]any{"tool": "bash", "input": "go vet ./...", "output": "go vet: clean", "synthetic": true}})
 	emit(event.Event{Type: event.AgentCompleted, AgentID: bgID, ParentID: rootID, Name: "lint: go vet", Status: "background", Text: "background job finished (demo)", Data: map[string]any{"role": "background", "synthetic": true}})
+	emit(event.Event{Type: event.AgentStarted, AgentID: rootID, Name: rootName, Status: "active", Text: "demo: verify recovery and report results", Data: map[string]any{"role": "executor", "synthetic": true}})
 	emit(event.Event{Type: event.Text, AgentID: rootID, Name: "assistant", Status: "stream", Text: "Demo: recovery passed; tests and vet report success (synthetic)."})
 	usage := event.Usage{InputTokens: event.Int64(2400), OutputTokens: event.Int64(700), CacheReadTokens: event.Int64(800), CostUSD: event.Float64(0.0123), Source: "demo (synthetic)"}
 	emit(event.Event{Type: event.StepCompleted, AgentID: rootID, Name: "step", Status: "completed", Text: "step 1 finished (demo)", Usage: &usage})
@@ -141,6 +150,50 @@ func DemoRun(ctx context.Context, req RunRequest) RunResult {
 	emit(event.Event{Type: event.AgentCompleted, AgentID: rootID, Name: rootName, Status: "done", Text: "demo run complete"})
 	res.Usage = usage
 	res.SessionID = sessionID
+	res.EndedAt = time.Now().UTC()
+	res.Duration = res.EndedAt.Sub(res.StartedAt)
+	return res
+}
+
+// demoFollowUpRun emits the synthetic follow-up script: it preserves completed
+// work, verifies the requested correction through a nested child, shows an
+// explicit approval blocker that resolves, and completes as a new demo session.
+func demoFollowUpRun(req RunRequest, followUp, rootID, rootName string, res RunResult, sleep func() bool, emit func(event.Event), cancelled func() RunResult) RunResult {
+	label := strings.Join(strings.Fields(followUp), " ")
+	if len([]rune(label)) > 90 {
+		label = string([]rune(label)[:89]) + "…"
+	}
+	emit(event.Event{Type: event.AgentStarted, AgentID: rootID, Name: rootName, Status: "active", Text: "demo follow-up: " + label, Data: map[string]any{"role": "executor", "synthetic": true, "resume_of": req.ResumeOf}})
+	emit(event.Event{Type: event.StepStarted, AgentID: rootID, Name: "step", Status: "started", Text: "step 1 started (demo follow-up)"})
+	emit(event.Event{Type: event.Text, AgentID: rootID, Name: "assistant", Status: "stream", Text: "Demo follow-up: reviewing completed work and applying only the requested correction (synthetic)."})
+	if !sleep() {
+		return cancelled()
+	}
+	emit(event.Event{Type: event.ToolCompleted, AgentID: rootID, Name: "read", Status: "completed", Text: "read · calc.go → prior guard and tests preserved (demo follow-up)", Data: map[string]any{"tool": "read", "input": "calc.go", "synthetic": true}})
+	verifyID := "child:demo-followup-verify-1"
+	emit(event.Event{Type: event.ToolCompleted, AgentID: rootID, Name: "task", Status: "completed", Text: "task · delegate to verifier: confirm the follow-up correction without replay (demo)", Data: map[string]any{"tool": "task", "subagent_type": "verifier", "synthetic": true}})
+	emit(event.Event{Type: event.AgentStarted, AgentID: verifyID, ParentID: rootID, Name: "verifier", Status: "active", Text: "Verify the follow-up correction and preserve completed work", Data: map[string]any{"role": "subagent", "synthetic": true}})
+	emit(event.Event{Type: event.AgentStarted, AgentID: rootID, Name: rootName, Status: "active", Text: "demo follow-up: " + label + " — verify correction", Data: map[string]any{"role": "executor", "synthetic": true, "resume_of": req.ResumeOf}})
+	permID := "demo-followup-perm-1"
+	emit(event.Event{Type: event.PermissionAsked, ID: permID, AgentID: verifyID, ParentID: rootID, Name: "permission", Status: "waiting", Text: "bash: go test ./... (synthetic follow-up approval request)", Data: map[string]any{"tool": "bash", "synthetic": true}})
+	if !sleep() {
+		return cancelled()
+	}
+	emit(event.Event{Type: event.PermissionReplied, ID: permID + ":reply", AgentID: verifyID, ParentID: rootID, Name: "permission", Status: "replied", Text: "approved by demo simulator", Data: map[string]any{"request_id": permID, "synthetic": true}})
+	emit(event.Event{Type: event.ToolCompleted, AgentID: rootID, Name: "edit", Status: "completed", Text: "edit · calc.go → applied follow-up correction (demo follow-up)", Data: map[string]any{"tool": "edit", "input": "calc.go", "output": "updated 1 hunk", "synthetic": true}})
+	emit(event.Event{Type: event.FileChange, AgentID: rootID, Name: "calc.go", Status: "M", Text: "reported file change: calc.go (demo follow-up, not Git-verified)"})
+	testOut := "=== RUN   TestAdd\n--- PASS: TestAdd (0.00s)\n=== RUN   TestDivideByZero\n--- PASS: TestDivideByZero (0.00s)\nPASS\nok  \texample.test/calc\t0.002s\n"
+	emit(event.Event{Type: event.ToolCompleted, AgentID: verifyID, ParentID: rootID, Name: "bash", Status: "completed", Text: "bash · go test ./... → PASS (demo follow-up)", Data: map[string]any{"tool": "bash", "input": "go test ./...", "output": testOut, "synthetic": true}})
+	emit(event.Event{Type: event.TestResult, AgentID: verifyID, ParentID: rootID, Name: "go test ./...", Status: "reported pass", Text: "go test ./... — reported pass (synthetic follow-up)", Data: map[string]any{"detail": "--- PASS: TestAdd\n--- PASS: TestDivideByZero\nPASS", "synthetic": true}})
+	emit(event.Event{Type: event.AgentCompleted, AgentID: verifyID, ParentID: rootID, Name: "verifier", Status: "done", Text: "Follow-up correction and prior tests verified", Data: map[string]any{"role": "subagent", "synthetic": true}})
+	emit(event.Event{Type: event.AgentStarted, AgentID: rootID, Name: rootName, Status: "active", Text: "demo follow-up: report outcome and preserved work", Data: map[string]any{"role": "executor", "synthetic": true, "resume_of": req.ResumeOf}})
+	emit(event.Event{Type: event.Text, AgentID: rootID, Name: "assistant", Status: "stream", Text: "Demo follow-up: correction applied; completed work preserved and tests report success (synthetic)."})
+	usage := event.Usage{InputTokens: event.Int64(1300), OutputTokens: event.Int64(420), CacheReadTokens: event.Int64(600), CostUSD: event.Float64(0.0067), Source: "demo (synthetic)"}
+	emit(event.Event{Type: event.StepCompleted, AgentID: rootID, Name: "step", Status: "completed", Text: "step 1 finished (demo follow-up)", Usage: &usage})
+	emit(event.Event{Type: event.StepStarted, AgentID: rootID, Name: "step", Status: "started", Text: "step 2 started (demo follow-up summary)"})
+	emit(event.Event{Type: event.StepCompleted, AgentID: rootID, Name: "step", Status: "completed", Text: "step 2 finished (demo follow-up summary)"})
+	emit(event.Event{Type: event.AgentCompleted, AgentID: rootID, Name: rootName, Status: "done", Text: "demo follow-up run complete"})
+	res.Usage = usage
 	res.EndedAt = time.Now().UTC()
 	res.Duration = res.EndedAt.Sub(res.StartedAt)
 	return res

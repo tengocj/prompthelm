@@ -54,19 +54,24 @@ func (m *Model) updateSummary(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, m.setStatus("Copied the run summary to the clipboard")
 		}
 	case "up", "k":
+		m.summaryPinned = false
 		if m.summaryScroll > 0 {
 			m.summaryScroll--
 		}
 	case "down", "j":
+		m.summaryPinned = false
 		m.summaryScroll++
 	case "pgup":
+		m.summaryPinned = false
 		m.summaryScroll -= 6
 	case "pgdown", " ":
+		m.summaryPinned = false
 		m.summaryScroll += 6
 	case "g":
+		m.summaryPinned = false
 		m.summaryScroll = 0
 	case "end", "G":
-		m.summaryScroll = 1 << 20
+		m.summaryPinned = true
 	}
 	if m.summaryScroll < 0 {
 		m.summaryScroll = 0
@@ -299,7 +304,13 @@ func (m *Model) viewSummary() string {
 	if m.summaryScroll < 0 {
 		m.summaryScroll = 0
 	}
-	win, off := viewport(body, m.summaryScroll, mh)
+	scroll := m.summaryScroll
+	if m.summaryPinned {
+		// Keep the user pinned to the end across terminal resizes instead of
+		// clamping to an intermediate size and jumping back up.
+		scroll = 1 << 20
+	}
+	win, off := viewport(body, scroll, mh)
 	m.summaryScroll = off
 	if off > 0 && len(win) > 0 {
 		win[0] = m.st.Subtle.Render(clipPlain("↑ more above — pgup/home", max(8, width)))

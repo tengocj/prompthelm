@@ -58,7 +58,7 @@ case "$1" in
     elif [ "$n" -eq 1 ]; then
       reply='{"kind":"questions","questions":["Should Divide return zero or an error for divisor 0?"]}'
     else
-      reply='{"kind":"brief","brief":{"title":"Safe divide helper","objective":"Add Divide with a zero guard and table tests.","scope":["calc.go"],"steps":["Edit calc.go with a zero guard","Run table tests"],"acceptance_criteria":["go test ./... passes"],"tests":["go test ./..."],"commit_policy":"Commit after every step."}}'
+      reply='{"kind":"brief","brief":{"title":"Safe divide helper","objective":"Add Divide with a zero guard, café 除法 🚀 labels, and table tests.","scope":["calc.go"],"steps":["Edit calc.go with a zero guard","Run table tests"],"acceptance_criteria":["go test ./... passes"],"tests":["go test ./..."],"commit_policy":"Commit after every step."}}'
     fi
     escaped=$(printf '%s' "$reply" | sed 's/"/\\"/g')
     printf '%s\n' '{"type":"thread.started","thread_id":"thr_verify_codex"}'

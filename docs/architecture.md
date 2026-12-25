@@ -142,10 +142,13 @@ Automated tests keep the contract honest without paid provider calls:
   approval reset, cross-workspace compatibility, prompt delta, repaired legacy
   summaries, source brief preservation, and persisted outcomes in
   `internal/tui/steering_test.go`.
-- **Terminal UX** — `internal/tui/interface_test.go`, `steering_test.go`,
-  `overview_test.go`, `theme_test.go`, and `cmd/prompthelm/pty_test.go` cover
-  64x20, 80x24, and 120x40 layouts, frame bounds, resize/restore, keyboard and
-  mouse/wheel navigation, folding, timeline collapse, and `--no-color` output.
+- **Terminal UX** — `internal/tui/interface_test.go`, `verification_ui_test.go`,
+  `steering_test.go`, `overview_test.go`, `theme_test.go`,
+  `cmd/prompthelm/pty_test.go`, and `cmd/prompthelm/pty_provider_test.go` cover
+  64x20, 80x24, 120x40, and 250x32 layouts, frame bounds, live resize/restore,
+  stale hit-area rejection, pinned-summary resize, Unicode/wide content,
+  keyboard and mouse action-bar parity, fake-provider PTY flows, safe Git,
+  folding, timeline collapse, and `--no-color` output.
 
 ## Storage and retention
 
@@ -167,10 +170,11 @@ Automated tests keep the contract honest without paid provider calls:
   (`✓ ◆ ▲ ✕ ○ ★`).
 - 80x24 stays legible with a stacked activity view; ≥100 columns switches to a
   split pane (agents/evidence left, selected agent detail/timeline right).
-- Mouse support (click select, double-click open/choose, star favorite, wheel
-  scroll) is enabled via Bubble Tea cell-motion reporting; click zones are
-  computed from rendered row positions. Agent subtrees fold with `←`/`→` or
-  `h`/`l` and click toggles.
+- Mouse support (action-bar buttons, click select, double-click open/choose,
+  star favorite, wheel scroll) is enabled via Bubble Tea cell-motion reporting;
+  click zones are computed from rendered row positions and cleared/recomputed on
+  every resize so narrow layouts cannot hit stale wide controls. Agent subtrees
+  fold with `←`/`→` or `h`/`l` and click toggles.
 - Terminal escapes in provider text are sanitized; frame helpers clip/pad by
   display width; terminal restore is covered by PTY tests.
 

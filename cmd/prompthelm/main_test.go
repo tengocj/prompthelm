@@ -93,7 +93,7 @@ func TestDemoNoninteractiveOffline(t *testing.T) {
 	if code != 0 || errOut != "" {
 		t.Fatalf("demo code=%d out=%q err=%q", code, out, errOut)
 	}
-	for _, want := range []string{"offline demo", "Planner asks 2", "Editable execution brief", "Approval gate", "binding hash", "hands-free", "Agents and sessions", "Git commit policy", "Completed (observed)", "synthetic", "prompthelm demo --interactive"} {
+	for _, want := range []string{"offline demo", "Planner asks 2", "Editable execution brief", "Approval gate", "binding hash", "hands-free", "Agents and sessions", "Git commit policy", "Completed (observed)", "synthetic", "Follow-up demo", "prompthelm demo --interactive"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("demo output missing %q", want)
 		}

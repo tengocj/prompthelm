@@ -2439,6 +2439,8 @@ func (m *Model) startRun(tickSeq int) tea.Cmd {
 		Agent:       run.AgentName,
 		Permissions: run.Permissions,
 		Concurrency: run.Concurrency,
+		FollowUp:    run.FollowUp,
+		ResumeOf:    run.ResumeOf,
 		OnEvent: func(e event.Event) {
 			select {
 			case ch <- e:
@@ -2917,6 +2919,7 @@ func (m *Model) executeCommandFrom(id string, ret Mode) (tea.Model, tea.Cmd) {
 		}
 		m.summaryReturn = ret
 		m.summaryScroll = 0
+		m.summaryPinned = false
 		m.mode = ModeSummary
 	case "steer", "follow-up", "followup":
 		if m.run == nil && m.activeRun == nil {

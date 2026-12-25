@@ -24,7 +24,8 @@ after running the command/evidence and recording the result.
 - [ ] `go test -race ./... -count=1` passes.
 - [ ] `go build ./...` passes.
 - [ ] `go test ./cmd/prompthelm -run TestPTY -count=1` passes (80x24, 120x40,
-      64x20; terminal restore on exit).
+      64x20, 250x32; resize, guided demo/follow-up, mouse/keyboard parity,
+      no-color, failures, cancellation, safe Git, terminal restore on exit).
 - [ ] `scripts/release-check.sh` passes locally on macOS and Linux (if
       available).
 - [ ] CI workflow (`.github/workflows/ci.yml`) passes on macOS and Linux with
@@ -44,7 +45,8 @@ after running the command/evidence and recording the result.
       the built-in demo planner as installed and OpenCode missing with setup
       text.
 - [ ] Guided TUI demo (`./bin/prompthelm --demo --dir <tmp>`) completes
-      questions → brief → approve → synthetic run and exits cleanly.
+      questions → brief → approve → evolving synthetic run → follow-up
+      continuation and exits cleanly.
 - [ ] Noninteractive OpenCode `standard` mode omits `--auto`; permission
       auto-rejection produces a recovery hint.
 - [ ] Auto-commit is off by default; when enabled it commits only run-changed

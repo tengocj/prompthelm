@@ -385,6 +385,7 @@ func (m *Model) updateRunning(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.saveRunQuiet()
 			m.summaryReturn = ModeRunning
 			m.summaryScroll = 0
+			m.summaryPinned = false
 			m.mode = ModeSummary
 		}
 	case "u":

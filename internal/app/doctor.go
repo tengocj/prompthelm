@@ -288,11 +288,22 @@ func DemoScript(ctx context.Context, w io.Writer) error {
 	for _, line := range events {
 		fmt.Fprintf(w, "   - %s\n", line)
 	}
-	fmt.Fprintf(w, "8. Run result: completed=%v (synthetic); session=%s\n", res.Completed, res.SessionID)
-	fmt.Fprintln(w, "9. Agents and sessions: the observed agent tree separates active agents, background jobs, approval waits, and inactive agents; failures stay visible. Session totals are shown separately from streamed step usage so tokens are never counted twice.")
-	fmt.Fprintln(w, "10. Git commit policy (no real Git mutation in the demo): off (default) observes changed paths and commits only on request; end commits remaining Git-observed changed paths after a completed run; step commits Git-observed paths at each completed step boundary and commits trailing changes at finalization. Pre-existing user changes are never swept into auto-commits.")
-	fmt.Fprintln(w, "11. Evidence is labelled: test results are reported by the agent; Git commits and changed files are Git-verified; the offline demo marks commits/files as synthetic. A persisted run summary separates Completed (observed) from Remaining / unresolved.")
-	fmt.Fprintln(w, "12. Launch the interactive guided demo with: prompthelm demo --interactive")
+	fmt.Fprintf(w, "8. Run result: completed=%v (synthetic); session=%s; tasks evolve as work progresses and the reviewer's approval wait is a visible blocker that resolves.\n", res.Completed, res.SessionID)
+	var followTexts []string
+	followRes := executor.DemoRun(ctx, executor.RunRequest{
+		RunID: "demo-follow-up", Prompt: b.Render() + "\n\nFollow-up: keep the guard and add a caller check.", Workspace: "offline-demo", Model: "acme/team/demo-model",
+		Permissions: "standard", FollowUp: "Keep the guard and add a caller check.", ResumeOf: "demo-run",
+		OnEvent: func(e eventAlias) {
+			if e.Type == "agent_started" || e.Type == "agent_completed" || e.Type == "test_result" || e.Type == "step_completed" || e.Type == "file_change" {
+				followTexts = append(followTexts, fmt.Sprintf("%s %s", e.Type, e.Text))
+			}
+		},
+	})
+	fmt.Fprintf(w, "9. Follow-up demo (synthetic): a correction is refined into a new editable brief preserving completed work; enter starts a linked fresh continuation. completed=%v session=%s; %d follow-up events observed, including nested verification and a resolved approval blocker.\n", followRes.Completed, followRes.SessionID, len(followTexts))
+	fmt.Fprintln(w, "10. Agents and sessions: the observed agent tree separates active agents, background jobs, approval waits, and inactive agents; failures stay visible. Session totals are shown separately from streamed step usage so tokens are never counted twice.")
+	fmt.Fprintln(w, "11. Git commit policy (no real Git mutation in the demo): off (default) observes changed paths and commits only on request; end commits remaining Git-observed changed paths after a completed run; step commits Git-observed paths at each completed step boundary and commits trailing changes at finalization. Pre-existing user changes are never swept into auto-commits.")
+	fmt.Fprintln(w, "12. Evidence is labelled: test results are reported by the agent; Git commits and changed files are Git-verified; the offline demo marks commits/files as synthetic. A persisted run summary separates Completed (observed) from Remaining / unresolved.")
+	fmt.Fprintln(w, "13. Launch the interactive guided demo with: prompthelm demo --interactive")
 	return nil
 }
 

@@ -280,6 +280,8 @@ type RunRequest struct {
 	SessionID   string // non-empty resumes that OpenCode session
 	Resume      bool
 	Concurrency int
+	FollowUp    string // sanitized operator follow-up for synthetic demo runs
+	ResumeOf    string // source run ID for continuations/follow-ups
 	OnEvent     func(event.Event)
 }
 

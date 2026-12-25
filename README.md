@@ -78,11 +78,11 @@ You can also launch it with `prompthelm --demo`. In the interactive demo:
    still recorded.
 4. Press `enter` to approve and run the synthetic executor (it takes about one
    second).
-5. Watch the run activity: the root delegates to concurrent `test-runner` and
-   `reviewer` children, a background `lint: go vet` job waits, an approval wait
-   (`demo-perm-1`) is resolved, the first test run fails, the root reports an
-   edit to `calc.go` and retries, a `verifier` child re-runs tests and passes,
-   and the reviewer finishes.
+5. Watch the run activity: the root task evolves as it delegates to concurrent
+   `test-runner` and `reviewer` children, a background `lint: go vet` job
+   waits, an approval wait (`demo-perm-1`) is resolved, the first test run
+   fails, the root reports an edit to `calc.go` and retries, a `verifier` child
+   re-runs tests and passes, and the reviewer finishes.
 6. Inspect the result:
    - `tab` switches focus between the Agents tree and the timeline.
    - `↑` / `↓` select an agent; `enter` opens its drill-down.
@@ -94,7 +94,12 @@ You can also launch it with `prompthelm --demo`. In the interactive demo:
    - `s` (or `/summary`) opens the persisted summary and action menu, which
      separates **Completed (observed)** from **Remaining / unresolved** and shows
      Git/usage evidence honestly (`↑↓` / `pgup` / `pgdown` scroll long summaries
-     without losing your place).
+     without losing your place; `end` pins the end across terminal resizes).
+   - `u` starts a follow-up: type a correction or remaining work, the offline
+     planner refines it into an editable brief, press `a` and `enter` to
+     approve a linked continuation run (the demo emits a `resume_of` link,
+     nested verifier, resolved blocker, and reported passing tests) without
+     modifying the original run.
    - `/sessions` discovers workspace-verified OpenCode sessions; attaching one
      records session totals separately from streamed step usage.
    - `/logs` opens the separate sanitized run log built from the bounded
@@ -970,8 +975,10 @@ fallback without changing `PATH`:
 ### First launch, terminal rendering, and colors
 
 - **Windows/terminal size:** the layout is designed for 80x24 and wider and is
-  tested at 64x20, 80x24, and 120x40. Resize the terminal if content is clipped;
-  lists and scrollable views support `pgup` / `pgdown` / `home` / `end`.
+  tested at 64x20, 80x24, 120x40, and 250x32, including live resize across
+  brief, approval, run, summary, and help screens. Resize the terminal if
+  content is clipped; lists and scrollable views support `pgup` / `pgdown` /
+  `home` / `end`.
 - **No color / accessibility:** run `prompthelm --no-color` or set
   `prompthelm settings set theme mono`. Every status glyph (`✓ ◆ ▲ ✕ ○ ★`) is
   paired with a text label.
@@ -1035,10 +1042,12 @@ go test ./cmd/prompthelm -run TestPTY -count=1 -v
 scripts/release-check.sh
 ```
 
-The PTY tests cover startup at 64x20, 80x24, and 120x40 plus resize, help, and
-terminal restore flows. Provider contract tests use fake `codex`, `claude`, and `opencode`
-scripts with temporary workspaces; live provider accounts and paid model calls
-are not required and are not exercised by the automated suite.
+The PTY tests cover startup at 64x20, 80x24, 120x40, and 250x32 plus live
+resize, help, guided demo/follow-up, keyboard/mouse parity, no-color, failure,
+cancellation, and terminal restore flows. Provider contract tests use fake
+`codex`, `claude`, and `opencode` scripts with isolated temporary Git
+workspaces; live provider accounts and paid model calls are not required and
+are not exercised by the automated suite.
 
 The end-to-end verification suite (`go test ./internal/tui -run TestVerification
 -count=1`) exercises both planner CLIs (Codex and Claude) with manual and
@@ -1047,9 +1056,10 @@ hands-free flows, byte-for-byte prompt delivery to OpenCode, rapid repeated
 policy, multiple model turns inside one explicit planned step (plus model turns
 with no planned steps), denied permissions and missing provider data, recovery
 from a missing OpenCode CLI, live interruption through steering, and
-original-run preservation. Existing interface, theme, mouse, and PTY tests
-cover 64x20, 80x24, and 120x40 resize, keyboard/mouse navigation, and no-color
-terminals.
+original-run preservation. Interface, theme, mouse, resize-matrix, Unicode,
+no-color, and PTY tests cover 64x20, 80x24, 120x40, and 250x32 layouts,
+keyboard/mouse action parity, and safe Git preservation of pre-existing user
+changes.
 
 ## Uninstall
 

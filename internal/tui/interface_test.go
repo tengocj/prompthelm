@@ -18,7 +18,7 @@ import (
 	"github.com/prompthelm/prompthelm/internal/storage"
 )
 
-var interfaceSizes = [][2]int{{64, 20}, {80, 24}, {120, 40}}
+var interfaceSizes = [][2]int{{64, 20}, {80, 24}, {120, 40}, {250, 32}}
 
 // checkAtSizes asserts frame bounds and required accessible labels for one
 // screen across the inspected terminal geometries.

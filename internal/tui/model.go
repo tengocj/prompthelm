@@ -346,6 +346,7 @@ type Model struct {
 	sessionsScope       string
 	sessionZones        []clickZone
 	summaryScroll       int
+	summaryPinned       bool
 	steerTarget         *state.Run
 	steerReturn         Mode
 	steerScroll         int
@@ -813,6 +814,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if m.mode == ModeSummary && m.run != nil && m.run.ID == run.ID {
 				m.summaryScroll = 0
+				m.summaryPinned = false
 			}
 		}
 		return m, nil

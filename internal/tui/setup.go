@@ -460,6 +460,7 @@ func (m *Model) handleWheel(up bool) (tea.Model, tea.Cmd) {
 			m.sessionIdx++
 		}
 	case ModeSummary:
+		m.summaryPinned = false
 		if up {
 			if m.summaryScroll > 0 {
 				m.summaryScroll--
