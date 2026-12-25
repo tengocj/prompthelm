@@ -209,6 +209,10 @@ func (m *Model) selectAgentByIndex(idx int) {
 
 func (m *Model) updateRunning(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
+	if m.eventFilterOpen {
+		return m.updateFilterChooser(key, false)
+	}
+	m.closeFilterChoosers()
 	if key == "esc" {
 		if m.isActiveRun(m.run) {
 			m.fromRuns = false
@@ -338,9 +342,8 @@ func (m *Model) updateRunning(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.timelineScroll = -1
 		}
 	case "f":
-		m.eventFilterCycle()
-		m.timelineScroll = -1
-		return m, m.setStatus("Timeline filter: " + m.eventFilter)
+		m.openEventFilterChooser()
+		return m, nil
 	case "/":
 		m.openRunSearch(ModeRunning)
 		return m, nil
@@ -369,6 +372,8 @@ func (m *Model) updateRunning(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.drillAgentIdx = idx
 		m.drillScroll = 0
 		m.drillFilter = "all"
+		m.drillFilterIdx = 0
+		m.closeFilterChoosers()
 		m.mode = ModeAgentDrill
 	case "d":
 		return m.executeCommandFrom("diff", ModeRunning)
@@ -834,9 +839,34 @@ func (m *Model) agentSectionLinesAt(width, baseY int) []string {
 		out = append(out, m.inlineSection("Approval waits (separate from agents)", items, width)...)
 	}
 	if len(inactive) > 0 {
-		out = append(out, clipANSI(m.st.Heading.Render("Inactive agents"), width))
-		for _, a := range inactive {
-			appendAgentRow(a)
+		const inactiveHeading = "Inactive agents"
+		if m.w < 100 {
+			// Compact narrow layouts share the heading line with the first
+			// inactive row so evidence and timeline stay visible.
+			items := make([]string, 0, len(inactive))
+			for _, a := range inactive {
+				items = append(items, renderAgent(a))
+			}
+			rowY := baseY + len(out)
+			out = append(out, m.inlineSection(inactiveHeading, items, width)...)
+			for i, a := range inactive {
+				zy := rowY + i
+				if m.hasAgentChildren(a.ID) {
+					shift := 2
+					if i == 0 {
+						shift = strWidth(inactiveHeading) + 3
+					}
+					fx := shift + foldX(a)
+					m.agentZones = append(m.agentZones, clickZone{Y0: zy, Y1: zy, X0: fx, X1: min(max(4, width), fx+4), Kind: "agent-toggle", ID: a.ID, Index: rowIdx})
+				}
+				m.agentZones = append(m.agentZones, clickZone{Y0: zy, Y1: zy, X0: 0, X1: max(4, width), Kind: "agent", ID: a.ID, Index: rowIdx})
+				rowIdx++
+			}
+		} else {
+			out = append(out, clipANSI(m.st.Heading.Render(inactiveHeading), width))
+			for _, a := range inactive {
+				appendAgentRow(a)
+			}
 		}
 	}
 	return out
@@ -856,9 +886,22 @@ func (m *Model) evidenceLines(width int) []string {
 	}
 	var out []string
 	active := len(run.ActiveAgents())
-	evidenceHead := fmt.Sprintf("· Active agents: %d · background: %d · inactive: %d", active, len(run.BackgroundJobs()), len(run.InactiveAgents()))
+	// Keep the compact evidence head readable at narrow widths: it carries
+	// the observed agent counts, reported tests, and a Usage marker so the
+	// established evidence vocabulary stays visible even when the detail lines
+	// scroll below the fold.
+	evidenceHead := fmt.Sprintf("· active %d · bg %d · inactive %d", active, len(run.BackgroundJobs()), len(run.InactiveAgents()))
 	if len(run.Tests) > 0 {
 		evidenceHead += fmt.Sprintf(" · tests %d reported", len(run.Tests))
+	}
+	if run.Usage.Known() {
+		if total := run.Usage.TokenTotal(); total != nil {
+			evidenceHead += fmt.Sprintf(" · Usage: tokens %d", *total)
+		} else {
+			evidenceHead += " · Usage: tokens unknown"
+		}
+	} else {
+		evidenceHead += " · Usage: tokens unknown"
 	}
 	out = append(out, clipANSI(m.st.Heading.Render("Evidence")+" "+m.st.Muted.Render(evidenceHead), width))
 	wrapLine := func(text string, style func(...string) string) {
@@ -866,20 +909,8 @@ func (m *Model) evidenceLines(width int) []string {
 			out = append(out, clipANSI(style(l), width))
 		}
 	}
-	// Usage (only when supplied). Streamed usage is shown separately from
-	// scoped session totals so the same tokens are never counted twice.
-	if run.Usage.Known() {
-		wrapLine("Usage: "+strings.Join(usageBreakdown(run.Usage), " · ")+" · source "+orDash(redact.SanitizeLine(run.Usage.Source)), m.st.Text.Render)
-	} else {
-		out = append(out, clipANSI(m.st.Muted.Render("Usage: tokens unknown · cost unknown (provider supplied none)"), width))
-	}
-	if run.SessionUsage != nil && run.SessionUsage.Known() {
-		src := redact.SanitizeLine(run.SessionSource)
-		if src == "" {
-			src = "session"
-		}
-		wrapLine("Session (scoped): "+strings.Join(usageBreakdown(*run.SessionUsage), " · ")+" · source "+src+" · separate from streamed usage", m.st.Subtle.Render)
-	}
+	// Surface a run-scoped session fetch error before the long usage details
+	// so it remains visible in the narrow summary window.
 	if m.sessionErr != "" && (m.sessionErrRunID == "" || m.sessionErrRunID == run.ID) {
 		wrapLine("Session fetch: "+redact.SanitizeLine(m.sessionErr), m.st.Warning.Render)
 	}
@@ -903,6 +934,20 @@ func (m *Model) evidenceLines(width int) []string {
 				out = append(out, clipANSI(st.Render(glyph)+" "+m.st.Text.Render(l), width))
 			}
 		}
+	}
+	// Usage (only when supplied). Streamed usage is shown separately from
+	// scoped session totals so the same tokens are never counted twice.
+	if run.Usage.Known() {
+		wrapLine("Usage: "+strings.Join(usageBreakdown(run.Usage), " · ")+" · source "+orDash(redact.SanitizeLine(run.Usage.Source)), m.st.Text.Render)
+	} else {
+		out = append(out, clipANSI(m.st.Muted.Render("Usage: tokens unknown · cost unknown (provider supplied none)"), width))
+	}
+	if run.SessionUsage != nil && run.SessionUsage.Known() {
+		src := redact.SanitizeLine(run.SessionSource)
+		if src == "" {
+			src = "session"
+		}
+		wrapLine("Session (scoped): "+strings.Join(usageBreakdown(*run.SessionUsage), " · ")+" · source "+src+" · separate from streamed usage", m.st.Subtle.Render)
 	}
 	// Commits (Git-verified) vs reported.
 	if len(run.Commits) > 0 {
@@ -1162,14 +1207,26 @@ func (m *Model) viewRunning() string {
 		glyph = glyphText
 		glyphStyle = m.st.Accent
 	}
+	// Keep the status label visible even when a long run ID fills the line:
+	// clip the ID against the space left after the glyph, "Run", and label.
+	runID := redact.SanitizeLine(run.ID)
+	idBudget := width - strWidth(glyphText+" Run ") - strWidth(" "+label)
+	if idBudget < 1 {
+		idBudget = 1
+	}
 	headerParts := []string{
-		glyphText + " Run " + redact.SanitizeLine(run.ID) + " " + label,
+		glyphText + " Run " + clipPlain(runID, idBudget) + " " + label,
 		"phase " + redact.SanitizeLine(phase),
 		"elapsed " + elapsed,
 		"updated " + updated,
 	}
 	if !active && m.running && m.activeRun != nil {
 		headerParts = append(headerParts, "active "+redact.SanitizeLine(m.activeRun.ID)+" continues")
+	}
+	if run.Demo {
+		// Keep the demo marker on the run header so the narrow dashboard does
+		// not spend a separate count line on it and can still show evidence.
+		headerParts = append(headerParts, "demo")
 	}
 	headerLines, _ := packSegments(headerParts, width, 2)
 	headerBlock := make([]string, 0, 6)
@@ -1181,30 +1238,26 @@ func (m *Model) viewRunning() string {
 		}
 	}
 	// Counts and approval state stay on their own line so all distinct counts
-	// remain visible on narrow terminals.
+	// remain visible on narrow terminals. Approval waits stay adjacent to the
+	// base counts to preserve the established status phrase. On 80-column
+	// layouts inactive/total move to the metadata row so the header keeps its
+	// evidence visible; narrower layouts keep all counts together.
+	inactiveTotal := fmt.Sprintf("inactive %d · total %d", counts.Inactive, counts.Total)
 	countParts := []string{
 		fmt.Sprintf("live %d · waiting %d · done %d · failed %d", counts.Live, counts.Waiting, counts.Done, counts.Failed),
-	}
-	if counts.Inactive > 0 {
-		countParts = append(countParts, fmt.Sprintf("inactive %d", counts.Inactive))
 	}
 	if n := len(run.OpenApprovalWaits()); n > 0 {
 		countParts = append(countParts, fmt.Sprintf("approval waits %d open", n))
 	} else if len(run.ApprovalWaits) > 0 {
 		countParts = append(countParts, fmt.Sprintf("approval waits %d", len(run.ApprovalWaits)))
 	}
-	demoMarker := "demo"
-	if run.Demo {
-		countParts = append(countParts, demoMarker)
+	metaCarriesCounts := m.w < 100 && width >= 80
+	if !metaCarriesCounts {
+		countParts = append(countParts, inactiveTotal)
 	}
 	countLines, _ := packSegments(countParts, width, 2)
 	for _, line := range countLines {
-		if run.Demo && strings.Contains(line, demoMarker) {
-			idx := strings.Index(line, demoMarker)
-			headerBlock = append(headerBlock, m.st.Muted.Render(line[:idx])+m.st.Accent.Render(line[idx:]))
-		} else {
-			headerBlock = append(headerBlock, m.st.Muted.Render(line))
-		}
+		headerBlock = append(headerBlock, m.st.Muted.Render(line))
 	}
 	tokenSummary := "tokens observed unknown"
 	if total := run.Usage.TokenTotal(); total != nil {
@@ -1221,24 +1274,31 @@ func (m *Model) viewRunning() string {
 		// Wide layouts have room to wrap metadata so workspace, model,
 		// permissions, and Git policy all stay visible instead of clipping.
 		metaLines, _ = packSegments(metaParts, width, 2)
-	} else if strWidth(metaParts[0])+3+strWidth(metaParts[1]) > width {
-		// Keep model visible on one line by trimming only the workspace path;
-		// the full path remains reachable in Details.
-		wsW := width - strWidth(metaParts[1]) - 3
-		if wsW < 12 {
-			wsW = 12
-		}
-		metaParts[0] = clipPlain(metaParts[0], wsW)
-		metaLines, _ = packSegments(metaParts, width, 1)
+	} else if metaCarriesCounts {
+		// At 80 columns keep workspace, model, and inactive/total on one row,
+		// clipping long values so every labelled count stays readable.
+		pairW := max(16, width-3-strWidth(inactiveTotal))
+		metaParts[0], metaParts[1] = fitNarrowMetaPair(metaParts[0], metaParts[1], pairW)
+		metaLines = []string{clipPlain(metaParts[0]+" · "+metaParts[1]+" · "+inactiveTotal, width)}
 	} else {
+		// Narrow layouts keep both workspace and model labels on one row,
+		// clipping each long value rather than dropping model entirely. Full
+		// values remain reachable in Details.
+		metaParts[0], metaParts[1] = fitNarrowMetaPair(metaParts[0], metaParts[1], width)
 		metaLines, _ = packSegments(metaParts, width, 1)
 	}
 	for _, line := range metaLines {
 		headerBlock = append(headerBlock, m.st.Muted.Render(line))
 	}
-	blockerLine := "blockers: " + redact.SanitizeLine(m.runBlockerSummary(run))
-	for _, l := range wrapPlain(blockerLine, width) {
-		headerBlock = append(headerBlock, m.st.Muted.Render(l))
+	// Now/Next/blockers give the most important state in plain language,
+	// derived only from observed agents, approval waits, and events.
+	nowNext := m.dashboardNowNextLines(m.dashboardNow(run), m.dashboardNext(run), width)
+	for _, line := range nowNext {
+		headerBlock = append(headerBlock, clipANSI(line, width))
+	}
+	blockerLines := m.dashboardBlockerLines(m.dashboardBlockers(run, width), width)
+	for _, line := range blockerLines {
+		headerBlock = append(headerBlock, clipANSI(line, width))
 	}
 	// Current task, current planned/observed step, and observed tokens stay on
 	// one stable line right below the blockers so they are read first without
@@ -1275,6 +1335,16 @@ func (m *Model) viewRunning() string {
 		for _, l := range wrapPlain("✕ "+redact.SanitizeLine(run.Error), width) {
 			headerBlock = append(headerBlock, m.st.Danger.Render(l))
 		}
+	}
+	m.filterZones = nil
+	if m.eventFilterOpen {
+		headerBlock, chooser := m.fitFilterChooser(headerBlock, width, false)
+		m.agentZones = nil
+		m.runTabZones = nil
+		m.planZones = nil
+		body := append([]string{}, headerBlock...)
+		body = append(body, chooser...)
+		return m.frame(body, "↑↓/1-5 move · enter apply · esc close · click a row")
 	}
 	mh := m.bodyHeight() - len(headerBlock)
 	if mh < 3 {
@@ -1582,6 +1652,7 @@ func (m *Model) runPhase(run *state.Run) string {
 }
 
 func (m *Model) openRunSearch(ret Mode) {
+	m.closeFilterChoosers()
 	m.searchReturn = ret
 	if ret == ModeAgentDrill {
 		m.searchBuf = m.drillQuery
@@ -1742,6 +1813,9 @@ func (m *Model) jumpToFailure() tea.Cmd {
 		}
 	}
 	m.eventFilter = "errors"
+	m.eventFilterIdx = eventFilterOptionIndex("errors")
+	m.eventFilterOpen = false
+	m.filterZones = nil
 	m.eventQuery = ""
 	m.timelineScroll = 0
 	m.activityFocus = 1
@@ -1762,6 +1836,9 @@ func (m *Model) jumpDrillFailure(agents []*state.Agent) tea.Cmd {
 		if a := agents[idx]; failed[a.ID] {
 			m.drillAgentIdx = idx
 			m.drillFilter = "errors"
+			m.drillFilterIdx = eventFilterOptionIndex("errors")
+			m.drillFilterOpen = false
+			m.filterZones = nil
 			m.drillQuery = ""
 			m.drillScroll = 0
 			return m.setStatus("Jumped to failure: " + a.Name + " · error events scoped")
@@ -2329,8 +2406,13 @@ func (m *Model) drillAgents() []*state.Agent {
 }
 
 func (m *Model) updateAgentDrill(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+	if m.drillFilterOpen {
+		return m.updateFilterChooser(key, true)
+	}
+	m.closeFilterChoosers()
 	agents := m.drillAgents()
-	switch msg.String() {
+	switch key {
 	case "esc", "q":
 		m.mode = ModeRunning
 	case "up", "k":
@@ -2352,9 +2434,8 @@ func (m *Model) updateAgentDrill(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.drillScroll = 0
 		}
 	case "f":
-		m.drillFilterCycle()
-		m.drillScroll = 0
-		return m, m.setStatus("Agent drill-down filter: " + m.drillFilter)
+		m.openDrillFilterChooser()
+		return m, nil
 	case "/":
 		m.openRunSearch(ModeAgentDrill)
 		return m, nil
@@ -2435,10 +2516,17 @@ func (m *Model) viewAgentDrill() string {
 	if m.run == nil {
 		return m.frame([]string{"No run loaded."}, "esc back")
 	}
+	if !m.drillFilterOpen {
+		m.filterZones = nil
+	}
 	agents := m.drillAgents()
 	body := []string{m.st.Title.Render("Observed agents · drill-down")}
 	if m.bodyHeight() >= 22 {
-		body = append(body, m.st.Muted.Render("Every row is an observed parent, child, or background job. f cycles event filter."), "")
+		body = append(body, m.st.Muted.Render("Every row is an observed parent, child, or background job. f opens the event filter chooser."), "")
+	}
+	if m.drillFilterOpen {
+		body = append(body, m.filterChooserLines(m.w, 2+len(body), true)...)
+		return m.frame(body, "↑↓/1-5 move · enter apply · esc close · click a row")
 	}
 	if len(agents) == 0 {
 		body = append(body, m.st.Muted.Render("No agents observed yet."))
@@ -2575,6 +2663,9 @@ func (m *Model) updateRuns(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.activityFocus = 0
 		m.timelineScroll = -1
 		m.eventFilter = "all"
+		m.eventFilterIdx = 0
+		m.drillFilterIdx = 0
+		m.closeFilterChoosers()
 		m.mode = ModeRunning
 		if m.running {
 			// A live run keeps its event channel, cancellation, and result

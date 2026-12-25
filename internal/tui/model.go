@@ -248,13 +248,18 @@ type Model struct {
 	timelineScroll  int
 	narrowTopScroll int
 	eventFilter     string
+	eventFilterOpen bool
+	eventFilterIdx  int
 	eventQuery      string
 	searchBuf       string
 	searchReturn    Mode
 	drillAgentIdx   int
 	drillScroll     int
 	drillFilter     string
+	drillFilterOpen bool
+	drillFilterIdx  int
 	drillQuery      string
+	filterZones     []clickZone
 
 	// monitor tabs, plan selection, and click targets
 	runTab       string // activity, details, tests, changes, commits

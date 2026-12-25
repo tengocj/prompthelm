@@ -1334,8 +1334,9 @@ func TestAgentsViewSearchFilterJumpAndEmptyStates(t *testing.T) {
 		t.Fatalf("cleared search events=%d want %d", len(m.timelineEvents()), len(r.Events))
 	}
 
-	// Filter cycle: all -> tools -> errors -> text -> tests -> all.
-	// x jumps to the failing agent and scopes to error events.
+	// Filter chooser: x jumps to the failing agent and scopes to error
+	// events; f opens the chooser without cycling, and enter applies the
+	// highlighted choice.
 	statusCmd := send(m, "x")
 	pump(m, statusCmd)
 	if m.selAgent != "child:test" {
@@ -1357,10 +1358,17 @@ func TestAgentsViewSearchFilterJumpAndEmptyStates(t *testing.T) {
 	if m.selAgent != "child:test" {
 		t.Fatalf("second jump selected %q", m.selAgent)
 	}
-	// Cycling filter moves off errors.
 	send(m, "f")
-	if m.eventFilter == "errors" {
-		t.Fatal("filter did not cycle")
+	if !m.eventFilterOpen || m.eventFilter != "errors" {
+		t.Fatalf("filter chooser open=%v filter=%q", m.eventFilterOpen, m.eventFilter)
+	}
+	if !strings.Contains(plainView(m), "Filter timeline events") {
+		t.Fatalf("filter chooser not rendered:\n%s", plainView(m))
+	}
+	send(m, "down") // errors -> text
+	sendAndPump(m, "enter")
+	if m.eventFilter != "text" || m.eventFilterOpen {
+		t.Fatalf("chooser selection filter=%q open=%v", m.eventFilter, m.eventFilterOpen)
 	}
 
 	// Wide/narrow frame bounds at the three inspected geometries.

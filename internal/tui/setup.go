@@ -217,6 +217,15 @@ func (m *Model) resetPointerState() {
 	m.runsZones = nil
 	m.sessionZones = nil
 	m.actionMenuZones = nil
+	m.filterZones = nil
+	m.eventFilterOpen = false
+	m.drillFilterOpen = false
+	if idx := eventFilterOptionIndex(m.eventFilter); idx >= 0 {
+		m.eventFilterIdx = idx
+	}
+	if idx := eventFilterOptionIndex(m.drillFilter); idx >= 0 {
+		m.drillFilterIdx = idx
+	}
 	m.actionMode = ""
 	m.lastClickKind = ""
 	m.lastButtonID = ""
@@ -233,7 +242,7 @@ func (m *Model) handleMouse(mm tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if mm.Button == tea.MouseButtonWheelUp || mm.Button == tea.MouseButtonWheelDown {
-		if m.mode == ModeRunning && m.effectiveRunTab() == "activity" && m.w >= 100 {
+		if m.mode == ModeRunning && !m.eventFilterOpen && m.effectiveRunTab() == "activity" && m.w >= 100 {
 			m.activityFocus = 0
 			if mm.X >= runPaneWidth(m.w)+3 {
 				m.activityFocus = 1
@@ -355,6 +364,14 @@ func (m *Model) handleMouse(mm tea.MouseMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 	case ModeRunning:
+		if z := hit(m.filterZones); z != nil {
+			clearClick()
+			return m.applyFilterZone(*z)
+		}
+		if m.eventFilterOpen {
+			clearClick()
+			return m, nil
+		}
 		if z := hit(m.runTabZones); z != nil && z.ID != "" {
 			clearClick()
 			m.setRunTab(z.ID)
@@ -384,6 +401,15 @@ func (m *Model) handleMouse(mm tea.MouseMsg) (tea.Model, tea.Cmd) {
 					return m.openDrillFor(z.ID)
 				}
 			}
+		}
+	case ModeAgentDrill:
+		if z := hit(m.filterZones); z != nil {
+			clearClick()
+			return m.applyFilterZone(*z)
+		}
+		if m.drillFilterOpen {
+			clearClick()
+			return m, nil
 		}
 	case ModeSessions:
 		if z := hit(m.sessionZones); z != nil && z.Index >= 0 && z.Index < len(m.sessions) {
@@ -485,6 +511,14 @@ func (m *Model) handleWheel(up bool) (tea.Model, tea.Cmd) {
 			m.summaryScroll++
 		}
 	case ModeAgentDrill:
+		if m.drillFilterOpen {
+			delta := 1
+			if up {
+				delta = -1
+			}
+			m.moveFilterChooser(delta, true)
+			return m, nil
+		}
 		if up {
 			if m.drillScroll > 0 {
 				m.drillScroll--
@@ -525,6 +559,14 @@ func (m *Model) handleWheel(up bool) (tea.Model, tea.Cmd) {
 			m.steerScroll++
 		}
 	case ModeRunning:
+		if m.eventFilterOpen {
+			delta := 1
+			if up {
+				delta = -1
+			}
+			m.moveFilterChooser(delta, false)
+			return m, nil
+		}
 		if tab := m.effectiveRunTab(); tab != "activity" {
 			sc := m.runTabScrollValue(tab)
 			if up {
@@ -618,6 +660,8 @@ func (m *Model) openDrillFor(id string) (tea.Model, tea.Cmd) {
 	m.drillAgentIdx = idx
 	m.drillScroll = 0
 	m.drillFilter = "all"
+	m.drillFilterIdx = 0
+	m.closeFilterChoosers()
 	m.mode = ModeAgentDrill
 	return m, nil
 }

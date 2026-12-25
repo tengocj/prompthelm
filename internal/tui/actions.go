@@ -135,6 +135,7 @@ func (m *Model) actions() []action {
 	case ModeRunning:
 		controls := []action{
 			primaryAction("Inspect", "enter"),
+			secondaryAction("Filter", "f"),
 			secondaryAction("Diff", "d"),
 			secondaryAction("Follow up", "u"),
 			secondaryAction("Summary", "s"),
@@ -147,7 +148,6 @@ func (m *Model) actions() []action {
 		return append(controls,
 			secondaryAction("Back", "esc"),
 			secondaryAction("Search", "/"),
-			secondaryAction("Filter", "f"),
 			secondaryAction("Logs", "/logs"),
 		)
 	case ModeAgentDrill:
@@ -271,6 +271,9 @@ func (m *Model) actionBar(buttons []action) string {
 }
 
 func (m *Model) activateButton(key string) (tea.Model, tea.Cmd) {
+	// Action-bar clicks are explicit commands: dismiss any open filter chooser
+	// first so slash commands and screen transitions cannot leave stale state.
+	m.closeFilterChoosers()
 	if key == "__more__" {
 		m.openActionMenu()
 		return m, nil
