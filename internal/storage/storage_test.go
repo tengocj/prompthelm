@@ -211,6 +211,78 @@ func TestSaveRunRecomputesPromptHashAndCleansBriefLists(t *testing.T) {
 	}
 }
 
+func TestSaveRunSanitizesStepsAndGitEvidence(t *testing.T) {
+	store := NewStore(t.TempDir())
+	r := state.NewRun("run-steps", time.Now().UTC())
+	r.Prompt = "API_KEY=supersecretvalue\twith\x1b[31m control"
+	r.PromptHash = event.Hash(r.Prompt)
+	r.GitEvidenceError = "git Bearer abcdefghijklmnop\x1b[2J"
+	r.SkippedPaths = []string{"path\x1b[2J/API_KEY=supersecretvalue"}
+	r.StepSkipNote = "skipped password=hunter2\x1b[31m"
+	r.CollapsedAgents = []string{"agent\x1b[2J"}
+	r.SessionSource = "demo\x1b[2J"
+	r.SessionUsage = &event.Usage{Source: "usage\x1b[2J\x1b[31m"}
+	r.Steps = []state.StepBoundary{{
+		Index:        1,
+		Label:        "step\x1b[2J Bearer abcdefghijklmnop",
+		Status:       "completed\x1b[31m",
+		Commit:       "abc\x1b[2J",
+		Source:       "git\x1b[2J",
+		SkipReason:   "API_KEY=supersecretvalue",
+		ChangedFiles: []state.FileChange{{Path: "src/API_KEY=supersecretvalue.go\x1b[2J", Status: "M\x1b", CommitHash: "def\x1b"}},
+		Commits:      []state.Commit{{Hash: "123\x1b", Subject: "fix Bearer abcdefghijklmnop\x1b[2J", Source: "git\x1b", Trigger: "auto\x1b"}},
+		SkippedPaths: []string{"skip\x1b[2J password=hunter2"},
+	}}
+	if err := store.SaveRun(r, 100, nil); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(store.DataDir, "runs", "run-steps.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	for _, secret := range []string{"supersecretvalue", "abcdefghijklmnop", "hunter2"} {
+		if strings.Contains(text, secret) {
+			t.Fatalf("secret %q persisted:\n%s", secret, text)
+		}
+	}
+	if strings.ContainsRune(text, 0x1b) {
+		t.Fatalf("escape persisted:\n%s", text)
+	}
+	loaded, err := store.LoadRun("run-steps")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.PromptHash != r.PromptHash {
+		t.Fatalf("approved prompt hash not preserved: got %q want %q", loaded.PromptHash, r.PromptHash)
+	}
+	if loaded.PromptHash == event.Hash(loaded.Prompt) {
+		t.Fatalf("expected redacted prompt to differ from approved prompt hash")
+	}
+	st := loaded.Steps[0]
+	for _, field := range []string{
+		loaded.GitEvidenceError, loaded.StepSkipNote, loaded.SessionSource, loaded.SessionUsage.Source,
+		st.Label, st.Status, st.Commit, st.Source, st.SkipReason,
+		st.ChangedFiles[0].Path, st.ChangedFiles[0].Status, st.ChangedFiles[0].CommitHash,
+		st.Commits[0].Hash, st.Commits[0].Subject, st.Commits[0].Source, st.Commits[0].Trigger,
+	} {
+		if strings.ContainsRune(field, 0x1b) {
+			t.Fatalf("escape remained in loaded field: %q", field)
+		}
+	}
+	// Re-saving the loaded run keeps the approved hash stable.
+	if err := store.SaveRun(loaded, 100, nil); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := store.LoadRun("run-steps")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.PromptHash != r.PromptHash {
+		t.Fatalf("approved prompt hash drifted on reload: %q", reloaded.PromptHash)
+	}
+}
+
 func TestPruneAccountsForTranscriptsAndOrphans(t *testing.T) {
 	store := NewStore(t.TempDir())
 	base := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)

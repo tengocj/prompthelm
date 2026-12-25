@@ -76,8 +76,8 @@ func Sanitize(s string) string {
 		case r == 0x7f:
 			sb.WriteString("^?")
 		case r >= 0x80 && r <= 0x9f:
-			sb.WriteString("^[")
-			sb.WriteByte(byte(r-0x40) + '@')
+			sb.WriteByte('^')
+			sb.WriteByte(byte(r - 0x40))
 		case r == utf8.RuneError:
 			sb.WriteByte('?')
 		default:

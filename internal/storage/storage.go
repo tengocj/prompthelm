@@ -174,6 +174,47 @@ func cleanStringSlice(in []string) []string {
 	return out
 }
 
+func validContentHash(hash string) bool {
+	if len(hash) != 20 {
+		return false
+	}
+	for _, r := range hash {
+		if !(r >= '0' && r <= '9') && !(r >= 'a' && r <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func cleanCommits(in []state.Commit) []state.Commit {
+	if in == nil {
+		return nil
+	}
+	out := make([]state.Commit, len(in))
+	for i, c := range in {
+		c.Hash = redact.SanitizeLine(c.Hash)
+		c.Subject = redact.SanitizeLine(c.Subject)
+		c.Source = redact.SanitizeLine(c.Source)
+		c.Trigger = redact.SanitizeLine(c.Trigger)
+		out[i] = c
+	}
+	return out
+}
+
+func cleanFileChanges(in []state.FileChange) []state.FileChange {
+	if in == nil {
+		return nil
+	}
+	out := make([]state.FileChange, len(in))
+	for i, f := range in {
+		f.Path = redact.SanitizeLine(f.Path)
+		f.Status = redact.SanitizeLine(f.Status)
+		f.CommitHash = redact.SanitizeLine(f.CommitHash)
+		out[i] = f
+	}
+	return out
+}
+
 func cleanBrief(b *brief.Brief) *brief.Brief {
 	if b == nil {
 		return nil
@@ -215,8 +256,18 @@ func sanitizeRunCopy(r *state.Run) *state.Run {
 	cp.QueueBatchSummary = redact.Clean(cp.QueueBatchSummary)
 	cp.Permissions = redact.SanitizeLine(cp.Permissions)
 	cp.Task = redact.Clean(cp.Task)
+	originalPrompt := r.Prompt
+	originalPromptHash := redact.SanitizeLine(r.PromptHash)
 	cp.Prompt = redact.Clean(cp.Prompt)
-	cp.PromptHash = event.Hash(cp.Prompt)
+	// Preserve an audit hash that matched the exact approved prompt before
+	// redaction, and keep a previously persisted content hash across reloads
+	// where the original bytes are no longer available. Fall back to the
+	// canonical redacted prompt for stale/empty hashes.
+	if originalPromptHash != "" && (originalPromptHash == event.Hash(originalPrompt) || validContentHash(originalPromptHash)) {
+		cp.PromptHash = originalPromptHash
+	} else {
+		cp.PromptHash = event.Hash(cp.Prompt)
+	}
 	cp.SessionID = redact.SanitizeLine(cp.SessionID)
 	cp.Error = redact.SanitizeLine(cp.Error)
 	cp.StderrTail = redact.Clean(cp.StderrTail)
@@ -225,6 +276,16 @@ func sanitizeRunCopy(r *state.Run) *state.Run {
 	cp.Continuation = redact.SanitizeLine(cp.Continuation)
 	cp.ContinuationReason = redact.Clean(cp.ContinuationReason)
 	cp.RootAgentID = redact.SanitizeLine(cp.RootAgentID)
+	cp.GitEvidenceError = redact.Clean(cp.GitEvidenceError)
+	cp.SkippedPaths = cleanStringSlice(cp.SkippedPaths)
+	cp.StepSkipNote = redact.Clean(cp.StepSkipNote)
+	cp.CollapsedAgents = cleanStringSlice(cp.CollapsedAgents)
+	cp.SessionSource = redact.SanitizeLine(cp.SessionSource)
+	if r.SessionUsage != nil {
+		u := *r.SessionUsage
+		u.Source = redact.SanitizeLine(u.Source)
+		cp.SessionUsage = &u
+	}
 	cp.Brief = cleanBrief(cp.Brief)
 	if r.Summary != nil {
 		sc := *r.Summary
@@ -300,19 +361,19 @@ func sanitizeRunCopy(r *state.Run) *state.Run {
 		t.AgentID = redact.SanitizeLine(t.AgentID)
 		cp.Tests[i] = t
 	}
-	cp.Commits = make([]state.Commit, len(r.Commits))
-	for i, c := range r.Commits {
-		c.Hash = redact.SanitizeLine(c.Hash)
-		c.Subject = redact.SanitizeLine(c.Subject)
-		c.Source = redact.SanitizeLine(c.Source)
-		cp.Commits[i] = c
-	}
-	cp.ChangedFiles = make([]state.FileChange, len(r.ChangedFiles))
-	for i, f := range r.ChangedFiles {
-		f.Path = redact.SanitizeLine(f.Path)
-		f.Status = redact.SanitizeLine(f.Status)
-		f.CommitHash = redact.SanitizeLine(f.CommitHash)
-		cp.ChangedFiles[i] = f
+	cp.Commits = cleanCommits(r.Commits)
+	cp.ChangedFiles = cleanFileChanges(r.ChangedFiles)
+	cp.Steps = make([]state.StepBoundary, len(r.Steps))
+	for i, st := range r.Steps {
+		st.Label = redact.SanitizeLine(st.Label)
+		st.Status = redact.SanitizeLine(st.Status)
+		st.Commit = redact.SanitizeLine(st.Commit)
+		st.Source = redact.SanitizeLine(st.Source)
+		st.SkipReason = redact.Clean(st.SkipReason)
+		st.ChangedFiles = cleanFileChanges(st.ChangedFiles)
+		st.Commits = cleanCommits(st.Commits)
+		st.SkippedPaths = cleanStringSlice(st.SkippedPaths)
+		cp.Steps[i] = st
 	}
 	cp.ApprovalWaits = make([]state.ApprovalWait, len(r.ApprovalWaits))
 	for i, w := range r.ApprovalWaits {

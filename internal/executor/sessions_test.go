@@ -35,20 +35,20 @@ case "$cmd" in
       cat "${FAKE_LIST_FILE:-/dev/null}"
       exit "${FAKE_EXIT:-0}"
     fi
-    ;;
-  export)
-    if [ -n "${FAKE_ARGS_FILE:-}" ]; then
-      printf '%s\n' "export" "$@" > "$FAKE_ARGS_FILE"
+    if [ "${1:-}" = "export" ]; then
+      if [ -n "${FAKE_ARGS_FILE:-}" ]; then
+        printf '%s\n' "session" "$@" > "$FAKE_ARGS_FILE"
+      fi
+      if [ -n "${FAKE_ERROR:-}" ]; then
+        printf '%s\n' "$FAKE_ERROR" >&2
+        exit "${FAKE_EXIT:-1}"
+      fi
+      if [ -n "${FAKE_EXPORT_SLEEP:-}" ]; then
+        sleep "$FAKE_EXPORT_SLEEP"
+      fi
+      cat "${FAKE_EXPORT_FILE:-/dev/null}"
+      exit "${FAKE_EXIT:-0}"
     fi
-    if [ -n "${FAKE_ERROR:-}" ]; then
-      printf '%s\n' "$FAKE_ERROR" >&2
-      exit "${FAKE_EXIT:-1}"
-    fi
-    if [ -n "${FAKE_EXPORT_SLEEP:-}" ]; then
-      sleep "$FAKE_EXPORT_SLEEP"
-    fi
-    cat "${FAKE_EXPORT_FILE:-/dev/null}"
-    exit "${FAKE_EXIT:-0}"
     ;;
   serve)
     port=""
@@ -67,6 +67,9 @@ case "$cmd" in
     fi
     if [ "${FAKE_SERVE_NO_URL:-0}" != "1" ]; then
       printf 'opencode server listening on http://127.0.0.1:%s\n' "$port"
+    fi
+    if [ -n "${FAKE_SERVE_PASSWORD:-}" ]; then
+      printf 'server password %s\n' "$FAKE_SERVE_PASSWORD"
     fi
     if [ "${FAKE_SERVE_STUBBORN:-0}" = "1" ]; then
       trap '' TERM
@@ -333,15 +336,15 @@ func TestFetchSession(t *testing.T) {
 	  "info": {
 	    "id": "ses_abc",
 	    "title": "Nested session",
-	    "directory": "` + ws + `",
+	    "location": {"directory": "` + ws + `"},
 	    "parentID": "parent_1",
 	    "time": {"updated": 1700000000123},
 	    "cost": 0.42,
 	    "tokens": {"input": 100, "output": 50, "reasoning": 7, "cache": {"read": 10, "write": 3}}
 	  },
 	  "messages": [
-	    {"info": {"id": "msg_1", "tokens": {"input": 999}}},
-	    {"info": {"id": "msg_2", "cost": 9.5}}
+	    {"id": "msg_1", "time": {"created": 1700000000000}, "text": "hello", "type": "assistant"},
+	    {"id": "msg_2", "time": {"created": 1700000000001}, "text": "world", "type": "assistant"}
 	  ]
 	}`
 	if err := os.WriteFile(exportFile, []byte(fixture), 0o600); err != nil {
@@ -364,7 +367,7 @@ func TestFetchSession(t *testing.T) {
 		t.Fatalf("source = %q", info.Source)
 	}
 	args := readLines(t, argsFile)
-	if strings.Join(args, "|") != "export|ses_abc" {
+	if strings.Join(args, "|") != "session|export|ses_abc" {
 		t.Fatalf("args = %v", args)
 	}
 
@@ -394,6 +397,20 @@ func TestFetchSession(t *testing.T) {
 	_, err = FetchSession(context.Background(), ws, "ses_other")
 	if err == nil || !strings.Contains(err.Error(), "scoped to another workspace") {
 		t.Fatalf("workspace mismatch err = %v", err)
+	}
+
+	// Real v2 API shape wraps the session object in {"data": ...}.
+	if err := os.WriteFile(exportFile, []byte(`{"data":{"info":{"id":"ses_data","title":"Wrapped","location":{"directory":"`+ws+`"},"time":{"updated":1700000000456},"cost":0.5,"tokens":{"input":11,"output":12}},"messages":[]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err = FetchSession(context.Background(), ws, "ses_data")
+	if err != nil {
+		t.Fatalf("data wrapper export: %v", err)
+	}
+	if info.ID != "ses_data" || info.Title != "Wrapped" || info.Directory != ws || !info.ScopeVerified ||
+		info.InputTokens != 11 || info.OutputTokens != 12 || info.CostUSD != 0.5 ||
+		!info.UpdatedAt.Equal(time.UnixMilli(1700000000456).UTC()) {
+		t.Fatalf("data wrapper fields: %+v", info)
 	}
 }
 
@@ -503,6 +520,96 @@ func TestFetchSessionHTTP(t *testing.T) {
 		}
 		wg.Wait()
 	})
+}
+
+func TestFetchSessionHTTPAuthAndDataEnvelope(t *testing.T) {
+	ws := t.TempDir()
+	const password = "test-server-pass"
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		user, pass, ok := r.BasicAuth()
+		if !ok || user != "opencode" || pass != password {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"_tag":"UnauthorizedError","message":"Authentication required"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":{"info":{"id":"ses_auth","title":"Auth session","location":{"directory":"`+ws+`"},"time":{"updated":1700000000789},"cost":0.75,"tokens":{"input":21,"output":22,"reasoning":3,"cache":{"read":4,"write":5}}},"messages":[]}}`)
+	}))
+	defer srv.Close()
+
+	if _, err := FetchSessionHTTPForWorkspace(context.Background(), srv.URL, ws, "ses_auth"); err == nil || !strings.Contains(err.Error(), "HTTP 401") {
+		t.Fatalf("unauthenticated err = %v", err)
+	}
+	t.Setenv("OPENCODE_PASSWORD", password)
+	info, err := FetchSessionHTTPForWorkspace(context.Background(), srv.URL, ws, "ses_auth")
+	if err != nil {
+		t.Fatalf("env auth fetch: %v", err)
+	}
+	if !strings.HasPrefix(gotAuth, "Basic ") {
+		t.Fatalf("Authorization = %q", gotAuth)
+	}
+	if info.ID != "ses_auth" || info.Title != "Auth session" || info.Directory != ws || !info.ScopeVerified || info.Source != "api" ||
+		info.InputTokens != 21 || info.OutputTokens != 22 || info.ReasoningTokens != 3 || info.CacheReadTokens != 4 || info.CacheWriteTokens != 5 ||
+		info.CostUSD != 0.75 || !info.UpdatedAt.Equal(time.UnixMilli(1700000000789).UTC()) {
+		t.Fatalf("auth data envelope fields: %+v", info)
+	}
+
+	// Explicit password works without environment variables and takes precedence.
+	t.Setenv("OPENCODE_PASSWORD", "")
+	t.Setenv("OPENCODE_SERVER_PASSWORD", "")
+	info, err = FetchSessionHTTPWithPassword(context.Background(), srv.URL, "ses_auth", password)
+	if err != nil {
+		t.Fatalf("explicit auth fetch: %v", err)
+	}
+	if info.ID != "ses_auth" {
+		t.Fatalf("explicit auth fields: %+v", info)
+	}
+	if _, err := FetchSessionHTTPWithPassword(context.Background(), srv.URL, "ses_auth", "wrong"); err == nil || !strings.Contains(err.Error(), "HTTP 401") {
+		t.Fatalf("wrong password err = %v", err)
+	}
+	// OPENCODE_SERVER_PASSWORD is the CLI's fallback env name.
+	t.Setenv("OPENCODE_SERVER_PASSWORD", password)
+	if info, err = FetchSessionHTTP(context.Background(), srv.URL, "ses_auth"); err != nil || info.ID != "ses_auth" {
+		t.Fatalf("server password env fetch: info=%+v err=%v", info, err)
+	}
+}
+
+func TestStartOwnedServerPasswordAndAuth(t *testing.T) {
+	installFakeOpencode(t)
+	const password = "owned-serve-pass"
+	t.Setenv("FAKE_SERVE_PASSWORD", password)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	srv, err := StartOwnedServer(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("StartOwnedServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+	if srv.Password != password {
+		t.Fatalf("Password = %q, want %q", srv.Password, password)
+	}
+
+	// A real-like auth server verifies the owned server helper sends its password.
+	ws := t.TempDir()
+	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		if !ok || user != "opencode" || pass != srv.Password {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = io.WriteString(w, `{"data":{"info":{"id":"ses_owned","title":"Owned","location":{"directory":"`+ws+`"},"time":{"updated":1700000000999},"tokens":{"input":8,"output":9}}}}`)
+	}))
+	defer authSrv.Close()
+	srv.URL = authSrv.URL
+	info, err := srv.FetchSession(context.Background(), ws, "ses_owned")
+	if err != nil {
+		t.Fatalf("OwnedServer.FetchSession: %v", err)
+	}
+	if info.ID != "ses_owned" || info.Title != "Owned" || info.Directory != ws || !info.ScopeVerified || info.InputTokens != 8 || info.OutputTokens != 9 {
+		t.Fatalf("owned fetch fields: %+v", info)
+	}
 }
 
 func TestStartOwnedServerAndClose(t *testing.T) {

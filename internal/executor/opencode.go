@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/prompthelm/prompthelm/internal/event"
 	"github.com/prompthelm/prompthelm/internal/proc"
@@ -542,6 +543,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) RunResult {
 			st.handleStderr(line)
 		},
 	})
+	st.flushText()
 	res.ExitCode = pr.ExitCode
 	res.Cancelled = pr.Cancelled || ctx.Err() != nil
 	res.StderrTail = redact.Truncate(redact.Clean(pr.StderrTail), 4000)
@@ -595,6 +597,25 @@ type runStreamState struct {
 	sawStepFinish    bool
 	permissionDenied bool
 	stepCount        int
+
+	// OpenCode text/reasoning events carry incremental deltas that share a
+	// message/part identity. Accumulate contiguous deltas and emit one
+	// normalized event per part/segment instead of one row per token chunk.
+	pendingText  *streamTextAccum
+	textSegments map[string]int
+}
+
+const maxPendingTextBytes = 64 * 1024
+
+type streamTextAccum struct {
+	kind      string
+	key       string
+	sessionID string
+	messageID string
+	partID    string
+	start     string
+	lastTime  time.Time
+	text      strings.Builder
 }
 
 type ocEnvelope struct {
@@ -669,6 +690,7 @@ func (s *runStreamState) handleLine(raw string) {
 	var env ocEnvelope
 	if err := json.Unmarshal([]byte(line), &env); err != nil {
 		// Non-JSON stdout is tolerated as sanitized info text.
+		s.flushText()
 		s.emitNormalized(event.Event{
 			ID:       "oc:raw:" + event.Hash(line),
 			Time:     time.Now().UTC(),
@@ -686,6 +708,10 @@ func (s *runStreamState) handleLine(raw string) {
 		s.res.SessionID = redact.SanitizeLine(env.SessionID)
 	}
 	ts := s.now(env.Timestamp)
+	if env.Type != "text" && env.Type != "reasoning" {
+		// Any non-delta event closes the current streaming text part.
+		s.flushText()
+	}
 	switch env.Type {
 	case "step_start":
 		s.stepCount++
@@ -781,61 +807,23 @@ func (s *runStreamState) handleLine(raw string) {
 			Reported: true,
 		})
 	case "text":
-		part := env.Part
-		if part == nil {
-			return
-		}
-		text := redact.Clean(part.Text)
-		if text == "" {
-			return
-		}
-		start := ""
-		if part.Time != nil {
-			start = strconv.FormatInt(int64(part.Time.Start), 10)
-		}
-		id := event.StableID("oc:text", env.SessionID, part.MessageID, part.ID, start, part.Text)
-		s.emitNormalized(event.Event{
-			ID:       "oc:" + id,
-			Time:     ts,
-			Type:     event.Text,
-			Source:   "executor",
-			AgentID:  s.rootID,
-			Name:     "assistant",
-			Status:   "stream",
-			Text:     redact.Truncate(text, 4000),
-			Reported: true,
-		})
+		s.handleTextDelta(env, ts, "text")
 	case "reasoning":
-		part := env.Part
-		if part == nil {
-			return
-		}
-		text := redact.Clean(part.Text)
-		if text == "" {
-			return
-		}
-		start := ""
-		if part.Time != nil {
-			start = strconv.FormatInt(int64(part.Time.Start), 10)
-		}
-		id := event.StableID("oc:reasoning", env.SessionID, part.MessageID, part.ID, start, part.Text)
-		s.emitNormalized(event.Event{
-			ID:       "oc:" + id,
-			Time:     ts,
-			Type:     event.Reasoning,
-			Source:   "executor",
-			AgentID:  s.rootID,
-			Name:     "reasoning",
-			Status:   "reported",
-			Text:     redact.Truncate(text, 2000),
-			Reported: true,
-		})
+		s.handleTextDelta(env, ts, "reasoning")
 	case "tool_use":
 		s.handleTool(env, ts)
 	case "retry":
 		msg := ""
+		data := map[string]any{"attempt": env.Attempt, "error": msg}
 		if env.Error != nil {
 			msg = redact.SanitizeLine(env.Error.Message)
+			data["error"] = msg
+			if errType := redact.SanitizeLine(env.Error.Type); errType != "" {
+				data["error_type"] = errType
+			}
+		}
+		if env.NextRetryAt > 0 {
+			data["next_retry_at"] = int64(env.NextRetryAt)
 		}
 		s.emitNormalized(event.Event{
 			ID:       "oc:retry:" + strconv.FormatInt(int64(env.Timestamp), 10) + ":" + strconv.Itoa(env.Attempt),
@@ -846,7 +834,7 @@ func (s *runStreamState) handleLine(raw string) {
 			Name:     "retry",
 			Status:   "retrying",
 			Text:     fmt.Sprintf("retry scheduled (attempt %d): %s", env.Attempt, msg),
-			Data:     map[string]any{"attempt": env.Attempt, "error": msg},
+			Data:     data,
 			Reported: true,
 		})
 	case "background_wait":
@@ -931,6 +919,96 @@ func (s *runStreamState) handleLine(raw string) {
 			Reported: true,
 		})
 	}
+}
+
+func (s *runStreamState) handleTextDelta(env ocEnvelope, ts time.Time, kind string) {
+	part := env.Part
+	if part == nil || part.Text == "" {
+		return
+	}
+	start := ""
+	if part.Time != nil {
+		start = strconv.FormatInt(int64(part.Time.Start), 10)
+	}
+	key := strings.Join([]string{kind, env.SessionID, part.MessageID, part.ID, start}, "\x00")
+	if s.pendingText != nil && s.pendingText.key != key {
+		s.flushText()
+	}
+	if s.pendingText == nil {
+		s.pendingText = &streamTextAccum{
+			kind:      kind,
+			key:       key,
+			sessionID: env.SessionID,
+			messageID: part.MessageID,
+			partID:    part.ID,
+			start:     start,
+		}
+	}
+	if room := maxPendingTextBytes - s.pendingText.text.Len(); room > 0 {
+		delta := part.Text
+		if len(delta) > room {
+			cut := room
+			for cut > 0 && !utf8.RuneStart(delta[cut]) {
+				cut--
+			}
+			if cut == 0 {
+				cut = room
+			}
+			delta = delta[:cut]
+		}
+		s.pendingText.text.WriteString(delta)
+	}
+	s.pendingText.lastTime = ts
+}
+
+// flushText emits the accumulated contiguous text/reasoning part at a part,
+// tool, step, error, or stream boundary.
+func (s *runStreamState) flushText() {
+	a := s.pendingText
+	if a == nil {
+		return
+	}
+	s.pendingText = nil
+	text := redact.Clean(a.text.String())
+	if text == "" {
+		return
+	}
+	typ := event.Text
+	name := "assistant"
+	status := "stream"
+	idPrefix := "oc:text"
+	maxLen := 4000
+	if a.kind == "reasoning" {
+		typ = event.Reasoning
+		name = "reasoning"
+		status = "reported"
+		idPrefix = "oc:reasoning"
+		maxLen = 2000
+	}
+	if s.textSegments == nil {
+		s.textSegments = map[string]int{}
+	}
+	seg := s.textSegments[a.key]
+	s.textSegments[a.key] = seg + 1
+	id := "oc:" + event.StableID(idPrefix, a.sessionID, a.messageID, a.partID, a.start)
+	if seg > 0 {
+		id += ":" + strconv.Itoa(seg+1)
+	}
+	ts := a.lastTime
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	s.emitNormalized(event.Event{
+		ID:       id,
+		Time:     ts,
+		Type:     typ,
+		Source:   "executor",
+		AgentID:  s.rootID,
+		Name:     name,
+		Status:   status,
+		Text:     redact.Truncate(text, maxLen),
+		Reported: true,
+	})
 }
 
 func (s *runStreamState) handleTool(env ocEnvelope, ts time.Time) {

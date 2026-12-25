@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -35,6 +36,10 @@ const (
 	serverKillWait       = 5 * time.Second
 	serverStartTermGrace = 1 * time.Second
 	serverStartKillWait  = 3 * time.Second
+	// The server prints its URL before its password line on stdout. Allow a
+	// brief grace period after the URL so the following line is parsed before
+	// handing the server to a caller that needs Basic auth credentials.
+	serverPasswordGrace = 200 * time.Millisecond
 )
 
 // SessionInfo is one discovered or fetched OpenCode session with observed
@@ -624,7 +629,7 @@ func DiscoverSessions(ctx context.Context, workspace string, limit int) ([]Sessi
 	return ParseSessions([]byte(r.StdoutTail), workspace)
 }
 
-// FetchSession exports one OpenCode session via `opencode export <id>`.
+// FetchSession exports one OpenCode session via `opencode session export <id>`.
 func FetchSession(ctx context.Context, workspace, sessionID string) (SessionInfo, error) {
 	if err := validateSessionID(sessionID); err != nil {
 		return SessionInfo{}, err
@@ -640,14 +645,14 @@ func FetchSession(ctx context.Context, workspace, sessionID string) (SessionInfo
 	defer cancel()
 	r := proc.Run(cctx, proc.Spec{
 		Path:         path,
-		Args:         []string{"export", sessionID},
+		Args:         []string{"session", "export", sessionID},
 		Dir:          workspace,
 		MaxLineBytes: sessionOutputLimit,
 		MaxTailBytes: sessionOutputLimit,
 		CancelGrace:  time.Second,
 	})
 	if !r.IsSuccess() {
-		return SessionInfo{}, formatSessionCommandError("export", r)
+		return SessionInfo{}, formatSessionCommandError("session export", r)
 	}
 	info, err := parseExportedSession([]byte(r.StdoutTail), sessionID, "export")
 	if err != nil {
@@ -786,10 +791,35 @@ func looksLikeExportObject(m map[string]any) bool {
 			return true
 		}
 	}
+	if data, ok := asMapOK(m["data"]); ok {
+		for _, k := range []string{"id", "sessionID", "session_id", "title", "directory", "info", "session", "messages", "tokens"} {
+			if _, ok := data[k]; ok {
+				return true
+			}
+		}
+	}
 	return false
 }
 
 func sessionFromExportMap(root map[string]any, fallbackID, source string) SessionInfo {
+	// OpenCode v2 session API wraps the session object in {"data": ...}.
+	// Unwrap that envelope before reading direct fields and nested timestamps.
+	for depth := 0; depth < 8; depth++ {
+		if firstString(root, "id", "sessionID", "session_id", "title", "directory") != "" {
+			break
+		}
+		if _, ok := root["info"]; ok {
+			break
+		}
+		if _, ok := root["session"]; ok {
+			break
+		}
+		data, ok := asMapOK(root["data"])
+		if !ok {
+			break
+		}
+		root = data
+	}
 	id := firstString(root, "id", "sessionID", "session_id")
 	if id == "" {
 		for _, k := range []string{"info", "session"} {
@@ -840,14 +870,29 @@ func sessionFromExportMap(root map[string]any, fallbackID, source string) Sessio
 }
 
 // FetchSessionHTTP fetches a session via the owned OpenCode server API. It
-// validates the base URL is loopback HTTP(S) and does not follow redirects.
+// validates the base URL is loopback HTTP(S), sends Basic auth when a password
+// is configured via OPENCODE_PASSWORD or OPENCODE_SERVER_PASSWORD, and does not
+// follow redirects.
 func FetchSessionHTTP(ctx context.Context, baseURL, sessionID string) (SessionInfo, error) {
 	return FetchSessionHTTPForWorkspace(ctx, baseURL, "", sessionID)
+}
+
+// FetchSessionHTTPWithPassword fetches a session using an explicit server
+// password (for a server started by StartOwnedServer).
+func FetchSessionHTTPWithPassword(ctx context.Context, baseURL, sessionID, password string) (SessionInfo, error) {
+	return FetchSessionHTTPForWorkspaceWithPassword(ctx, baseURL, "", sessionID, password)
 }
 
 // FetchSessionHTTPForWorkspace fetches a session and verifies it belongs to
 // workspace when workspace is non-empty.
 func FetchSessionHTTPForWorkspace(ctx context.Context, baseURL, workspace, sessionID string) (SessionInfo, error) {
+	return FetchSessionHTTPForWorkspaceWithPassword(ctx, baseURL, workspace, sessionID, "")
+}
+
+// FetchSessionHTTPForWorkspaceWithPassword fetches a session with an explicit
+// OpenCode server password and verifies workspace scope when non-empty. An
+// empty password falls back to OPENCODE_PASSWORD, then OPENCODE_SERVER_PASSWORD.
+func FetchSessionHTTPForWorkspaceWithPassword(ctx context.Context, baseURL, workspace, sessionID, password string) (SessionInfo, error) {
 	if err := validateSessionID(sessionID); err != nil {
 		return SessionInfo{}, err
 	}
@@ -870,6 +915,9 @@ func FetchSessionHTTPForWorkspace(ctx context.Context, baseURL, workspace, sessi
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return SessionInfo{}, fmt.Errorf("build session API request: %w", err)
+	}
+	if pw := resolveSessionPassword(password); pw != "" {
+		req.SetBasicAuth("opencode", pw)
 	}
 	client := &http.Client{
 		Timeout: sessionHTTPTimeout,
@@ -912,18 +960,37 @@ func FetchSessionHTTPForWorkspace(ctx context.Context, baseURL, workspace, sessi
 	return info, nil
 }
 
-// OwnedServer is a running `opencode serve` child process managed by this
-// process group. Close must be called to reap it.
-type OwnedServer struct {
-	URL   string
-	cmd   *exec.Cmd
-	pgid  int
-	done  <-chan struct{}
-	once  sync.Once
-	close error
+// resolveSessionPassword matches OpenCode's own env precedence. Explicit
+// passwords (for example from the server startup line) win.
+func resolveSessionPassword(explicit string) string {
+	if explicit != "" {
+		return explicit
+	}
+	if pw := os.Getenv("OPENCODE_PASSWORD"); pw != "" {
+		return pw
+	}
+	return os.Getenv("OPENCODE_SERVER_PASSWORD")
 }
 
-var serveURLRE = regexp.MustCompile(`http://127\.0\.0\.1:[0-9]+`)
+// OwnedServer is a running `opencode serve` child process managed by this
+// process group. Close must be called to reap it. Password is the server's
+// Basic auth password when one was printed or inherited from the environment.
+type OwnedServer struct {
+	URL      string
+	Password string
+	cmd      *exec.Cmd
+	pgid     int
+	done     <-chan struct{}
+	once     sync.Once
+	close    error
+}
+
+var (
+	serveURLRE      = regexp.MustCompile(`http://127\.0\.0\.1:[0-9]+`)
+	servePasswordRE = regexp.MustCompile(`(?im)(server password\s+)(\S+)`)
+)
+
+const servePasswordPrefix = "server password "
 
 type lockedTail struct {
 	mu  sync.Mutex
@@ -1005,8 +1072,25 @@ func StartOwnedServer(ctx context.Context, workspace string) (*OwnedServer, erro
 
 	var urlMu sync.Mutex
 	foundURL := ""
+	foundPassword := ""
 	urlCh := make(chan struct{}, 1)
-	setURL := func(line string) {
+	passwordCh := make(chan struct{}, 1)
+	onStdoutLine := func(line string) {
+		cleanLine := strings.TrimSpace(redact.StripANSI(line))
+		if strings.HasPrefix(cleanLine, servePasswordPrefix) {
+			if pw := strings.TrimSpace(strings.TrimPrefix(cleanLine, servePasswordPrefix)); pw != "" {
+				urlMu.Lock()
+				had := foundPassword != ""
+				foundPassword = pw
+				urlMu.Unlock()
+				if !had {
+					select {
+					case passwordCh <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}
 		m := serveURLRE.FindString(line)
 		if m == "" {
 			return
@@ -1024,7 +1108,7 @@ func StartOwnedServer(ctx context.Context, workspace string) (*OwnedServer, erro
 	readWG.Add(2)
 	go func() {
 		defer readWG.Done()
-		streamServerLines(stdoutPipe, &stdoutTail, setURL)
+		streamServerLines(stdoutPipe, &stdoutTail, onStdoutLine)
 	}()
 	go func() {
 		defer readWG.Done()
@@ -1037,10 +1121,10 @@ func StartOwnedServer(ctx context.Context, workspace string) (*OwnedServer, erro
 		close(waitDone)
 	}()
 
-	getURL := func() string {
+	getURL := func() (string, string) {
 		urlMu.Lock()
 		defer urlMu.Unlock()
-		return foundURL
+		return foundURL, foundPassword
 	}
 	cleanup := func() {
 		_ = terminateGroup(pgid, waitDone, serverStartTermGrace, serverStartKillWait)
@@ -1051,32 +1135,51 @@ func StartOwnedServer(ctx context.Context, workspace string) (*OwnedServer, erro
 			raw = stdoutTail.String()
 		}
 		msg := redact.SanitizeLine(redact.StripANSI(raw))
+		msg = servePasswordRE.ReplaceAllString(msg, "${1}[REDACTED]")
 		if msg == "" {
 			msg = "no output"
 		}
 		return redact.Truncate(msg, 400)
 	}
-	ready := func(u string) (*OwnedServer, error) {
-		return &OwnedServer{URL: u, cmd: cmd, pgid: pgid, done: waitDone}, nil
+	ready := func(u, pw string) (*OwnedServer, error) {
+		if pw == "" {
+			pw = resolveSessionPassword("")
+		}
+		return &OwnedServer{URL: u, Password: pw, cmd: cmd, pgid: pgid, done: waitDone}, nil
 	}
 
 	timer := time.NewTimer(serverReadyTimeout)
 	defer timer.Stop()
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
+	var passwordDeadline <-chan time.Time
 	for {
-		if u := getURL(); u != "" {
-			return ready(u)
+		if u, pw := getURL(); u != "" {
+			if pw != "" || resolveSessionPassword("") != "" {
+				return ready(u, pw)
+			}
+			if passwordDeadline == nil {
+				grace := time.NewTimer(serverPasswordGrace)
+				defer grace.Stop()
+				passwordDeadline = grace.C
+			}
 		}
 		select {
 		case <-urlCh:
 			continue
+		case <-passwordCh:
+			continue
+		case <-passwordDeadline:
+			passwordDeadline = nil
+			if u, pw := getURL(); u != "" {
+				return ready(u, pw)
+			}
 		case <-ctx.Done():
 			cleanup()
 			return nil, fmt.Errorf("start opencode serve: %w", ctx.Err())
 		case <-waitDone:
-			if u := getURL(); u != "" {
-				return ready(u)
+			if u, pw := getURL(); u != "" {
+				return ready(u, pw)
 			}
 			_ = terminateGroup(pgid, waitDone, serverStartTermGrace, serverStartKillWait)
 			msg := failOutput()
@@ -1086,7 +1189,13 @@ func StartOwnedServer(ctx context.Context, workspace string) (*OwnedServer, erro
 			return nil, fmt.Errorf("opencode serve exited before becoming ready: %s", msg)
 		case <-ticker.C:
 			if portOpen(port) && processAlive(pgid) {
-				return ready(fmt.Sprintf("http://127.0.0.1:%d", port))
+				u, pw := getURL()
+				// Once a printed URL is parsed, wait for its password line (or
+				// the configured grace deadline) instead of racing ahead via port
+				// readiness and freezing an empty password.
+				if u == "" {
+					return ready(fmt.Sprintf("http://127.0.0.1:%d", port), pw)
+				}
 			}
 		case <-timer.C:
 			cleanup()
@@ -1182,9 +1291,29 @@ func (s *OwnedServer) Close() error {
 	return s.close
 }
 
+// FetchSession fetches a session from this owned server using its Basic auth
+// password, and verifies workspace scope when workspace is non-empty.
+func (s *OwnedServer) FetchSession(ctx context.Context, workspace, sessionID string) (SessionInfo, error) {
+	if s == nil {
+		return SessionInfo{}, errors.New("owned server is nil")
+	}
+	return FetchSessionHTTPForWorkspaceWithPassword(ctx, s.URL, workspace, sessionID, s.Password)
+}
+
 // WithOwnedServer starts an owned server, runs fn with its base URL, closes the
 // server, and joins callback and close errors.
 func WithOwnedServer(ctx context.Context, workspace string, fn func(baseURL string) error) (err error) {
+	return WithOwnedServerInfo(ctx, workspace, func(srv *OwnedServer) error {
+		if fn != nil {
+			return fn(srv.URL)
+		}
+		return nil
+	})
+}
+
+// WithOwnedServerInfo is like WithOwnedServer but gives the callback the full
+// OwnedServer, including its auth Password and FetchSession helper.
+func WithOwnedServerInfo(ctx context.Context, workspace string, fn func(srv *OwnedServer) error) (err error) {
 	srv, err := StartOwnedServer(ctx, workspace)
 	if err != nil {
 		return err
@@ -1193,7 +1322,7 @@ func WithOwnedServer(ctx context.Context, workspace string, fn func(baseURL stri
 		err = errors.Join(err, srv.Close())
 	}()
 	if fn != nil {
-		err = fn(srv.URL)
+		err = fn(srv)
 	}
 	return err
 }

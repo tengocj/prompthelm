@@ -3,6 +3,7 @@ package redact
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestSecretsRedactsCommonShapes(t *testing.T) {
@@ -45,6 +46,14 @@ func TestSanitizeStripsEscapesAndControls(t *testing.T) {
 	}
 	if got := StripANSI("\x1b[1mbold\x1b[0m"); got != "bold" {
 		t.Fatalf("StripANSI=%q", got)
+	}
+	c1 := "\u0080\u009b2J\u009f"
+	got := Clean(c1)
+	if got != "^@^[2J^_" {
+		t.Fatalf("C1 sanitize=%q", got)
+	}
+	if !utf8.ValidString(got) || strings.ContainsAny(got, "\u0080\u009b\u009f") {
+		t.Fatalf("C1 control remained: %q", got)
 	}
 }
 

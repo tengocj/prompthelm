@@ -163,7 +163,7 @@ func TestRunnerSuccessNormalizationAndPermission(t *testing.T) {
 		`{"type":"reasoning","timestamp":1700000000002,"sessionID":"ses-1","part":{"id":"r1","messageID":"m1","text":"thinking"}}`,
 		`{"type":"tool_use","timestamp":1700000000003,"sessionID":"ses-1","part":{"id":"call-1","tool":"bash","state":{"status":"completed","input":{"command":"go test ./..."},"output":"--- PASS: TestX (0.00s)\nPASS\nok pkg\n","title":"go test"}}}`,
 		`{"type":"tool_use","timestamp":1700000000004,"sessionID":"ses-1","part":{"id":"call-2","tool":"task","state":{"status":"completed","input":{"subagent_type":"tester","description":"run tests"},"output":"done","time":{"start":1700000000000,"end":1700000000004}}}}`,
-		`{"type":"retry","timestamp":1700000000005,"attempt":1,"error":{"message":"rate limited"}}`,
+		`{"type":"retry","timestamp":1700000000005,"attempt":1,"nextRetryAt":1700000000999,"error":{"type":"rate_limit","message":"rate limited"}}`,
 		`{"type":"background_wait","timestamp":1700000000006,"jobs":[{"id":"job1","kind":"lint","title":"go vet"}]}`,
 		`{"type":"future_event","timestamp":1700000000007}`,
 		`plain stdout line`,
@@ -223,6 +223,17 @@ exit 0
 	if len(r.Tests) != 1 || !r.Tests[0].Reported || !strings.Contains(r.Tests[0].Status, "pass") {
 		t.Fatalf("tests=%+v", r.Tests)
 	}
+	for _, e := range events {
+		if e.Type != event.Retry {
+			continue
+		}
+		if e.Data["attempt"] != 1.0 && e.Data["attempt"] != 1 {
+			t.Fatalf("retry attempt data = %#v", e.Data["attempt"])
+		}
+		if e.Data["error"] != "rate limited" || e.Data["error_type"] != "rate_limit" || e.Data["next_retry_at"] != int64(1700000000999) {
+			t.Fatalf("retry data = %#v", e.Data)
+		}
+	}
 	child := r.Agents["child:call-2"]
 	if child == nil || child.Role != "subagent" || child.ParentID != "executor:build" || child.Name != "tester" {
 		t.Fatalf("child=%+v", child)
@@ -239,6 +250,75 @@ exit 0
 		if e.Type == event.Text && strings.Contains(e.Text, "\x1b") {
 			t.Fatalf("text not sanitized: %q", e.Text)
 		}
+	}
+}
+
+func TestRunnerAccumulatesTextAndReasoningDeltas(t *testing.T) {
+	stream := strings.Join([]string{
+		`{"type":"step_start","timestamp":1700000000000,"sessionID":"ses-d","part":{"id":"p0","sessionID":"ses-d"}}`,
+		`{"type":"text","timestamp":1700000000001,"sessionID":"ses-d","part":{"id":"p1","messageID":"m1","type":"text","text":"Hel","time":{"start":10,"end":11}}}`,
+		`{"type":"text","timestamp":1700000000002,"sessionID":"ses-d","part":{"id":"p1","messageID":"m1","type":"text","text":"lo ","time":{"start":10,"end":12}}}`,
+		`{"type":"text","timestamp":1700000000003,"sessionID":"ses-d","part":{"id":"p1","messageID":"m1","type":"text","text":"world","time":{"start":10,"end":13}}}`,
+		`{"type":"reasoning","timestamp":1700000000004,"sessionID":"ses-d","part":{"id":"r1","messageID":"m1","type":"reasoning","text":"think ","time":{"start":14,"end":15}}}`,
+		`{"type":"reasoning","timestamp":1700000000005,"sessionID":"ses-d","part":{"id":"r1","messageID":"m1","type":"reasoning","text":"more","time":{"start":14,"end":16}}}`,
+		`{"type":"tool_use","timestamp":1700000000006,"sessionID":"ses-d","part":{"partID":"prt_tool","id":"call-1","tool":"bash","state":{"status":"completed","input":{"command":"true"},"output":"ok"}}}`,
+		`{"type":"text","timestamp":1700000000007,"sessionID":"ses-d","part":{"id":"p2","messageID":"m1","type":"text","text":"Next part","time":{"start":20,"end":21}}}`,
+		`{"type":"step_finish","timestamp":1700000000008,"sessionID":"ses-d","part":{"id":"p0","reason":"stop","tokens":{"input":5,"output":4}}}`,
+	}, "\n") + "\n"
+	streamPath := filepath.Join(t.TempDir(), "deltas.jsonl")
+	if err := os.WriteFile(streamPath, []byte(stream), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, path := writeFakeOpenCode(t, `cat "$FAKE_STREAM"; exit 0`)
+	t.Setenv("FAKE_STREAM", streamPath)
+	var events []event.Event
+	runner := &Runner{Path: path, Flags: fakeCapabilities()}
+	res := runner.Run(context.Background(), RunRequest{RunID: "run-d", Prompt: "x", Workspace: t.TempDir(), OnEvent: func(e event.Event) { events = append(events, e) }})
+	if !res.Completed || res.Error != "" {
+		t.Fatalf("result=%+v", res)
+	}
+	var texts, reasonings []string
+	ids := map[string]bool{}
+	for _, e := range events {
+		if e.ID != "" {
+			if ids[e.ID] {
+				t.Fatalf("duplicate event ID %q", e.ID)
+			}
+			ids[e.ID] = true
+		}
+		switch e.Type {
+		case event.Text:
+			texts = append(texts, e.Text)
+		case event.Reasoning:
+			reasonings = append(reasonings, e.Text)
+		}
+	}
+	if len(texts) != 2 || texts[0] != "Hello world" || texts[1] != "Next part" {
+		t.Fatalf("text events = %#v, want accumulated parts", texts)
+	}
+	if len(reasonings) != 1 || reasonings[0] != "think more" {
+		t.Fatalf("reasoning events = %#v, want accumulated part", reasonings)
+	}
+
+	// Delta parts are flushed even when the stream ends without step_finish.
+	noStep := filepath.Join(t.TempDir(), "nostep.jsonl")
+	if err := os.WriteFile(noStep, []byte(`{"type":"text","timestamp":1700000000001,"sessionID":"ses-e","part":{"id":"p1","messageID":"m1","text":"tail "}}`+"\n"+`{"type":"text","timestamp":1700000000002,"sessionID":"ses-e","part":{"id":"p1","messageID":"m1","text":"emitted"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAKE_STREAM", noStep)
+	events = nil
+	res = runner.Run(context.Background(), RunRequest{RunID: "run-e", Prompt: "x", Workspace: t.TempDir(), OnEvent: func(e event.Event) { events = append(events, e) }})
+	if !res.Incomplete {
+		t.Fatalf("incomplete result=%+v", res)
+	}
+	foundTail := false
+	for _, e := range events {
+		if e.Type == event.Text && e.Text == "tail emitted" {
+			foundTail = true
+		}
+	}
+	if !foundTail {
+		t.Fatalf("pending text not flushed at EOF: %+v", events)
 	}
 }
 
