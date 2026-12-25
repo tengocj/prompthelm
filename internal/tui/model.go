@@ -51,6 +51,8 @@ const (
 	ModePalette    Mode = "palette"
 	ModeConnect    Mode = "connect"
 	ModeTrust      Mode = "trust"
+	ModeSummary    Mode = "summary"
+	ModeSessions   Mode = "sessions"
 )
 
 // Options configures the TUI model.
@@ -99,14 +101,26 @@ type execDoneMsg struct {
 type modelsDoneMsg struct {
 	models []executor.Model
 	err    error
+	reqID  int
 }
 type agentsDoneMsg struct {
 	agents []executor.AgentInfo
 	err    error
+	reqID  int
 }
 type diffDoneMsg struct {
 	text string
 	err  error
+}
+type sessionsDoneMsg struct {
+	sessions []executor.SessionInfo
+	err      error
+	reqID    int
+}
+type sessionEvidenceMsg struct {
+	runID string
+	info  executor.SessionInfo
+	err   error
 }
 type tickMsg struct{ seq int }
 type clearStatusMsg struct{ seq int }
@@ -179,11 +193,13 @@ type Model struct {
 	prompt         string
 	approvalDirty  bool
 	approvalReason string
+	approvalHash   string
 	approvalScroll int
 	pendingResume  *state.Run
 	run            *state.Run // currently viewed run
 	activeRun      *state.Run // live run receiving events, may differ from viewed
 	runBase        git.Snapshot
+	stepBase       git.Snapshot
 	runEvCh        chan event.Event
 	cancelRun      context.CancelFunc
 	running        bool
@@ -211,14 +227,18 @@ type Model struct {
 	models         []executor.Model
 	modelsErr      string
 	modelsLoading  bool
+	modelsReq      int
 	modelFilter    string
 	modelIdx       int
 	modelFavOnly   bool
+	modelZones     []clickZone
 	agents         []executor.AgentInfo
 	agentsErr      string
 	agentsLoading  bool
+	agentsReq      int
 	agentFilterStr string
 	agentPickIdx   int
+	agentPickZones []clickZone
 	pickerReturn   Mode
 
 	// setup mode (hands-free auto-plan + auto-approve + execute)
@@ -267,6 +287,18 @@ type Model struct {
 
 	// trust
 	trustReturn Mode
+
+	// end summary / sessions
+	summaryReturn   Mode
+	sessions        []executor.SessionInfo
+	sessionsErr     string
+	sessionsLoading bool
+	sessionsReq     int
+	sessionIdx      int
+	sessionsReturn  Mode
+	sessionInfo     *executor.SessionInfo
+	sessionErr      string
+	lastClickZone   string
 }
 
 // New constructs the TUI model, loading settings and observing the workspace.
@@ -558,10 +590,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.maybeFinalizeRun()
 
 	case modelsDoneMsg:
+		// Request-ID guard: stale discovery responses from an older refresh
+		// must not overwrite a newer list or clear an active loading state.
+		if msg.reqID != 0 && msg.reqID != m.modelsReq {
+			return m, nil
+		}
 		m.modelsLoading = false
 		if msg.err != nil {
 			m.modelsErr = msg.err.Error()
-			m.models = nil
+			if len(m.models) == 0 {
+				m.models = nil
+			}
 		} else {
 			m.modelsErr = ""
 			m.models = msg.models
@@ -570,10 +609,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case agentsDoneMsg:
+		if msg.reqID != 0 && msg.reqID != m.agentsReq {
+			return m, nil
+		}
 		m.agentsLoading = false
 		if msg.err != nil {
 			m.agentsErr = msg.err.Error()
-			m.agents = nil
+			if len(m.agents) == 0 {
+				m.agents = nil
+			}
 		} else {
 			m.agentsErr = ""
 			m.agents = msg.agents
@@ -593,8 +637,49 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.diffScroll = 0
 		m.mode = ModeDiff
 		return m, nil
+
+	case sessionsDoneMsg:
+		if msg.reqID != 0 && msg.reqID != m.sessionsReq {
+			return m, nil
+		}
+		m.sessionsLoading = false
+		if msg.err != nil {
+			m.sessionsErr = msg.err.Error()
+		} else {
+			m.sessionsErr = ""
+			m.sessions = msg.sessions
+			m.sessionIdx = 0
+		}
+		return m, nil
+
+	case sessionEvidenceMsg:
+		m.sessionErr = ""
+		if msg.err != nil {
+			m.sessionErr = redact.SanitizeLine(msg.err.Error())
+			return m, nil
+		}
+		info := msg.info
+		m.sessionInfo = &info
+		run := m.run
+		if run == nil || run.ID != msg.runID {
+			if loaded, err := m.svc.Store.LoadRun(msg.runID); err == nil {
+				run = loaded
+			}
+		}
+		if run != nil && run.ID == msg.runID {
+			applySessionEvidence(run, info)
+			if m.run != nil && m.run.ID == run.ID {
+				m.saveRunQuiet()
+			} else {
+				_ = m.svc.SaveRun(run, nil)
+			}
+		}
+		return m, nil
 	}
 
+	if mm, ok := msg.(tea.MouseMsg); ok {
+		return m.handleMouse(mm)
+	}
 	if km, ok := msg.(tea.KeyMsg); ok {
 		return m.handleKey(km)
 	}
@@ -733,6 +818,10 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.updatePalette(msg)
 	case ModeTrust:
 		return m.updateTrust(msg)
+	case ModeSummary:
+		return m.updateSummary(msg)
+	case ModeSessions:
+		return m.updateSessions(msg)
 	}
 	return m, nil
 }
@@ -804,6 +893,10 @@ func (m *Model) modeLabel() string {
 		return "connect"
 	case ModeTrust:
 		return "trust repository"
+	case ModeSummary:
+		return "run summary"
+	case ModeSessions:
+		return "OpenCode sessions"
 	}
 	return string(m.mode)
 }
@@ -996,6 +1089,10 @@ func (m *Model) View() string {
 		return m.viewPalette()
 	case ModeTrust:
 		return m.viewTrust()
+	case ModeSummary:
+		return m.viewSummary()
+	case ModeSessions:
+		return m.viewSessions()
 	}
 	return ""
 }
@@ -1335,6 +1432,9 @@ var paletteItems = []paletteItem{
 	{"runs", "/runs", "Browse saved runs and resume safely"},
 	{"diff", "/diff", "Observed Git working diff"},
 	{"settings", "/settings", "Edit all settings (global or repository)"},
+	{"hands-free", "/hands-free", "Toggle setup mode (auto-plan, auto-approve, execute) for this session"},
+	{"summary", "/summary", "End-of-run summary, evidence, and action menu"},
+	{"sessions", "/sessions", "Discover workspace-scoped OpenCode sessions and usage"},
 	{"trust", "/trust", "Trust or untrust this repository's settings"},
 	{"stop", "/stop", "Cancel the active planning or execution"},
 	{"resume", "/resume", "Open runs and resume a session without replay"},
@@ -1534,10 +1634,13 @@ func (m *Model) viewHelp() string {
 		}
 	}
 	body = append(body, m.st.Heading.Render("Flow"))
-	add("  compose → clarify → brief → approve → run → review")
-	add("  Planning is read-only in a clean isolated directory with only selected context.")
-	add("  Execution requires approval of the exact prompt, destination model, and working dir.")
-	add("  Any change invalidates approval and asks you to reconfirm.")
+	add("  compose → clarify → brief → approve → run → summary")
+	add("  Planning: read-only isolated dir with only selected context.")
+	add("  Approval binds prompt/model/agent/dir/permissions/Git policy.")
+	add("  Any material change re-binds; hash shown on approval.")
+	add("  Hands-free setup is opt-in (h or /hands-free): auto-plan,")
+	add("  logs assumptions, auto-approves, runs.")
+	add("  Git policy: off observe-only; end after run; step per boundary.")
 	body = append(body, "")
 	body = append(body, m.st.Heading.Render("Slash commands (type at home composer)"))
 	for _, it := range paletteItems {
@@ -1561,11 +1664,15 @@ func (m *Model) viewHelp() string {
 	}
 	add("  ctrl+k" + paletteKey + " command palette · " + m.svc.Settings.Keys.Help + " help (at Home when composer is empty)")
 	add("  ctrl+c cancels active planning/run, or quits outside a run")
-	add("  brief: ↑↓ field · e edit · a approve · r revise · d diff · c copy · s save · p payload")
-	add("  approval: enter approve · m model · g agent · w dir · b brief · p payload · ↑↓/pg scroll")
-	add("  run: tab focus · ↑↓ select/scroll · enter drill · f filter · / search · x failure")
-	add("       d git diff · r runs · p payload · ctrl+c cancel · esc back")
+	add("  brief: ↑↓ field · e edit · a approve · h hands-free · r revise · d diff · c copy · s save · p payload")
+	add("  approval: enter approve · h hands-free · m model · g agent · w dir · b brief · p payload · ↑↓/pg scroll")
+	add("  run: tab focus · ↑↓ select/scroll · enter drill · ←→/h/l fold agents · f filter · / search · x failure")
+	add("       s summary · d git diff · r runs · p payload · ctrl+c cancel · esc back")
+	add("  summary: enter/v run · d diff · r runs · n home · c copy · esc back")
+	add("  sessions: ↑↓ select · enter attach evidence to current run · r refresh · esc back")
 	add("  lists: type to filter · ↑↓/pgup/pgdn/home/end move · enter select · esc back")
+	add("  mouse: click selects · double-click opens/chooses · star toggles favorite · wheel scrolls")
+	add("  onboarding: m model · s settings · h hands-free · l login · r probe · t trust")
 	add("  help: ↑↓/pgup/pgdn/home/end scroll · esc close")
 	body = append(body, "")
 	body = append(body, m.st.Heading.Render("Status symbols (always paired with text)"))
@@ -1575,8 +1682,10 @@ func (m *Model) viewHelp() string {
 	body = append(body, "")
 	body = append(body, m.st.Heading.Render("Evidence"))
 	add("  Test results are labelled reported unless run by Git/PromptHelm.")
-	add("  Commits and working-tree changes are Git-verified observations.")
-	add("  Usage/cost show unknown when the provider supplies none.")
+	add("  Commits and working-tree changes are Git-verified observations; step commits carry their step.")
+	add("  Usage/cost show unknown when the provider supplies none; step usage and scoped session totals are separate.")
+	add("  /sessions discovers workspace-scoped OpenCode sessions; attaching one records session evidence apart from streamed usage.")
+	add("  Summaries separate Completed (observed) from Remaining / unresolved and persist with the run.")
 	add("  No telemetry is sent; transcripts are opt-in.")
 	var wrapped []string
 	for _, l := range body {

@@ -229,7 +229,7 @@ func TestPTYGuidedDemoFlowMultipleSizes(t *testing.T) {
 			s.send("a")
 			s.waitFor("Approve execution", 5*time.Second)
 			approval := s.output()
-			for _, want := range []string{"Destination model", "enter approve & run", "esc brief"} {
+			for _, want := range []string{"Destination model", "Setup mode", "approval", "enter approve & run", "esc brief"} {
 				if !strings.Contains(approval, want) {
 					t.Fatalf("approval frame missing %q at %dx%d:\n%s", want, size.cols, size.rows, s.tail(2000))
 				}
@@ -242,6 +242,20 @@ func TestPTYGuidedDemoFlowMultipleSizes(t *testing.T) {
 					t.Fatalf("run frame missing %q at %dx%d:\n%s", want, size.cols, size.rows, s.tail(2000))
 				}
 			}
+			// End-of-run summary opens from the run view and distinguishes
+			// observed completion from remaining/unresolved evidence.
+			from := len(s.output())
+			s.send("s")
+			s.waitForSince("Run summary", from, 4*time.Second)
+			summary := s.output()[from:]
+			for _, want := range []string{"Completed (observed)", "Remaining / unresolved"} {
+				if !strings.Contains(summary, want) {
+					t.Fatalf("summary frame missing %q at %dx%d:\n%s", want, size.cols, size.rows, s.tail(2000))
+				}
+			}
+			from = len(s.output())
+			s.send("\r")
+			s.waitForSince("TIMELINE", from, 3*time.Second)
 			s.send("\x03")
 			code := s.waitExit(4 * time.Second)
 			if code != 0 {
@@ -324,6 +338,15 @@ func TestPTYDocumentedLaunchFlags(t *testing.T) {
 			out := s.output()
 			if !strings.Contains(out, "\x1b[?1049h") || !strings.Contains(out, "\x1b[?1049l") || !strings.Contains(out, "\x1b[?25h") {
 				t.Fatalf("terminal restore sequences missing for %v; tail:\n%s", tc.args, s.tail(1200))
+			}
+			noColor := false
+			for _, a := range tc.args {
+				if a == "--no-color" {
+					noColor = true
+				}
+			}
+			if noColor && (strings.Contains(out, "\x1b[38;") || strings.Contains(out, "\x1b[48;")) {
+				t.Fatalf("--no-color output contained color SGR sequences for %v; tail:\n%s", tc.args, s.tail(1200))
 			}
 		})
 	}

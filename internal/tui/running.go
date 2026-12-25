@@ -133,6 +133,11 @@ func (m *Model) agentRows() []*state.Agent {
 		if a == nil {
 			continue
 		}
+		// Hidden descendants of a collapsed node stay out of the rendered
+		// row list and selection order.
+		if m.agentHiddenByCollapse(a) {
+			continue
+		}
 		if a.Role == "background" {
 			bg = append(bg, a)
 			continue
@@ -148,6 +153,34 @@ func (m *Model) agentRows() []*state.Agent {
 	out = append(out, bg...)
 	out = append(out, inactive...)
 	return out
+}
+
+func (m *Model) agentHiddenByCollapse(a *state.Agent) bool {
+	if a == nil || len(m.agentCollapsed) == 0 || m.run == nil {
+		return false
+	}
+	seen := map[string]bool{}
+	cur := a
+	for cur != nil && cur.ParentID != "" && !seen[cur.ID] {
+		seen[cur.ID] = true
+		if m.agentCollapsed[cur.ParentID] {
+			return true
+		}
+		cur = m.run.Agents[cur.ParentID]
+	}
+	return false
+}
+
+func (m *Model) hasAgentChildren(id string) bool {
+	if m.run == nil || id == "" {
+		return false
+	}
+	for _, a := range m.run.Agents {
+		if a != nil && a.ParentID == id {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Model) selectAgentByIndex(idx int) {
@@ -292,6 +325,29 @@ func (m *Model) updateRunning(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.runIdx = 0
 	case "p":
 		return m.executeCommandFrom("preview", ModeRunning)
+	case "s":
+		if m.isActiveRun(m.run) {
+			return m, m.setStatus("Run still active — summary is available when it finishes")
+		}
+		if m.run != nil {
+			if m.run.Summary == nil {
+				m.run.Summary = m.run.BuildSummary(m.now())
+			}
+			m.summaryReturn = ModeRunning
+			m.mode = ModeSummary
+		}
+	case "left", "h":
+		if m.selAgent != "" && m.hasAgentChildren(m.selAgent) {
+			if !m.agentCollapsed[m.selAgent] {
+				m.toggleAgentCollapsed(m.selAgent)
+				return m, m.setStatus("Agent subtree collapsed")
+			}
+		}
+	case "right", "l":
+		if m.selAgent != "" && m.agentCollapsed[m.selAgent] {
+			m.toggleAgentCollapsed(m.selAgent)
+			return m, m.setStatus("Agent subtree expanded")
+		}
 	}
 	return m, nil
 }
@@ -527,6 +583,9 @@ func (m *Model) agentRowLine(a *state.Agent, selected bool, width, depth int) st
 	}
 	rest := label + " " + strings.Join(parts, " · ")
 	indent := m.agentIndent(depth)
+	if m.agentCollapsed[a.ID] {
+		indent += "▾ "
+	}
 	plain := indent + arrow + g + " " + rest
 	if selected {
 		return m.st.Selected.Render(clipPlain(plain, width))
@@ -582,6 +641,11 @@ func (m *Model) inlineSection(heading string, items []string, width int) []strin
 }
 
 func (m *Model) agentSectionLines(width int) []string {
+	m.agentZones = nil
+	return m.agentSectionLinesAt(width, 2)
+}
+
+func (m *Model) agentSectionLinesAt(width, baseY int) []string {
 	if m.run == nil {
 		return []string{m.st.Muted.Render("No run loaded.")}
 	}
@@ -604,6 +668,16 @@ func (m *Model) agentSectionLines(width int) []string {
 	renderAgent := func(a *state.Agent) string {
 		return m.agentRowLine(a, m.selAgent == a.ID, width, depths[a.ID])
 	}
+	rowIdx := 0
+	appendAgentRow := func(a *state.Agent) {
+		rowY := baseY + len(out)
+		out = append(out, renderAgent(a))
+		if m.hasAgentChildren(a.ID) {
+			m.agentZones = append(m.agentZones, clickZone{Y0: rowY, Y1: rowY, X0: 0, X1: 5, Kind: "agent-toggle", ID: a.ID, Index: rowIdx})
+		}
+		m.agentZones = append(m.agentZones, clickZone{Y0: rowY, Y1: rowY, X0: 0, X1: max(4, width), Kind: "agent", ID: a.ID, Index: rowIdx})
+		rowIdx++
+	}
 
 	var active, bg, inactive []*state.Agent
 	for _, a := range rows {
@@ -623,7 +697,7 @@ func (m *Model) agentSectionLines(width int) []string {
 		}
 		out = append(out, clipANSI(m.st.Heading.Render(heading), width))
 		for _, a := range active {
-			out = append(out, renderAgent(a))
+			appendAgentRow(a)
 		}
 	} else {
 		heading := "Active agents · none live or waiting"
@@ -638,6 +712,11 @@ func (m *Model) agentSectionLines(width int) []string {
 			items = append(items, renderAgent(a))
 		}
 		out = append(out, m.inlineSection("Background jobs (separate from active agents)", items, width)...)
+		for _, a := range bg {
+			rowY := baseY + len(out) - 1
+			m.agentZones = append(m.agentZones, clickZone{Y0: rowY, Y1: rowY, X0: 0, X1: max(4, width), Kind: "agent", ID: a.ID, Index: rowIdx})
+			rowIdx++
+		}
 	}
 	if len(m.run.ApprovalWaits) > 0 {
 		items := make([]string, 0, len(m.run.ApprovalWaits))
@@ -669,7 +748,7 @@ func (m *Model) agentSectionLines(width int) []string {
 	if len(inactive) > 0 {
 		out = append(out, clipANSI(m.st.Heading.Render("Inactive agents"), width))
 		for _, a := range inactive {
-			out = append(out, renderAgent(a))
+			appendAgentRow(a)
 		}
 	}
 	return out
@@ -690,31 +769,34 @@ func (m *Model) evidenceLines(width int) []string {
 	var out []string
 	active := len(run.ActiveAgents())
 	out = append(out, clipANSI(m.st.Heading.Render("Evidence")+" "+m.st.Muted.Render(fmt.Sprintf("· Active agents: %d · background: %d · inactive: %d", active, len(run.BackgroundJobs()), len(run.InactiveAgents()))), width))
-	// Usage (only when supplied).
+	// Usage (only when supplied). Streamed step usage is shown separately from
+	// scoped session totals so the same tokens are never counted twice.
+	// In the full-width stacked view keep usage on one clipped line so reported
+	// test evidence remains visible at 80x24; in narrow split columns wrap it.
+	lineOrWrap := func(text string, style func(...string) string) {
+		if width >= 72 {
+			out = append(out, clipANSI(style(clipPlain(text, width)), width))
+			return
+		}
+		for _, l := range wrapPlain(text, width) {
+			out = append(out, clipANSI(style(l), width))
+		}
+	}
 	if run.Usage.Known() {
-		parts := []string{}
-		if run.Usage.InputTokens != nil {
-			parts = append(parts, fmt.Sprintf("in %d", *run.Usage.InputTokens))
-		}
-		if run.Usage.OutputTokens != nil {
-			parts = append(parts, fmt.Sprintf("out %d", *run.Usage.OutputTokens))
-		}
-		if run.Usage.ReasoningTokens != nil {
-			parts = append(parts, fmt.Sprintf("reasoning %d", *run.Usage.ReasoningTokens))
-		}
-		if t := run.Usage.TokenTotal(); t != nil {
-			parts = append(parts, fmt.Sprintf("total %d", *t))
-		}
-		if run.Usage.CostUSD != nil {
-			parts = append(parts, fmt.Sprintf("$%.4f", *run.Usage.CostUSD))
-		}
-		src := redact.SanitizeLine(run.Usage.Source)
-		if src == "" {
-			src = "supplied"
-		}
-		out = append(out, clipANSI(m.st.Text.Render("Usage: "+strings.Join(parts, " · ")+" · source "+src), width))
+		lineOrWrap("Usage: "+strings.Join(usageBreakdown(run.Usage), " · ")+" · source "+orDash(redact.SanitizeLine(run.Usage.Source)), m.st.Text.Render)
 	} else {
 		out = append(out, clipANSI(m.st.Muted.Render("Usage: tokens unknown · cost unknown (provider supplied none)"), width))
+	}
+	if run.SessionUsage != nil && run.SessionUsage.Known() {
+		src := redact.SanitizeLine(run.SessionSource)
+		if src == "" {
+			src = "session"
+		}
+		lineOrWrap("Session (scoped): "+strings.Join(usageBreakdown(*run.SessionUsage), " · ")+" · source "+src+" · separate from streamed usage", m.st.Subtle.Render)
+	} else if m.sessionErr != "" {
+		for _, l := range wrapPlain("Session fetch: "+redact.SanitizeLine(m.sessionErr), width) {
+			out = append(out, clipANSI(m.st.Warning.Render(l), width))
+		}
 	}
 	// Tests (reported, never claimed Git-verified).
 	if len(run.Tests) == 0 {
@@ -788,7 +870,37 @@ func (m *Model) evidenceLines(width int) []string {
 	if run.ResumeOf != "" {
 		out = append(out, clipANSI(m.st.Subtle.Render("Resume of "+redact.SanitizeLine(run.ResumeOf)+" · session "+orDash(redact.SanitizeLine(run.SessionID))), width))
 	}
+	// Observed completions and remaining work stay explicitly separated.
+	for _, l := range agentsCompletedRemaining(run, width) {
+		out = append(out, clipANSI(m.st.Muted.Render(l), width))
+	}
 	return out
+}
+
+func usageBreakdown(u event.Usage) []string {
+	var parts []string
+	if u.InputTokens != nil {
+		parts = append(parts, fmt.Sprintf("in %d", *u.InputTokens))
+	}
+	if u.OutputTokens != nil {
+		parts = append(parts, fmt.Sprintf("out %d", *u.OutputTokens))
+	}
+	if u.ReasoningTokens != nil {
+		parts = append(parts, fmt.Sprintf("reasoning %d", *u.ReasoningTokens))
+	}
+	if u.CacheReadTokens != nil {
+		parts = append(parts, fmt.Sprintf("cache read %d", *u.CacheReadTokens))
+	}
+	if u.CacheWriteTokens != nil {
+		parts = append(parts, fmt.Sprintf("cache write %d", *u.CacheWriteTokens))
+	}
+	if t := u.TokenTotal(); t != nil {
+		parts = append(parts, fmt.Sprintf("total %d", *t))
+	}
+	if u.CostUSD != nil {
+		parts = append(parts, fmt.Sprintf("$%.4f", *u.CostUSD))
+	}
+	return parts
 }
 
 func orDash(s string) string {
@@ -890,10 +1002,9 @@ func (m *Model) timelineHeaderLinesWithNote(width int, note string) []string {
 	if m.activityFocus == 1 {
 		marker = "▸ "
 	}
-	meta := "· " + redact.SanitizeLine(who) + " · filter=" + redact.SanitizeLine(m.eventFilter) + redact.SanitizeLine(query) + " · " + fmt.Sprintf("%d event(s)", len(events))
+	meta := redact.SanitizeLine(who) + " · filter=" + redact.SanitizeLine(m.eventFilter) + redact.SanitizeLine(query) + " · " + fmt.Sprintf("%d event(s)", len(events))
 	if note != "" {
-		meta = "· " + m.st.Accent.Render(note) + " " + m.st.Muted.Render(meta)
-		out := []string{clipANSI(m.st.Heading.Render(marker+"TIMELINE")+" "+m.st.Muted.Render("")+meta, width)}
+		out := []string{clipANSI(m.st.Heading.Render(marker+"TIMELINE")+" "+m.st.Accent.Render(note)+m.st.Muted.Render(" · "+meta), width)}
 		return out
 	}
 	out := []string{
@@ -1002,11 +1113,11 @@ func (m *Model) viewRunning() string {
 	if mh < 3 {
 		mh = 3
 	}
-	hints := "tab focus · ↑↓ select/scroll · enter drill · f filter · / search · x failure · d diff · r runs · esc"
+	hints := "tab focus · ↑↓ select/scroll · enter drill · ←→ fold · f filter · / search · x failure · s summary · d diff · r runs · esc"
 	if active {
-		hints = "ctrl+c cancel · r runs · p payload · tab focus · ↑↓ select/scroll · enter drill · f filter · / search · x failure · d diff · esc detach"
+		hints = "ctrl+c cancel · r runs · p payload · tab focus · ↑↓ select/scroll · enter drill · ←→ fold · f filter · / search · x failure · d diff · esc detach"
 	} else if m.running {
-		hints = "active " + redact.SanitizeLine(m.activeRun.ID) + " · ctrl+c cancels · r runs · p payload · ↑↓ scroll · f filter · / search · x failure · d diff · esc"
+		hints = "active " + redact.SanitizeLine(m.activeRun.ID) + " · ctrl+c cancels · r runs · p payload · ↑↓ scroll · ←→ fold · f filter · / search · x failure · s summary · d diff · esc"
 	}
 
 	w := m.w
@@ -1016,7 +1127,7 @@ func (m *Model) viewRunning() string {
 		if rightW < 30 {
 			rightW = 30
 		}
-		left := m.leftPaneLines(run, leftW)
+		left := m.leftPaneLines(run, leftW, 2+len(headerBlock))
 		right := m.rightPaneLines(run, rightW, mh)
 		body := make([]string, 0, len(headerBlock)+mh)
 		for _, l := range headerBlock {
@@ -1038,7 +1149,8 @@ func (m *Model) viewRunning() string {
 
 	// Narrow layout: summary block then timeline window.
 	body := append([]string{}, headerBlock...)
-	top := m.agentSectionLines(w)
+	m.agentZones = nil
+	top := m.agentSectionLinesAt(w, 2+len(headerBlock))
 	top = append(top, m.evidenceLines(w)...)
 	budget := m.bodyHeight() - len(headerBlock)
 	if budget < 3 {
@@ -1062,11 +1174,11 @@ func (m *Model) viewRunning() string {
 		top = append([]string(nil), top[start:start+maxTop]...)
 		switch {
 		case start > 0 && moreBelow > 0:
-			summaryNote = fmt.Sprintf("↑ pgup · ↓ %d summary — pgdown", moreBelow)
+			summaryNote = fmt.Sprintf("↑ pgup · ↓%d pgdown", moreBelow)
 		case moreBelow > 0:
-			summaryNote = fmt.Sprintf("↓ %d summary — pgdown", moreBelow)
+			summaryNote = fmt.Sprintf("↓%d pgdown", moreBelow)
 		case start > 0:
-			summaryNote = "↑ pgup summary"
+			summaryNote = "↑ pgup"
 		}
 	}
 	body = append(body, top...)
@@ -1147,13 +1259,14 @@ func (m *Model) eventLinesNarrow(events []event.Event, width int) []string {
 	return out
 }
 
-func (m *Model) leftPaneLines(run *state.Run, width int) []string {
+func (m *Model) leftPaneLines(run *state.Run, width, baseY int) []string {
 	heading := "AGENTS · observed"
 	if m.activityFocus == 0 {
 		heading = "▸ " + heading
 	}
 	lines := []string{clipANSI(m.st.Heading.Render(heading), width)}
-	lines = append(lines, m.agentSectionLines(width)...)
+	m.agentZones = nil
+	lines = append(lines, m.agentSectionLinesAt(width, baseY+1)...)
 	lines = append(lines, "")
 	lines = append(lines, m.evidenceLines(width)...)
 	return lines
@@ -1449,9 +1562,11 @@ func (m *Model) openModelPicker(returnMod Mode) {
 	if m.pickerReturn == "" {
 		m.pickerReturn = ModeHome
 	}
-	m.modelFilter = ""
-	m.modelIdx = 0
-	m.modelFavOnly = false
+	// The search text persists across refreshes and picker reopenings so a
+	// discovered model list can be narrowed once and kept while working.
+	if m.modelIdx >= len(m.filteredModels()) {
+		m.modelIdx = max(0, len(m.filteredModels())-1)
+	}
 	m.modelsErr = ""
 	m.modelsLoading = len(m.models) == 0
 	m.mode = ModeModels
@@ -1459,11 +1574,13 @@ func (m *Model) openModelPicker(returnMod Mode) {
 }
 
 func (m *Model) discoverModelsCmd() tea.Cmd {
+	m.modelsReq++
+	reqID := m.modelsReq
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		models, err := executor.DiscoverModels(ctx)
-		return modelsDoneMsg{models: models, err: err}
+		return modelsDoneMsg{models: models, err: err, reqID: reqID}
 	}
 }
 
@@ -1512,48 +1629,14 @@ func (m *Model) updateModels(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.modelIdx = len(list) - 1
 		}
 	case "enter":
-		if len(list) == 0 {
-			return m, nil
-		}
-		if m.modelIdx >= len(list) {
-			m.modelIdx = len(list) - 1
-		}
-		chosen := list[m.modelIdx]
-		if m.pickerReturn == ModeSettings {
-			if err := m.applySetting("executor_model", chosen.ID); err != nil {
-				return m, m.setError(err.Error())
-			}
-			m.mode = ModeSettings
-			return m, m.setStatus("Destination model: " + chosen.ID)
-		}
-		if err := m.applyGlobalSetting("executor_model", chosen.ID); err != nil {
-			return m, m.setError("save model: " + err.Error())
-		}
-		m.model = chosen.ID
-		if m.run != nil {
-			m.run.ExecutorModel = chosen.ID
-			m.run.Provider = chosen.Provider
-		}
-		if m.pickerReturn == ModeApproval {
-			m.invalidateApproval("destination model changed")
-		}
-		m.mode = m.pickerReturn
-		return m, m.setStatus("Destination model: " + chosen.ID)
+		return m.chooseModel(list)
 	case "ctrl+f":
 		if len(list) > 0 {
 			if m.modelIdx >= len(list) {
 				m.modelIdx = len(list) - 1
 			}
-			id := list[m.modelIdx].ID
-			g := m.svc.Global
-			added := g.ToggleFavorite(id)
-			if err := m.svc.SaveGlobal(g); err != nil {
+			if err := m.toggleModelFavorite(list[m.modelIdx].ID); err != nil {
 				return m, m.setError("save favorite: " + err.Error())
-			}
-			if added {
-				m.status = "★ Favorite added: " + id
-			} else {
-				m.status = "Favorite removed: " + id
 			}
 		}
 	case "ctrl+t":
@@ -1589,6 +1672,54 @@ func (m *Model) updateModels(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *Model) chooseModel(list []executor.Model) (tea.Model, tea.Cmd) {
+	if len(list) == 0 {
+		return m, nil
+	}
+	if m.modelIdx < 0 {
+		m.modelIdx = 0
+	}
+	if m.modelIdx >= len(list) {
+		m.modelIdx = len(list) - 1
+	}
+	chosen := list[m.modelIdx]
+	if m.pickerReturn == ModeSettings {
+		if err := m.applySetting("executor_model", chosen.ID); err != nil {
+			return m, m.setError(err.Error())
+		}
+		m.mode = ModeSettings
+		return m, m.setStatus("Destination model: " + chosen.ID)
+	}
+	if err := m.applyGlobalSetting("executor_model", chosen.ID); err != nil {
+		return m, m.setError("save model: " + err.Error())
+	}
+	m.model = chosen.ID
+	if m.run != nil {
+		m.run.ExecutorModel = chosen.ID
+		m.run.Provider = chosen.Provider
+	}
+	if m.pickerReturn == ModeApproval {
+		m.invalidateApproval("destination model changed")
+	}
+	m.mode = m.pickerReturn
+	return m, m.setStatus("Destination model: " + chosen.ID)
+}
+
+func (m *Model) toggleModelFavorite(id string) error {
+	g := m.svc.Global
+	added := g.ToggleFavorite(id)
+	if err := m.svc.SaveGlobal(g); err != nil {
+		return err
+	}
+	m.svc.Global = g
+	if added {
+		m.status = "★ Favorite added: " + id
+	} else {
+		m.status = "Favorite removed: " + id
+	}
+	return nil
+}
+
 func (m *Model) viewModels() string {
 	body := []string{m.st.Title.Render("Choose the destination OpenCode model")}
 	if m.modelFilter == "" {
@@ -1602,8 +1733,12 @@ func (m *Model) viewModels() string {
 		meta += " · refreshing…"
 	}
 	body = append(body, m.st.Muted.Render(clipPlain(meta, max(10, m.w-2))))
+	if m.modelsErr != "" && len(m.models) > 0 {
+		body = append(body, clipANSI(m.st.Warning.Render("▲ refresh failed: "+clipPlain(redact.SanitizeLine(m.modelsErr), max(10, m.w-22)))+m.st.Muted.Render(" · ctrl+r retry"), max(10, m.w)))
+	}
 	body = append(body, "")
 	list := m.filteredModels()
+	m.modelZones = nil
 	switch {
 	case m.modelsLoading && len(m.models) == 0:
 		body = append(body, m.st.Muted.Render("Discovering models via `opencode models`…"))
@@ -1618,41 +1753,44 @@ func (m *Model) viewModels() string {
 			body = append(body, m.st.Muted.Render("No models match this search/filter."))
 		}
 	default:
+		if m.modelIdx < 0 {
+			m.modelIdx = 0
+		}
+		if m.modelIdx >= len(list) {
+			m.modelIdx = len(list) - 1
+		}
 		avail := m.bodyHeight() - len(body)
 		if avail < 1 {
 			avail = 1
 		}
+		start := 0
 		if m.modelIdx >= avail {
-			start := m.modelIdx - avail + 1
-			list = list[start:]
+			start = m.modelIdx - avail + 1
 		}
-		for i, mo := range list {
-			if i >= avail {
-				break
-			}
-			idx := i
-			if m.modelIdx >= avail {
-				idx = i + (m.modelIdx - avail + 1)
-			}
+		for i := start; i < len(list) && i < start+avail; i++ {
+			mo := list[i]
 			star := " "
 			if m.svc.Settings.IsFavorite(mo.ID) {
 				star = "★"
 			}
 			sel := "  "
-			if idx == m.modelIdx {
+			if i == m.modelIdx {
 				sel = "▸ "
 			}
+			rowY := 2 + len(body)
 			idLabel := clipPlain(mo.ID, max(10, m.w-16))
-			row := fmt.Sprintf("%s%s %s  %s", sel, star, idLabel, m.st.Subtle.Render("["+mo.Provider+"]"))
-			if idx == m.modelIdx {
-				body = append(body, m.st.Selected.Render(clipPlain(sel+star+" "+mo.ID, max(10, m.w-14)))+" "+m.st.Subtle.Render("["+mo.Provider+"]"))
+			if i == m.modelIdx {
+				body = append(body, m.st.Selected.Render(clipPlain(sel+star+" "+idLabel, max(10, m.w-14)))+" "+m.st.Subtle.Render("["+mo.Provider+"]"))
 			} else {
-				body = append(body, m.st.Text.Render(clipPlain(sel+star+" "+mo.ID, max(10, m.w-14)))+" "+m.st.Subtle.Render("["+mo.Provider+"]"))
+				body = append(body, m.st.Text.Render(clipPlain(sel+star+" "+idLabel, max(10, m.w-14)))+" "+m.st.Subtle.Render("["+mo.Provider+"]"))
 			}
-			_ = row
+			m.modelZones = append(m.modelZones,
+				clickZone{Y0: rowY, Y1: rowY, X0: 2, X1: 2, Kind: "model-star", Index: i, ID: mo.ID},
+				clickZone{Y0: rowY, Y1: rowY, X0: 0, X1: max(4, m.w), Kind: "model", Index: i},
+			)
 		}
 	}
-	hints := "filter · ↑↓ select · enter choose · ctrl+r refresh · ctrl+f ★ · ctrl+t fav · esc back"
+	hints := "filter · ↑↓ select · enter choose · ctrl+r refresh · ctrl+f ★ · ctrl+t fav · ctrl+u clear · esc back"
 	return m.frame(body, hints)
 }
 
@@ -1661,8 +1799,10 @@ func (m *Model) openAgentPicker(returnMod Mode) {
 	if m.pickerReturn == "" {
 		m.pickerReturn = ModeHome
 	}
-	m.agentFilterStr = ""
-	m.agentPickIdx = 0
+	rows := m.agentPickRows()
+	if m.agentPickIdx >= len(rows) {
+		m.agentPickIdx = max(0, len(rows)-1)
+	}
 	m.agentsErr = ""
 	m.agentsLoading = len(m.agents) == 0
 	m.mode = ModeAgents
@@ -1670,11 +1810,13 @@ func (m *Model) openAgentPicker(returnMod Mode) {
 }
 
 func (m *Model) discoverAgentsCmd() tea.Cmd {
+	m.agentsReq++
+	reqID := m.agentsReq
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		agents, err := executor.DiscoverAgents(ctx)
-		return agentsDoneMsg{agents: agents, err: err}
+		return agentsDoneMsg{agents: agents, err: err, reqID: reqID}
 	}
 }
 
@@ -1727,37 +1869,7 @@ func (m *Model) updateAgents(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.agentPickIdx = len(rows) - 1
 		}
 	case "enter":
-		if len(rows) == 0 {
-			return m, nil
-		}
-		if m.agentPickIdx >= len(rows) {
-			m.agentPickIdx = len(rows) - 1
-		}
-		chosen := rows[m.agentPickIdx]
-		if m.pickerReturn == ModeSettings {
-			if err := m.applySetting("executor_agent", chosen.ID); err != nil {
-				return m, m.setError(err.Error())
-			}
-			m.mode = ModeSettings
-			label := chosen.ID
-			if label == "" {
-				label = "(default agent)"
-			}
-			return m, m.setStatus("Executor agent: " + label)
-		}
-		if err := m.applyGlobalSetting("executor_agent", chosen.ID); err != nil {
-			return m, m.setError("save agent: " + err.Error())
-		}
-		m.agent = chosen.ID
-		if m.pickerReturn == ModeApproval {
-			m.invalidateApproval("executor agent changed")
-		}
-		m.mode = m.pickerReturn
-		label := chosen.ID
-		if label == "" {
-			label = "(default agent)"
-		}
-		return m, m.setStatus("Executor agent: " + label)
+		return m.chooseAgent(rows)
 	case "ctrl+r":
 		m.agentsLoading = true
 		m.agentsErr = ""
@@ -1786,6 +1898,39 @@ func (m *Model) updateAgents(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *Model) chooseAgent(rows []agentPickRow) (tea.Model, tea.Cmd) {
+	if len(rows) == 0 {
+		return m, nil
+	}
+	if m.agentPickIdx < 0 {
+		m.agentPickIdx = 0
+	}
+	if m.agentPickIdx >= len(rows) {
+		m.agentPickIdx = len(rows) - 1
+	}
+	chosen := rows[m.agentPickIdx]
+	label := chosen.ID
+	if label == "" {
+		label = "(default agent)"
+	}
+	if m.pickerReturn == ModeSettings {
+		if err := m.applySetting("executor_agent", chosen.ID); err != nil {
+			return m, m.setError(err.Error())
+		}
+		m.mode = ModeSettings
+		return m, m.setStatus("Executor agent: " + label)
+	}
+	if err := m.applyGlobalSetting("executor_agent", chosen.ID); err != nil {
+		return m, m.setError("save agent: " + err.Error())
+	}
+	m.agent = chosen.ID
+	if m.pickerReturn == ModeApproval {
+		m.invalidateApproval("executor agent changed")
+	}
+	m.mode = m.pickerReturn
+	return m, m.setStatus("Executor agent: " + label)
+}
+
 func (m *Model) viewAgents() string {
 	body := []string{m.st.Title.Render("Choose the OpenCode agent")}
 	if m.agentFilterStr == "" {
@@ -1793,9 +1938,17 @@ func (m *Model) viewAgents() string {
 	} else {
 		body = append(body, m.st.Accent.Render("⌕ ")+m.st.Text.Render(m.agentFilterStr))
 	}
-	body = append(body, m.st.Muted.Render(fmt.Sprintf("%d discovered · current %s", len(m.agents), orDash(m.agent))))
+	meta := fmt.Sprintf("%d discovered · current %s", len(m.agents), orDash(m.agent))
+	if m.agentsLoading {
+		meta += " · refreshing…"
+	}
+	body = append(body, m.st.Muted.Render(meta))
+	if m.agentsErr != "" && len(m.agents) > 0 {
+		body = append(body, clipANSI(m.st.Warning.Render("▲ refresh failed: "+clipPlain(redact.SanitizeLine(m.agentsErr), max(10, m.w-22)))+m.st.Muted.Render(" · ctrl+r retry"), max(10, m.w)))
+	}
 	body = append(body, "")
 	rows := m.agentPickRows()
+	m.agentPickZones = nil
 	switch {
 	case m.agentsLoading && len(m.agents) == 0:
 		body = append(body, m.st.Muted.Render("Discovering agents via `opencode debug agents`…"))
@@ -1808,6 +1961,12 @@ func (m *Model) viewAgents() string {
 		avail := m.bodyHeight() - len(body)
 		if avail < 1 {
 			avail = 1
+		}
+		if m.agentPickIdx < 0 {
+			m.agentPickIdx = 0
+		}
+		if m.agentPickIdx >= len(rows) {
+			m.agentPickIdx = len(rows) - 1
 		}
 		start := 0
 		if m.agentPickIdx >= avail {
@@ -1823,6 +1982,7 @@ func (m *Model) viewAgents() string {
 			if r.ID != "" && r.ID != r.Name {
 				name += " (" + r.ID + ")"
 			}
+			rowY := 2 + len(body)
 			line := clipPlain(sel+name, max(10, m.w-16))
 			meta := r.Description
 			if r.Mode != "" {
@@ -1833,9 +1993,10 @@ func (m *Model) viewAgents() string {
 			} else {
 				body = append(body, m.st.Text.Render(line)+" "+m.st.Subtle.Render(clipPlain(meta, max(4, m.w-strWidth(line)-2))))
 			}
+			m.agentPickZones = append(m.agentPickZones, clickZone{Y0: rowY, Y1: rowY, X0: 0, X1: max(4, m.w), Kind: "agent-pick", Index: i})
 		}
 	}
-	hints := "filter · ↑↓ select · enter choose · ctrl+r refresh · esc back"
+	hints := "filter · ↑↓ select · enter choose · ctrl+r refresh · ctrl+u clear · esc back"
 	return m.frame(body, hints)
 }
 

@@ -136,6 +136,7 @@ func (m *Model) startTask(task string) {
 	m.fieldIdx = 0
 	m.approvalDirty = false
 	m.approvalReason = ""
+	m.approvalHash = ""
 	m.pendingResume = nil
 	m.plannerUsage = nil
 	m.planEvents = nil
@@ -1165,6 +1166,10 @@ func (m *Model) enterApproval() {
 	m.approvalScroll = 0
 	m.mode = ModeApproval
 	m.errMsg = ""
+	if m.approvalHash != "" && m.approvalHash != m.approvalFingerprint() && !m.approvalDirty {
+		m.invalidateApproval("configuration changed since review")
+	}
+	m.approvalHash = m.approvalFingerprint()
 	if m.run != nil && m.pendingResume == nil && m.brief != nil {
 		rb := m.brief.Clone()
 		m.run.Brief = &rb
@@ -1249,7 +1254,12 @@ func (m *Model) approvalMeta() []string {
 	out = append(out, m.metaWrapped("Agent              ", agent, "")...)
 	out = append(out, m.metaWrapped("Working directory  ", m.workspace, "")...)
 	out = append(out, m.metaWrapped("Permissions        ", permNote, "")...)
-	out = append(out, m.metaWrapped("Auto-commit        ", onOff(m.svc.Settings.AutoCommit), " (off by default; commits only changed paths after a completed run)")...)
+	out = append(out, m.metaWrapped("Auto-commit        ", onOff(m.svc.Settings.AutoCommit), " (off by default; commits only changed paths after a completed run · policy "+gitPolicyLabel(m.svc.Settings)+")")...)
+	setupNote := m.handsFreeSummary()
+	if m.approvalHash != "" {
+		setupNote += " · approval " + m.shortApprovalHash(m.approvalHash)
+	}
+	out = append(out, m.metaWrapped("Setup mode         ", setupNote, " (opt-in auto-plan/approve/run; hash binds config)")...)
 	out = append(out, m.metaWrapped("Planner            ", m.planner, fmt.Sprintf(" · context %d file(s)", len(m.selected)))...)
 	if m.approvalDirty {
 		reason := m.approvalReason
@@ -1284,8 +1294,21 @@ func (m *Model) updateApproval(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if !m.isDemoExecution() && m.model == "" {
 			return m, m.setError("Choose a destination model first — press m")
 		}
+		// Rebind the exact fingerprint the operator approved; startRun
+		// persists it with the run.
+		if m.approvalHash == "" || m.approvalHash != m.approvalFingerprint() {
+			m.approvalDirty = false
+			m.approvalReason = ""
+			m.approvalHash = m.approvalFingerprint()
+		}
 		m.tickSeq++
 		return m, m.startRun(m.tickSeq)
+	case "h":
+		msg := m.toggleHandsFree()
+		m.approvalHash = m.approvalFingerprint()
+		m.approvalDirty = false
+		m.approvalReason = ""
+		return m, m.setStatus(msg)
 	case "m":
 		m.openModelPicker(ModeApproval)
 		return m, m.discoverModelsCmd()
@@ -1337,7 +1360,7 @@ func (m *Model) viewApproval() string {
 		// a line that would be clipped away.
 		win[len(win)-1] = m.st.Subtle.Render(clipPlain("↓ more below — pgdown to scroll", max(8, m.w)))
 	}
-	hints := "enter approve & run · ↑↓/pgup/pgdn scroll · m model · g agent · w working dir · b brief · p payload · ? help · esc brief"
+	hints := "enter approve & run · h hands-free · ↑↓/pgup/pgdn scroll · m model · g agent · w working dir · b brief · p payload · ? help · esc brief"
 	return m.frame(win, hints)
 }
 
@@ -1482,7 +1505,13 @@ func (m *Model) startRun(tickSeq int) tea.Cmd {
 	run.AgentName = m.agent
 	run.Permissions = m.svc.Settings.Permissions
 	run.Concurrency = m.svc.Settings.Concurrency
-	run.AutoCommit = m.svc.Settings.AutoCommit && !demo
+	run.GitPolicy = gitPolicyLabel(m.svc.Settings)
+	run.AutoCommit = run.GitPolicy != settings.GitPolicyOff && !demo
+	run.HandsFree = m.handsFreeEnabled()
+	run.ApprovalHash = m.approvalHash
+	if run.ApprovalHash == "" {
+		run.ApprovalHash = m.approvalFingerprint()
+	}
 	run.Demo = demo
 	run.Task = m.task
 	run.PromptHash = event.Hash(run.Prompt)
@@ -1491,8 +1520,10 @@ func (m *Model) startRun(tickSeq int) tea.Cmd {
 	run.Status = state.StatusRunning
 	run.UpdatedAt = now
 	m.runBase = git.Snapshot{}
+	m.stepBase = git.Snapshot{}
 	if !demo {
 		m.runBase = git.Observe(context.Background(), run.Workspace)
+		m.stepBase = m.runBase
 		run.BaseHead = m.runBase.Head
 		run.Branch = m.runBase.Branch
 		run.Preexisting = m.runBase.Paths()
@@ -1598,11 +1629,50 @@ func (m *Model) ingestEvent(run *state.Run, e event.Event) {
 		m.status = "▲ Permission auto-rejected by non-interactive OpenCode — enable permissions=auto in /settings to allow tools"
 		m.errMsg = ""
 	}
+	if e.Type == event.StepCompleted && !run.Demo {
+		if step := completedStepFor(run, e); step != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			m.stepBase = m.svc.FinalizeStep(ctx, run, step, m.stepBase)
+			cancel()
+		}
+	}
 	important := e.Type == event.AgentStarted || e.Type == event.AgentCompleted || e.Type == event.Error ||
 		e.Type == event.Retry || e.Type == event.PermissionAsked || e.Type == event.StepStarted || e.Type == event.StepCompleted
 	if important || run.EventsTotal%8 == 0 {
 		m.saveRunQuiet()
 	}
+}
+
+// completedStepFor resolves the step boundary just closed by a StepCompleted
+// event, preferring an explicit numeric index when the provider supplies one.
+func completedStepFor(run *state.Run, e event.Event) *state.StepBoundary {
+	if run == nil || len(run.Steps) == 0 {
+		return nil
+	}
+	idx := 0
+	if e.Data != nil {
+		switch v := e.Data["index"].(type) {
+		case int:
+			idx = v
+		case int64:
+			idx = int(v)
+		case float64:
+			idx = int(v)
+		}
+	}
+	if idx > 0 {
+		for i := len(run.Steps) - 1; i >= 0; i-- {
+			if run.Steps[i].Index == idx && run.Steps[i].Status == "completed" {
+				return &run.Steps[i]
+			}
+		}
+	}
+	for i := len(run.Steps) - 1; i >= 0; i-- {
+		if run.Steps[i].Status == "completed" {
+			return &run.Steps[i]
+		}
+	}
+	return nil
 }
 
 func (m *Model) maybeFinalizeRun() tea.Cmd {
@@ -1625,6 +1695,8 @@ func (m *Model) maybeFinalizeRun() tea.Cmd {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	m.svc.FinalizeRunFrom(ctx, run, res, m.runBase)
+	// Persist an evidence-honest end-of-run summary and action menu source.
+	run.Summary = run.BuildSummary(m.now())
 	// Persist transcript only when opted in.
 	var transcript []byte
 	if m.svc.Settings.Privacy.Transcripts {
@@ -1652,7 +1724,11 @@ func (m *Model) maybeFinalizeRun() tea.Cmd {
 	if run.PermissionDenied && run.Status == state.StatusCompleted {
 		msg += " · ▲ permission requests were auto-rejected"
 	}
-	return m.setStatus(msg)
+	setStatus := m.setStatus(msg)
+	if sessCmd := m.sessionEvidenceCmd(run); sessCmd != nil {
+		return tea.Batch(setStatus, sessCmd)
+	}
+	return setStatus
 }
 
 // ---- Slash command execution ----
@@ -1751,6 +1827,26 @@ func (m *Model) executeCommandFrom(id string, ret Mode) (tea.Model, tea.Cmd) {
 		}
 	case "hands-free", "handsfree", "setup":
 		return m, m.setStatus(m.toggleHandsFree())
+	case "summary":
+		if m.run == nil {
+			return m, m.setError("No run yet — submit a task first")
+		}
+		if m.run.Summary == nil {
+			m.run.Summary = m.run.BuildSummary(m.now())
+		}
+		m.summaryReturn = ret
+		m.mode = ModeSummary
+	case "sessions":
+		m.sessionsReturn = ret
+		m.sessionsLoading = true
+		m.sessionsErr = ""
+		m.sessionIdx = 0
+		m.mode = ModeSessions
+		dir := m.workspace
+		if m.run != nil && m.run.Workspace != "" {
+			dir = m.run.Workspace
+		}
+		return m, m.discoverSessionsCmd(dir)
 	case "settings":
 		m.openSettings(ret)
 	case "trust":
