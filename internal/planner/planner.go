@@ -4,6 +4,10 @@ package planner
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/prompthelm/prompthelm/internal/brief"
@@ -34,7 +38,10 @@ type Request struct {
 	Model         string
 	Revision      bool
 	PreviousBrief *brief.Brief
-	OnEvent       func(event.Event)
+	// GitPolicy is the effective runtime Git policy PromptHelm enforces
+	// (off, end, or step). Generated prose must not conflict with it.
+	GitPolicy string
+	OnEvent   func(event.Event)
 }
 
 // Response is the parsed planner output plus observed metadata.
@@ -89,3 +96,23 @@ type PlanFunc func(ctx context.Context, req Request) (Response, error)
 
 // DemoName is the offline planner identifier.
 const DemoName = "demo"
+
+// validateIsolatedDir ensures a subprocess planner runs inside the clean,
+// existing directory prepared by PromptHelm rather than the user's workspace.
+func validateIsolatedDir(dir string) error {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return fmt.Errorf("planner isolated directory is empty — refusing to run in the workspace")
+	}
+	if !filepath.IsAbs(dir) {
+		return fmt.Errorf("planner isolated directory %q is not absolute — refusing to run in the workspace", dir)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("planner isolated directory %q is not accessible: %w", dir, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("planner isolated directory %q is not a directory", dir)
+	}
+	return nil
+}

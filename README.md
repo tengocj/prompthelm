@@ -159,8 +159,8 @@ Once a planner is selected, the Home composer opens. The normal flow is:
 3. **Answer clarifying questions** if the planner asks any. `enter` sends the
    answer; `esc` cancels and restores your task to the composer.
 4. **Review the brief.** It contains title, objective, scope, out-of-scope,
-   constraints, ordered steps, acceptance criteria, tests, commit policy, and
-   assumptions. You can edit a field (`e` or `enter`), ask the planner to
+   constraints, ordered steps, acceptance criteria, tests, commit policy,
+   assumptions, risks/mitigations, and final-report expectations. You can edit a field (`e` or `enter`), ask the planner to
    revise it (`r`), view the diff (`d`), copy it (`c`), save it (`s`), or view
    the exact payload (`p`). `esc` cancels planning and restores the task.
 5. **Approve** with `a`. The approval screen shows the exact prompt, destination
@@ -305,9 +305,11 @@ PromptHelm itself has no server and sends no telemetry. Data only goes to the
 tools you configure:
 
 - **Planner (Codex CLI or Claude Code):** your task, conversation turns,
-  previous brief when revising, and the selected context files are sent to the
-  planner CLI. PromptHelm copies only selected context files into a clean
-  temporary directory and runs the planner there in read-only mode. The planner
+  previous brief when revising, effective Git policy, and the selected context
+  files are sent to the planner CLI. The payload delimits task, transcript, and
+  previous brief as untrusted data. PromptHelm copies only selected context
+  files into a clean temporary directory and runs the planner there in
+  read-only/tool-restricted mode. The planner
   provider receives whatever the planner CLI sends according to its own
   configuration.
 - **OpenCode and its provider:** when you approve and run, the exact approved
@@ -415,7 +417,9 @@ points:
 - Clarification questions are answered automatically for up to three rounds
   with explicit logged assumptions (visible in the transcript and as
   `hands-free` events in the run journal). If the planner still has questions
-  after three rounds, the normal question screen appears.
+  after three rounds, PromptHelm requests a brief one last time and synthesizes
+  a scoped fallback brief from the task, context, and assumptions rather than
+  blocking on a question screen.
 - The brief is opened automatically in approval; pressing `enter` or letting
   hands-free continue starts the run once approval is bound.
 - The approval hash is still computed and persisted on the run with

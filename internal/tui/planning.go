@@ -270,6 +270,7 @@ func (m *Model) startPlanning(revision bool, taskForRequest string) tea.Cmd {
 		IsolatedDir: dir,
 		Context:     files,
 		Revision:    revision,
+		GitPolicy:   gitPolicyLabel(m.svc.Settings),
 	}
 	if !m.isDemoPlanner() {
 		req.Model = m.plannerModel
@@ -306,6 +307,45 @@ func (m *Model) startPlanning(revision bool, taskForRequest string) tea.Cmd {
 	return tea.Batch(m.waitPlanEvent(ch, id), planCmd, m.tickCmd(seq))
 }
 
+func (m *Model) handsFreeFallbackBrief() brief.Brief {
+	task := strings.TrimSpace(m.task)
+	if task == "" {
+		task = "Complete the requested task"
+	}
+	title := task
+	if r := []rune(title); len(r) > 52 {
+		title = string(r[:51]) + "…"
+	}
+	paths := m.selectedContextPaths()
+	b := brief.Brief{
+		Title:     title,
+		Objective: task,
+		Steps: []string{
+			"Inspect the workspace files and existing tests relevant to the objective.",
+			"Implement the smallest coherent change satisfying the objective.",
+			"Add or update focused tests and run validation.",
+		},
+		AcceptanceCriteria: []string{"The objective is implemented and verified by reported tests."},
+		Tests:              []string{"Run the repository's documented test command."},
+		CommitPolicy:       brief.CommitPolicyText(gitPolicyLabel(m.svc.Settings)),
+		Assumptions: append([]string{
+			"Hands-free mode resolved clarifying questions with safe defaults after repeated rounds.",
+		}, m.autoAnswers...),
+		Risks: []string{"Risk: ambiguous requirements were resolved by assumption; verify against the task."},
+		FinalReport: []string{
+			"Summarize changed files and behavior.",
+			"Report tests actually run and their results.",
+		},
+	}
+	if len(paths) > 0 {
+		b.Scope = []string{"Selected context: " + strings.Join(paths, ", ")}
+	} else {
+		b.Assumptions = append(b.Assumptions, "No context files were selected; inspect the repository before editing.")
+	}
+	b.Normalize()
+	return b
+}
+
 func (m *Model) handlePlanDone(msg planDoneMsg) tea.Cmd {
 	if msg.err != nil {
 		if msg.revision && m.brief != nil {
@@ -321,15 +361,17 @@ func (m *Model) handlePlanDone(msg planDoneMsg) tea.Cmd {
 		m.plannerUsage = resp.Usage
 	}
 	reply := resp.Reply
-	switch reply.Kind {
-	case "questions":
-		m.questions = reply.Questions
-		m.questionsMsg = redact.Clean(reply.Message)
-		m.transcript = append(m.transcript, planner.Turn{Role: "planner", Text: strings.Join(reply.Questions, "\n")})
-		if m.handsFreeEnabled() && m.handsFreeRounds < 3 {
-			// Hands-free setup resolves clarifications with explicit assumptions
-			// instead of blocking. Assumptions stay visible in the transcript and
-			// are carried into the brief by the planner's follow-up turn.
+	if reply.Kind == "questions" && m.handsFreeEnabled() {
+		// Hands-free resolves necessary clarifications with explicit
+		// assumptions. After three rounds it explicitly asks for a brief and,
+		// if the planner still asks, synthesizes a scoped brief so the flow
+		// never blocks on manual input.
+		questionsText := strings.Join(reply.Questions, "\n")
+		m.transcript = append(m.transcript, planner.Turn{Role: "planner", Text: questionsText})
+		switch {
+		case m.handsFreeRounds < 3:
+			m.questions = reply.Questions
+			m.questionsMsg = redact.Clean(reply.Message)
 			m.handsFreeRounds++
 			assumption := m.handsFreeAssumption(reply.Questions)
 			m.autoAnswers = append(m.autoAnswers, assumption)
@@ -343,7 +385,27 @@ func (m *Model) handlePlanDone(msg planDoneMsg) tea.Cmd {
 			m.mode = ModeThinking
 			m.planElapsed = m.now()
 			return m.startPlanning(false, m.task)
+		case m.handsFreeRounds == 3:
+			m.handsFreeRounds++
+			assumption := m.handsFreeAssumption(reply.Questions)
+			m.autoAnswers = append(m.autoAnswers, assumption)
+			m.transcript = append(m.transcript, planner.Turn{Role: "user", Text: "No more questions — return the brief now using safe defaults and these assumptions: " + assumption})
+			m.mode = ModeThinking
+			m.planElapsed = m.now()
+			return m.startPlanning(false, m.task)
+		default:
+			m.autoAnswers = append(m.autoAnswers, m.handsFreeAssumption(reply.Questions))
+			fb := m.handsFreeFallbackBrief()
+			reply.Kind = "brief"
+			reply.Brief = &fb
+			reply.Message = "Hands-free fallback brief after repeated clarifications."
 		}
+	}
+	switch reply.Kind {
+	case "questions":
+		m.questions = reply.Questions
+		m.questionsMsg = redact.Clean(reply.Message)
+		m.transcript = append(m.transcript, planner.Turn{Role: "planner", Text: strings.Join(reply.Questions, "\n")})
 		m.answer.Reset()
 		m.layoutComposers()
 		m.answer.Focus(true)
@@ -365,6 +427,9 @@ func (m *Model) handlePlanDone(msg planDoneMsg) tea.Cmd {
 		}
 		b := reply.Brief.Clone()
 		b.Normalize()
+		// Align generated prose with the runtime Git policy PromptHelm
+		// enforces; the executor must not create conflicting commits.
+		b.CommitPolicy = brief.CommitPolicyText(gitPolicyLabel(m.svc.Settings))
 		m.plannerBrief = &b
 		work := b.Clone()
 		m.brief = &work
@@ -398,6 +463,9 @@ func (m *Model) handlePlanDone(msg planDoneMsg) tea.Cmd {
 				m.enterApproval()
 				m.tickSeq++
 				return tea.Batch(m.setStatus("Hands-free setup — brief auto-approved; running"), m.startRun(m.tickSeq))
+			}
+			if err := cp.Validate(); err == nil && !m.isDemoExecution() && m.model == "" {
+				return m.setError("Hands-free setup needs a destination model — press m to choose one, then approve")
 			}
 		}
 		return m.setStatus(fmt.Sprintf("Brief ready (v%d) — review, edit, or approve", m.briefVersion))
@@ -1060,6 +1128,14 @@ func (m *Model) computePreview() (string, error) {
 		Transcript:  append([]planner.Turn(nil), m.transcript...),
 		IsolatedDir: "(clean isolated planner directory)",
 		Context:     files,
+		GitPolicy:   gitPolicyLabel(m.svc.Settings),
+	}
+	if m.brief != nil {
+		// With a brief loaded, the next planner turn is a revision; include
+		// the marshalled previous brief so the preview matches the request.
+		req.Revision = true
+		prev := m.brief.Clone()
+		req.PreviousBrief = &prev
 	}
 	if !m.isDemoPlanner() {
 		req.Model = m.plannerModel

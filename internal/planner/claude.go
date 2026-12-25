@@ -89,6 +89,9 @@ func (c *Claude) Plan(ctx context.Context, req Request) (Response, error) {
 	if err := ctx.Err(); err != nil {
 		return Response{}, fmt.Errorf("planning cancelled: %w", err)
 	}
+	if err := validateIsolatedDir(req.IsolatedDir); err != nil {
+		return Response{}, err
+	}
 
 	args, mode, err := claudeArgs(caps, req)
 	if err != nil {
@@ -199,23 +202,21 @@ func claudeArgs(caps Capabilities, req Request) ([]string, string, error) {
 	}
 
 	permission := caps.HasFlag("--permission-mode")
-	toolsFlag := ""
-	switch {
-	case caps.HasFlag("--tools"):
-		toolsFlag = "--tools"
-	case caps.HasFlag("--allowedTools"):
-		toolsFlag = "--allowedTools"
-	case caps.HasFlag("--allowed-tools"):
-		toolsFlag = "--allowed-tools"
+	// --tools actually restricts the available tool set; --allowedTools only
+	// pre-approves tools and would leave Bash/Edit available in read-only
+	// planning. Require --tools so planning cannot mutate the workspace.
+	if !caps.HasFlag("--tools") {
+		return nil, "", fmt.Errorf("claude CLI does not advertise --tools; refusing to run without read-only tool restrictions (--permission-mode/--allowedTools alone are not enough). Upgrade Claude Code (%s)", ClaudeSetup)
 	}
-	if !permission && toolsFlag == "" {
-		return nil, "", fmt.Errorf("claude CLI does not advertise --permission-mode or --tools/--allowedTools; refusing to run without read-only tool restrictions. Upgrade Claude Code (%s)", ClaudeSetup)
+	if caps.HasFlag("--restricted") {
+		args = append(args, "--restricted")
 	}
 	if permission {
 		args = append(args, "--permission-mode", "plan")
 	}
-	if toolsFlag != "" {
-		args = append(args, toolsFlag, "Read,Glob,Grep")
+	args = append(args, "--tools", "Read,Glob,Grep")
+	if caps.HasFlag("--permission-prompts") {
+		args = append(args, "--permission-prompts", "none")
 	}
 	if caps.HasFlag("--no-session-persistence") {
 		args = append(args, "--no-session-persistence")

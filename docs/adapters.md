@@ -17,13 +17,19 @@ Contract:
 - **Only one planner is required.** `demo` is always available and needs no CLI,
   account, or network.
 - **Plan** receives the task, transcript, exact payload (`BuildPrompt`), optional
-  model, optional previous brief (revision), isolated directory, and selected
-  context. Adapters run in read-only/tool-restricted mode with the isolated
-  directory as working directory. The planner never sees the working tree unless
-  selected files were copied into the isolated directory.
+  model, optional previous brief (revision), effective runtime Git policy,
+  isolated directory, and selected context. The payload delimits task,
+  transcript, and previous brief as untrusted data and requires an actionable
+  brief (objective, ordered steps, testable acceptance criteria, commit policy,
+  risks, and final report guidance). Adapters run in read-only/tool-restricted
+  mode with the isolated directory as working directory; an empty, relative, or
+  missing isolated directory is rejected. The planner never sees the working
+  tree unless selected files were copied into the isolated directory.
 - **Responses** are parsed tolerantly as JSON envelopes (`kind: questions` or
-  `brief`) from fenced/prose output. Invalid/empty briefs are rejected and
-  surfaced; generated text is treated as data.
+  `brief`) from fenced/prose output. Questions are deduplicated and capped at
+  three; briefs missing an objective, steps, or acceptance criteria are rejected
+  and surfaced. Generated text is treated as data, and PromptHelm independently
+  enforces the selected Git policy regardless of planner prose.
 - **Capability drift** is handled by probing help output and failing with an
   actionable error (or choosing documented supported flags), never by silently
   enabling write tools.
@@ -31,13 +37,17 @@ Contract:
 Adapters:
 
 - **Codex CLI** (`codex`) — `codex exec --json --sandbox read-only ...` in a clean
-  isolated dir; existing `codex login` auth reused; interactive login via
-  `codex login` only on explicit request.
-- **Claude Code** (`claude`) — `claude -p --permission-mode plan ...` with
-  read-only tool restriction where supported; existing auth reused; interactive
-  login via `claude auth login` only on explicit request.
+  isolated dir, adding `--ignore-user-config` when advertised; existing
+  `codex login` auth reused; interactive login via `codex login` only on
+  explicit request.
+- **Claude Code** (`claude`) — `claude -p` with `--tools Read,Glob,Grep` (required;
+  `--allowedTools` alone does not restrict write tools), plus `--permission-mode
+  plan`, `--restricted`, and `--permission-prompts none` when advertised;
+  existing auth reused; interactive login via `claude auth login` only on
+  explicit request.
 - **Demo** (`demo`) — built-in deterministic offline planner: two clarifying
-  questions, brief generation, and revision support. No CLI/network.
+  questions, context-aware brief generation, and revision support. No
+  CLI/network.
 
 Fixtures and contract tests live in `internal/planner/testdata` and
 `internal/planner/*_test.go`.

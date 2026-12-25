@@ -328,7 +328,7 @@ func TestCodexPlanQuestionsThenBrief(t *testing.T) {
 		t.Errorf("Duration = %v, want > 0", resp.Duration)
 	}
 
-	wantArgs := []string{"exec", "--json", "--color", "never", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check", "-C", isolated, "-"}
+	wantArgs := []string{"exec", "--json", "--color", "never", "--sandbox", "read-only", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check", "-C", isolated, "-"}
 	gotArgs := readArgLines(t, argsFile)
 	if strings.Join(gotArgs, "\n") != strings.Join(wantArgs, "\n") {
 		t.Errorf("args =\n%q\nwant\n%q", gotArgs, wantArgs)
@@ -407,7 +407,7 @@ func TestCodexPlanQuestionsThenBrief(t *testing.T) {
 		t.Errorf("usage = %+v", resp.Usage)
 	}
 
-	wantArgs = []string{"exec", "--json", "--color", "never", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check", "-C", isolated, "-m", "gpt-5-codex", "-"}
+	wantArgs = []string{"exec", "--json", "--color", "never", "--sandbox", "read-only", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check", "-C", isolated, "-m", "gpt-5-codex", "-"}
 	gotArgs = readArgLines(t, argsFile)
 	if strings.Join(gotArgs, "\n") != strings.Join(wantArgs, "\n") {
 		t.Errorf("args =\n%q\nwant\n%q", gotArgs, wantArgs)

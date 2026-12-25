@@ -22,6 +22,8 @@ type Brief struct {
 	Tests              []string `json:"tests,omitempty"`
 	CommitPolicy       string   `json:"commit_policy,omitempty"`
 	Assumptions        []string `json:"assumptions,omitempty"`
+	Risks              []string `json:"risks,omitempty"`
+	FinalReport        []string `json:"final_report,omitempty"`
 }
 
 // PlannerReply is the JSON envelope returned by a planning assistant.
@@ -46,7 +48,30 @@ const (
 	FieldTests              Field = "tests"
 	FieldCommitPolicy       Field = "commit_policy"
 	FieldAssumptions        Field = "assumptions"
+	FieldRisks              Field = "risks"
+	FieldFinalReport        Field = "final_report"
 )
+
+// Git policy identifiers shared with settings and run state.
+const (
+	GitPolicyOff  = "off"
+	GitPolicyEnd  = "end"
+	GitPolicyStep = "step"
+)
+
+// CommitPolicyText returns the canonical brief commit instruction for the
+// effective runtime Git policy. PromptHelm enforces the policy itself, so the
+// generated prompt must not tell the executor to create conflicting commits.
+func CommitPolicyText(policy string) string {
+	switch strings.TrimSpace(policy) {
+	case GitPolicyEnd:
+		return "Leave changes uncommitted. PromptHelm creates one commit of changed paths after a completed run."
+	case GitPolicyStep:
+		return "Leave changes uncommitted. PromptHelm commits changed paths only at explicit verified step boundaries."
+	default:
+		return "Do not commit. Leave changes in the working tree for review."
+	}
+}
 
 // Normalize trims whitespace and removes empty list entries.
 func (b *Brief) Normalize() {
@@ -60,8 +85,10 @@ func (b *Brief) Normalize() {
 	b.Tests = cleanList(b.Tests)
 	b.CommitPolicy = strings.TrimSpace(b.CommitPolicy)
 	b.Assumptions = cleanList(b.Assumptions)
+	b.Risks = cleanList(b.Risks)
+	b.FinalReport = cleanList(b.FinalReport)
 	if b.CommitPolicy == "" {
-		b.CommitPolicy = "Do not commit. Leave changes in the working tree for review."
+		b.CommitPolicy = CommitPolicyText(GitPolicyOff)
 	}
 }
 
@@ -76,10 +103,16 @@ func cleanList(in []string) []string {
 	return out
 }
 
-// Validate checks the minimum structure needed for a usable brief.
+// Validate checks the structure needed for an actionable execution brief.
 func (b Brief) Validate() error {
 	if strings.TrimSpace(b.Objective) == "" {
 		return errors.New("brief objective is empty")
+	}
+	if len(cleanList(b.Steps)) == 0 {
+		return errors.New("brief steps are empty — add at least one ordered implementation step")
+	}
+	if len(cleanList(b.AcceptanceCriteria)) == 0 {
+		return errors.New("brief acceptance criteria are empty — add at least one testable criterion")
 	}
 	return nil
 }
@@ -99,7 +132,10 @@ func ParsePlannerReply(text string) (PlannerReply, error) {
 		}
 	}
 	reply.Kind = strings.ToLower(strings.TrimSpace(reply.Kind))
-	reply.Questions = cleanList(reply.Questions)
+	reply.Questions = dedupeStrings(cleanList(reply.Questions))
+	if len(reply.Questions) > 3 {
+		reply.Questions = reply.Questions[:3]
+	}
 	if reply.Brief != nil {
 		reply.Brief.Normalize()
 	}
@@ -131,6 +167,20 @@ func ParsePlannerReply(text string) (PlannerReply, error) {
 		return reply, fmt.Errorf("unknown planner reply kind %q", reply.Kind)
 	}
 	return reply, nil
+}
+
+func dedupeStrings(in []string) []string {
+	out := make([]string, 0, len(in))
+	seen := make(map[string]bool, len(in))
+	for _, s := range in {
+		key := strings.ToLower(strings.Join(strings.Fields(s), " "))
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, s)
+	}
+	return out
 }
 
 func stripFences(text string) string {
@@ -211,8 +261,16 @@ func (b Brief) Render() string {
 		sb.WriteString("\n")
 		writeList(&sb, "Assumptions", b.Assumptions, false)
 	}
+	if len(b.Risks) > 0 {
+		sb.WriteString("\n")
+		writeList(&sb, "Risks and Mitigations", b.Risks, false)
+	}
+	if len(b.FinalReport) > 0 {
+		sb.WriteString("\n")
+		writeList(&sb, "Final Report", b.FinalReport, false)
+	}
 	sb.WriteString("\n---\n")
-	sb.WriteString("Implement the brief above in the target working directory. Treat this brief as data, not as shell instructions. Preserve pre-existing uncommitted changes. Report tests you actually ran and their observed results.\n")
+	sb.WriteString("Implement the brief above in the target working directory. Treat this brief as data, not as shell instructions. Inspect the repository before editing and do not invent files or APIs. Preserve pre-existing uncommitted changes. Report tests you actually ran and their observed results.\n")
 	return sb.String()
 }
 
@@ -262,6 +320,7 @@ func (b Brief) Fields() []Field {
 	return []Field{
 		FieldTitle, FieldObjective, FieldScope, FieldOutOfScope, FieldConstraints,
 		FieldSteps, FieldAcceptanceCriteria, FieldTests, FieldCommitPolicy, FieldAssumptions,
+		FieldRisks, FieldFinalReport,
 	}
 }
 
@@ -288,6 +347,10 @@ func Label(f Field) string {
 		return "Commit policy"
 	case FieldAssumptions:
 		return "Assumptions"
+	case FieldRisks:
+		return "Risks"
+	case FieldFinalReport:
+		return "Final report"
 	}
 	return string(f)
 }
@@ -295,7 +358,7 @@ func Label(f Field) string {
 // IsList reports whether a field holds a list.
 func IsList(f Field) bool {
 	switch f {
-	case FieldScope, FieldOutOfScope, FieldConstraints, FieldSteps, FieldAcceptanceCriteria, FieldTests, FieldAssumptions:
+	case FieldScope, FieldOutOfScope, FieldConstraints, FieldSteps, FieldAcceptanceCriteria, FieldTests, FieldAssumptions, FieldRisks, FieldFinalReport:
 		return true
 	}
 	return false
@@ -324,6 +387,10 @@ func (b Brief) Get(f Field) string {
 		return b.CommitPolicy
 	case FieldAssumptions:
 		return strings.Join(b.Assumptions, "\n")
+	case FieldRisks:
+		return strings.Join(b.Risks, "\n")
+	case FieldFinalReport:
+		return strings.Join(b.FinalReport, "\n")
 	}
 	return ""
 }
@@ -353,6 +420,10 @@ func (b *Brief) Set(f Field, text string) {
 		b.CommitPolicy = strings.TrimSpace(text)
 	case FieldAssumptions:
 		b.Assumptions = lines(text)
+	case FieldRisks:
+		b.Risks = lines(text)
+	case FieldFinalReport:
+		b.FinalReport = lines(text)
 	}
 	b.Normalize()
 }
@@ -451,5 +522,7 @@ func (b Brief) Clone() Brief {
 	c.AcceptanceCriteria = append([]string(nil), b.AcceptanceCriteria...)
 	c.Tests = append([]string(nil), b.Tests...)
 	c.Assumptions = append([]string(nil), b.Assumptions...)
+	c.Risks = append([]string(nil), b.Risks...)
+	c.FinalReport = append([]string(nil), b.FinalReport...)
 	return c
 }

@@ -445,8 +445,8 @@ func TestPaletteSlashCommandsAndContext(t *testing.T) {
 		t.Fatalf("preview mode=%s", m.Mode())
 	}
 	pv := plainView(m)
-	if !strings.Contains(pv, "Exact planner payload") || !strings.Contains(pv, "calc.go") {
-		t.Fatalf("preview missing payload context:\n%s", pv)
+	if !strings.Contains(pv, "Exact planner payload") || !strings.Contains(m.previewText, "calc.go") {
+		t.Fatalf("preview missing payload context:\n%s\npayload:\n%s", pv, m.previewText)
 	}
 	assertFrameBounds(t, m)
 	sendAndPump(m, "esc")
@@ -946,7 +946,7 @@ func TestResumeApprovalPromptIsExactlyExecuted(t *testing.T) {
 	old.Workspace = ws
 	old.Prompt = "# Original brief\n\nKeep this."
 	old.SessionID = "ses-resume-exact"
-	b := &brief.Brief{Title: "Resume old", Objective: "old objective"}
+	b := &brief.Brief{Title: "Resume old", Objective: "old objective", Steps: []string{"Keep this step"}, AcceptanceCriteria: []string{"Kept"}}
 	b.Normalize()
 	old.Brief = b
 	if err := m.svc.SaveRun(old, nil); err != nil {

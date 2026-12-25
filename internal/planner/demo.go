@@ -78,10 +78,8 @@ func (d *Demo) Plan(ctx context.Context, req Request) (Response, error) {
 		if change == "" {
 			change = "Refine wording and tighten acceptance criteria."
 		}
-		b.Constraints = append(b.Constraints, "Revision: "+redact.SanitizeLine(change))
-		if strings.Contains(strings.ToLower(change), "commit") {
-			b.CommitPolicy = "Commit once tests pass, using one focused commit."
-		}
+		change = redact.SanitizeLine(change)
+		demoApplyRevision(&b, change, req.GitPolicy)
 		b.Normalize()
 		reply = brief.PlannerReply{Kind: "brief", Brief: &b, Message: "Demo brief revised offline."}
 		rawPreview = "demo revision"
@@ -96,7 +94,13 @@ func (d *Demo) Plan(ctx context.Context, req Request) (Response, error) {
 		rawPreview = "demo questions"
 	} else {
 		answer := lastUserAnswer(req.Transcript)
-		b := demoBrief(baseTask, answer)
+		paths := make([]string, 0, len(req.Context))
+		for _, cf := range req.Context {
+			if p := strings.TrimSpace(cf.Path); p != "" {
+				paths = append(paths, p)
+			}
+		}
+		b := demoBrief(baseTask, answer, paths, req.GitPolicy)
 		reply = brief.PlannerReply{Kind: "brief", Brief: &b, Message: "Demo brief generated offline."}
 		rawPreview = "demo brief"
 	}
@@ -134,7 +138,38 @@ func lastUserAnswer(transcript []Turn) string {
 	return ""
 }
 
-func demoBrief(task, answer string) brief.Brief {
+func demoApplyRevision(b *brief.Brief, change, gitPolicy string) {
+	// Replace the previous demo revision note rather than accumulating
+	// boilerplate on each turn, keeping the revision visible and actionable.
+	const prefix = "Revision: "
+	for i := len(b.Constraints) - 1; i >= 0; i-- {
+		if strings.HasPrefix(b.Constraints[i], prefix) {
+			b.Constraints = append(b.Constraints[:i], b.Constraints[i+1:]...)
+		}
+	}
+	lower := strings.ToLower(change)
+	if strings.HasPrefix(lower, "objective:") || strings.HasPrefix(lower, "focus on ") || strings.HasPrefix(lower, "change to ") {
+		b.Objective = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(change, "Objective:"), "objective:"), "focus on "))
+	}
+	if strings.Contains(lower, "rename") || strings.Contains(lower, "instead") || strings.Contains(lower, "remove") || strings.Contains(lower, "without") || strings.Contains(lower, "don't") {
+		b.Constraints = append(b.Constraints, "Correction: "+change)
+	} else {
+		b.Constraints = append(b.Constraints, "Revision: "+change)
+	}
+	if strings.Contains(lower, "test") || strings.Contains(lower, "verify") || strings.Contains(lower, "acceptance") {
+		b.Tests = append(b.Tests, "Validate revision: "+change)
+		b.AcceptanceCriteria = append(b.AcceptanceCriteria, "The revision is satisfied and verified: "+change)
+	}
+	if strings.Contains(lower, "commit") {
+		b.CommitPolicy = brief.CommitPolicyText(gitPolicy)
+	}
+	if strings.TrimSpace(gitPolicy) == "" {
+		gitPolicy = brief.GitPolicyOff
+	}
+	b.CommitPolicy = brief.CommitPolicyText(gitPolicy)
+}
+
+func demoBrief(task, answer string, contextPaths []string, gitPolicy string) brief.Brief {
 	task = strings.TrimSpace(task)
 	if task == "" {
 		task = "Improve the calculator module"
@@ -159,7 +194,7 @@ func demoBrief(task, answer string) brief.Brief {
 			"Follow-up answer: " + redact.SanitizeLine(answer),
 		},
 		Steps: []string{
-			"Inspect the relevant files and existing tests.",
+			demoInspectStep(contextPaths),
 			"Implement the change described in the objective.",
 			"Add or update focused tests for the new behavior and edge cases.",
 			"Run the project's tests and review the diff.",
@@ -172,11 +207,32 @@ func demoBrief(task, answer string) brief.Brief {
 			"Run the project's documented unit test command.",
 			"Run the project's static checks or vet command if available.",
 		},
-		CommitPolicy: "Do not commit. Leave changes in the working tree for review.",
+		CommitPolicy: brief.CommitPolicyText(gitPolicy),
 		Assumptions: []string{
 			"The planner and executor are offline demo data; no real provider was called.",
 		},
+		Risks: []string{
+			"Risk: repository details outside the selected context are unknown. Mitigation: inspect the workspace before editing and report mismatches.",
+		},
+		FinalReport: []string{
+			"Summarize changed files and behavior.",
+			"Report tests actually run and their observed results.",
+			"List remaining issues, if any.",
+		},
+	}
+	if len(contextPaths) > 0 {
+		b.Scope = append([]string{"Selected context files: " + strings.Join(contextPaths, ", ")}, b.Scope...)
+		b.Constraints = append(b.Constraints, "Use only the selected context for repository facts; inspect the workspace before editing.")
+	} else {
+		b.Assumptions = append(b.Assumptions, "No context files were selected; repository layout and APIs are unverified until the executor inspects them.")
 	}
 	b.Normalize()
 	return b
+}
+
+func demoInspectStep(contextPaths []string) string {
+	if len(contextPaths) == 0 {
+		return "Inspect the relevant repository files and existing tests; note any assumptions."
+	}
+	return "Inspect these selected context files and related tests: " + strings.Join(contextPaths, ", ") + "."
 }

@@ -6,7 +6,7 @@ import (
 )
 
 func TestParsePlannerReplyFencedAndProse(t *testing.T) {
-	text := "Here is the plan:\n```json\n{\"kind\":\"brief\",\"brief\":{\"objective\":\"  Add tests  \",\"scope\":[\" a \", \"\"]}}\n```\nthanks"
+	text := "Here is the plan:\n```json\n{\"kind\":\"brief\",\"brief\":{\"objective\":\"  Add tests  \",\"scope\":[\" a \", \"\"],\"steps\":[\"Write test\"],\"acceptance_criteria\":[\"Test passes\"]}}\n```\nthanks"
 	r, err := ParsePlannerReply(text)
 	if err != nil {
 		t.Fatal(err)
@@ -85,5 +85,80 @@ func TestBriefRenderDiffAndSummary(t *testing.T) {
 	}
 	if Diff(nil, *b) == "" {
 		t.Fatal("expected initial diff")
+	}
+}
+
+func TestPlannerReplyCapsAndDedupesQuestions(t *testing.T) {
+	r, err := ParsePlannerReply(`{"kind":"questions","questions":["Why?","why?","  ","How?","When?","Which?","Who?"]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Questions) != 3 {
+		t.Fatalf("questions = %v, want capped at 3", r.Questions)
+	}
+	if r.Questions[0] != "Why?" || r.Questions[1] != "How?" || r.Questions[2] != "When?" {
+		t.Fatalf("questions = %v", r.Questions)
+	}
+}
+
+func TestBriefValidateRequiresActionableStructure(t *testing.T) {
+	cases := []struct {
+		name string
+		b    Brief
+		want string
+	}{
+		{"empty objective", Brief{Steps: []string{"s"}, AcceptanceCriteria: []string{"a"}}, "objective"},
+		{"empty steps", Brief{Objective: "o", AcceptanceCriteria: []string{"a"}}, "steps"},
+		{"empty acceptance", Brief{Objective: "o", Steps: []string{"s"}}, "acceptance"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.b.Validate()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Validate() = %v, want containing %q", err, tc.want)
+			}
+		})
+	}
+	if err := (Brief{Objective: "o", Steps: []string{"s"}, AcceptanceCriteria: []string{"a"}}).Validate(); err != nil {
+		t.Fatalf("valid brief rejected: %v", err)
+	}
+}
+
+func TestBriefRisksAndFinalReportRoundTrip(t *testing.T) {
+	in := Brief{
+		Title: "T", Objective: "O", Steps: []string{"S"}, AcceptanceCriteria: []string{"A"},
+		Risks: []string{"Risk: X"}, FinalReport: []string{"Report changes"},
+	}
+	in.Normalize()
+	if !strings.Contains(in.Render(), "## Risks and Mitigations") || !strings.Contains(in.Render(), "## Final Report") {
+		t.Fatalf("render missing new sections:\n%s", in.Render())
+	}
+	for _, f := range []Field{FieldRisks, FieldFinalReport} {
+		out := in.Clone()
+		out.Set(f, in.Get(f))
+		if out.Get(f) != in.Get(f) {
+			t.Errorf("field %s lost on round trip: %q vs %q", f, out.Get(f), in.Get(f))
+		}
+	}
+	found := false
+	for _, f := range in.Fields() {
+		if f == FieldRisks || f == FieldFinalReport {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("Fields() missing risks/final_report")
+	}
+}
+
+func TestCommitPolicyText(t *testing.T) {
+	if got := CommitPolicyText("off"); !strings.Contains(got, "Do not commit") {
+		t.Errorf("off policy = %q", got)
+	}
+	if got := CommitPolicyText("end"); !strings.Contains(got, "after a completed run") {
+		t.Errorf("end policy = %q", got)
+	}
+	if got := CommitPolicyText("step"); !strings.Contains(got, "verified step boundaries") {
+		t.Errorf("step policy = %q", got)
 	}
 }

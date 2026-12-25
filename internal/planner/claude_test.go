@@ -321,7 +321,7 @@ func TestClaudePlanQuestionsThenBrief(t *testing.T) {
 		t.Errorf("EventsSeen = %d, want >= 5", resp.EventsSeen)
 	}
 
-	wantArgs := []string{"-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "plan", "--tools", "Read,Glob,Grep", "--no-session-persistence"}
+	wantArgs := []string{"-p", "--output-format", "stream-json", "--verbose", "--restricted", "--permission-mode", "plan", "--tools", "Read,Glob,Grep", "--permission-prompts", "none", "--no-session-persistence"}
 	gotArgs := readArgLines(t, argsFile)
 	if strings.Join(gotArgs, "\n") != strings.Join(wantArgs, "\n") {
 		t.Errorf("args =\n%q\nwant\n%q", gotArgs, wantArgs)
@@ -393,7 +393,7 @@ func TestClaudePlanQuestionsThenBrief(t *testing.T) {
 		t.Errorf("Usage = %+v", resp.Usage)
 	}
 
-	wantArgs = []string{"-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "plan", "--tools", "Read,Glob,Grep", "--no-session-persistence", "--model", "claude-sonnet-4"}
+	wantArgs = []string{"-p", "--output-format", "stream-json", "--verbose", "--restricted", "--permission-mode", "plan", "--tools", "Read,Glob,Grep", "--permission-prompts", "none", "--no-session-persistence", "--model", "claude-sonnet-4"}
 	gotArgs = readArgLines(t, argsFile)
 	if strings.Join(gotArgs, "\n") != strings.Join(wantArgs, "\n") {
 		t.Errorf("args =\n%q\nwant\n%q", gotArgs, wantArgs)
@@ -475,7 +475,7 @@ func TestClaudeOutputFallbacks(t *testing.T) {
 }
 
 func TestClaudePlanDriftedHelp(t *testing.T) {
-	t.Run("uses allowedTools alias without permission-mode", func(t *testing.T) {
+	t.Run("drifted help without --tools fails safely", func(t *testing.T) {
 		bin, argsFile, _ := setupFakeClaude(t)
 		c := &Claude{Path: bin}
 		t.Setenv("CLAUDE_HELP_FIXTURE", testdataPath(t, "claude_help_drifted.txt"))
@@ -487,17 +487,16 @@ func TestClaudePlanDriftedHelp(t *testing.T) {
 		if !caps.HasFlag("--allowedTools") || !caps.HasFlag("--allowed-tools") {
 			t.Fatalf("drifted fixture missing allowedTools aliases: %+v", caps.Flags)
 		}
-		resp, err := c.Plan(context.Background(), sampleRequest(makeIsolatedDir(t), nil))
-		if err != nil {
-			t.Fatalf("Plan: %v", err)
+		_ = os.Remove(argsFile)
+		_, err := c.Plan(context.Background(), sampleRequest(makeIsolatedDir(t), nil))
+		if err == nil {
+			t.Fatal("expected safe failure without --tools")
 		}
-		if resp.Reply.Kind != "questions" {
-			t.Errorf("Reply = %+v", resp.Reply)
+		if !strings.Contains(err.Error(), "--tools") || !strings.Contains(err.Error(), "read-only") {
+			t.Errorf("error = %q", err)
 		}
-		want := []string{"-p", "--output-format", "stream-json", "--verbose", "--allowedTools", "Read,Glob,Grep", "--no-session-persistence"}
-		got := readArgLines(t, argsFile)
-		if strings.Join(got, "\n") != strings.Join(want, "\n") {
-			t.Errorf("args = %q, want %q", got, want)
+		if _, statErr := os.Stat(argsFile); statErr == nil {
+			t.Errorf("claude should not have been executed when --tools is unavailable")
 		}
 	})
 
@@ -510,7 +509,7 @@ func TestClaudePlanDriftedHelp(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected safe failure without read-only restriction flags")
 		}
-		if !strings.Contains(err.Error(), "--permission-mode") || !strings.Contains(err.Error(), "read-only") {
+		if !strings.Contains(err.Error(), "--tools") || !strings.Contains(err.Error(), "read-only") {
 			t.Errorf("error = %q", err)
 		}
 		if _, statErr := os.Stat(argsFile); statErr == nil {
@@ -530,15 +529,9 @@ func TestClaudeArgsVariants(t *testing.T) {
 		wantErr  string
 	}{
 		{
-			name:     "allowed-tools hyphen alias",
-			flags:    map[string]bool{"--print": true, "--allowed-tools": true},
-			wantArgs: []string{"--print", "--allowed-tools", "Read,Glob,Grep"},
-			wantMode: claudeOutputText,
-		},
-		{
-			name:     "allowedTools camel alias",
-			flags:    map[string]bool{"-p": true, "--allowedTools": true},
-			wantArgs: []string{"-p", "--allowedTools", "Read,Glob,Grep"},
+			name:     "tools with permission mode and hardening",
+			flags:    map[string]bool{"-p": true, "--tools": true, "--permission-mode": true, "--restricted": true, "--permission-prompts": true},
+			wantArgs: []string{"-p", "--restricted", "--permission-mode", "plan", "--tools", "Read,Glob,Grep", "--permission-prompts", "none"},
 			wantMode: claudeOutputText,
 		},
 		{
@@ -549,32 +542,37 @@ func TestClaudeArgsVariants(t *testing.T) {
 		},
 		{
 			name:     "output-format without verbose uses json",
-			flags:    map[string]bool{"-p": true, "--output-format": true, "--permission-mode": true},
-			wantArgs: []string{"-p", "--output-format", "json", "--permission-mode", "plan"},
+			flags:    map[string]bool{"-p": true, "--output-format": true, "--permission-mode": true, "--tools": true},
+			wantArgs: []string{"-p", "--output-format", "json", "--permission-mode", "plan", "--tools", "Read,Glob,Grep"},
 			wantMode: claudeOutputJSON,
 		},
 		{
 			name:     "model supported",
-			flags:    map[string]bool{"-p": true, "--permission-mode": true, "--model": true},
+			flags:    map[string]bool{"-p": true, "--permission-mode": true, "--tools": true, "--model": true},
 			model:    "sonnet",
-			wantArgs: []string{"-p", "--permission-mode", "plan", "--model", "sonnet"},
+			wantArgs: []string{"-p", "--permission-mode", "plan", "--tools", "Read,Glob,Grep", "--model", "sonnet"},
 			wantMode: claudeOutputText,
 		},
 		{
 			name:    "model unsupported",
-			flags:   map[string]bool{"-p": true, "--permission-mode": true},
+			flags:   map[string]bool{"-p": true, "--permission-mode": true, "--tools": true},
 			model:   "sonnet",
 			wantErr: "--model",
 		},
 		{
+			name:    "allowedTools alias alone is insufficient",
+			flags:   map[string]bool{"-p": true, "--allowedTools": true, "--allowed-tools": true},
+			wantErr: "--tools",
+		},
+		{
 			name:    "no print flag",
-			flags:   map[string]bool{"--permission-mode": true},
+			flags:   map[string]bool{"--permission-mode": true, "--tools": true},
 			wantErr: "--print",
 		},
 		{
 			name:    "no restriction flags",
 			flags:   map[string]bool{"-p": true},
-			wantErr: "--permission-mode",
+			wantErr: "--tools",
 		},
 	}
 	for _, tc := range cases {

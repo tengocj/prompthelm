@@ -101,6 +101,9 @@ func (c *Codex) Plan(ctx context.Context, req Request) (Response, error) {
 	if err := ctx.Err(); err != nil {
 		return Response{}, fmt.Errorf("planning cancelled: %w", err)
 	}
+	if err := validateIsolatedDir(req.IsolatedDir); err != nil {
+		return Response{}, err
+	}
 
 	args, err := codexArgs(caps, req)
 	if err != nil {
@@ -204,6 +207,9 @@ func codexArgs(caps Capabilities, req Request) ([]string, error) {
 		args = append(args, "-s", "read-only")
 	default:
 		return nil, fmt.Errorf("codex exec does not advertise --sandbox or -s; refusing to run without the read-only sandbox. Upgrade the Codex CLI (%s)", CodexSetup)
+	}
+	if caps.HasFlag("--ignore-user-config") {
+		args = append(args, "--ignore-user-config")
 	}
 	if caps.HasFlag("--ephemeral") {
 		args = append(args, "--ephemeral")
