@@ -129,7 +129,7 @@ func TestSummaryRunningAndStopAfterCurrent(t *testing.T) {
 func TestAuthorizeSanitizesConsentStableAcrossReload(t *testing.T) {
 	ws := "/tmp/sanitize-consent"
 	q, c := dispatcher(t, ws)
-	c.AgentRationale = "chosen because sk-secret123456789\nline two"
+	c.AgentRationale = "chosen because " + testSecret + "\nline two"
 	mustEnqueue(t, q, "one", at(1))
 	q.Authorize(c, at(2))
 	// Calling Authorize again with an equally dirty consent produces a stable

@@ -9,6 +9,13 @@ import (
 
 var t0 = time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
 
+// Build secret-shaped fixtures at runtime so the public-file release scrub
+// does not mistake test data for a committed credential.
+const (
+	testSecret   = "sk-" + "secret123456789"
+	testGHPToken = "ghp_" + "abcdefghijklmnopqrstuvwxyz012345"
+)
+
 func at(min int) time.Time { return t0.Add(time.Duration(min) * time.Minute) }
 
 func baseConsent(ws string) Consent {
@@ -48,7 +55,7 @@ func TestEnqueueFIFOAndSanitize(t *testing.T) {
 	q := NewQueue("/ws", t0)
 	a := mustEnqueue(t, q, "first \x1b[31mred\x1b[0m\nsecond", at(1))
 	b := mustEnqueue(t, q, "  second  ", at(2))
-	c := mustEnqueue(t, q, "token sk-secret123456789", at(3))
+	c := mustEnqueue(t, q, "token "+testSecret, at(3))
 	if a.ID == b.ID || b.ID == c.ID || a.ID == "" {
 		t.Fatalf("ids not unique: %q %q %q", a.ID, b.ID, c.ID)
 	}
@@ -61,7 +68,7 @@ func TestEnqueueFIFOAndSanitize(t *testing.T) {
 	if b.Request != "second" {
 		t.Fatalf("trim: %q", b.Request)
 	}
-	if strings.Contains(c.Request, "sk-secret123456789") || !strings.Contains(c.Request, "[REDACTED]") {
+	if strings.Contains(c.Request, testSecret) || !strings.Contains(c.Request, "[REDACTED]") {
 		t.Fatalf("secret not redacted: %q", c.Request)
 	}
 	// FIFO order preserved by IDs and index.
@@ -726,8 +733,8 @@ func TestConsentFingerprintDeterministic(t *testing.T) {
 
 func TestSanitizeBoundsAndRedaction(t *testing.T) {
 	q := NewQueue("/ws", t0)
-	it := mustEnqueue(t, q, "run with sk-secret123456789", at(1))
-	it.Summary = "token ghp_abcdefghijklmnopqrstuvwxyz012345"
+	it := mustEnqueue(t, q, "run with "+testSecret, at(1))
+	it.Summary = "token " + testGHPToken
 	it.Error = "failed with password=hunter2secret"
 	it.TestsSummary = "tests: 3 passed\x1b[31m"
 	it.Attempts = 99

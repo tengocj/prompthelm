@@ -17,7 +17,7 @@ func TestStorePersistencePermissionsAndRedaction(t *testing.T) {
 	ws := "/tmp/project"
 	q, err := s.Update(ws, func(q *Queue) error {
 		q.SetArmed(true, t0)
-		_, err := q.Enqueue("follow up with sk-secret123456789", at(1))
+		_, err := q.Enqueue("follow up with "+testSecret, at(1))
 		return err
 	})
 	if err != nil {
@@ -38,7 +38,7 @@ func TestStorePersistencePermissionsAndRedaction(t *testing.T) {
 		t.Fatalf("claim: %+v %v", claim, err)
 	}
 	if err := s.Complete(ws, claim.ItemID, claim.RunID, Result{
-		Outcome:      "done with token ghp_abcdefghijklmnopqrstuvwxyz012345",
+		Outcome:      "done with token " + testGHPToken,
 		Summary:      "summary password=hunter2secret",
 		Error:        "err sk-ant-abcdefghijklmno",
 		TestsSummary: "tests: 2 passed\x1b[31m",
@@ -93,7 +93,7 @@ func TestStorePersistencePermissionsAndRedaction(t *testing.T) {
 	}
 	// Save sanitizes too.
 	bad := NewQueue("/tmp/bad", t0)
-	bad.Items = []Item{{ID: "q-1", Request: "x sk-secret123456789", Status: StatusPending, Attempts: 99, MaxAttempts: 99}}
+	bad.Items = []Item{{ID: "q-1", Request: "x " + testSecret, Status: StatusPending, Attempts: 99, MaxAttempts: 99}}
 	if err := s.Save(bad); err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +170,7 @@ func TestStoreLoadValidationCapsAndErrors(t *testing.T) {
 	}
 	// Load caps items, attempts and redacts raw on-disk content.
 	raw := `{"version":1,"workspace":"/tmp/validate","armed":true,"max_items":2,"items":[
-		{"id":"q-1","request":"a sk-secret123456789","status":"pending","max_attempts":99,"attempts":99},
+		{"id":"q-1","request":"a ` + testSecret + `","status":"pending","max_attempts":99,"attempts":99},
 		{"id":"q-2","request":"b","status":"bogus"},
 		{"id":"q-3","request":"c","status":"pending"}]}`
 	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
