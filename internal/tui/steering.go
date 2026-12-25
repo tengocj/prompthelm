@@ -13,6 +13,7 @@ import (
 	"github.com/prompthelm/prompthelm/internal/brief"
 	"github.com/prompthelm/prompthelm/internal/event"
 	"github.com/prompthelm/prompthelm/internal/git"
+	"github.com/prompthelm/prompthelm/internal/planner"
 	"github.com/prompthelm/prompthelm/internal/redact"
 	"github.com/prompthelm/prompthelm/internal/settings"
 	"github.com/prompthelm/prompthelm/internal/state"
@@ -20,8 +21,71 @@ import (
 
 // clearSteeringState resets continuation-specific workflow state so a new task
 // never inherits a prior follow-up or waiting marker.
+// steerContextSnapshot preserves the operator's active workspace/planner
+// context while a historical run's follow-up is refined, so cancelling the
+// follow-up cannot leak context changes into a live run or the main screen.
+type steerContextSnapshot struct {
+	svc          *app.Service
+	plannerModel string
+	setProject   settings.Project
+	setHasProj   bool
+	selected     map[string]bool
+	runBase      git.Snapshot
+	workspace    string
+	planner      string
+	model        string
+	agent        string
+	task         string
+	st           Styles
+}
+
+func (m *Model) captureSteerContext() {
+	if m.followUpPrevContext != nil {
+		return
+	}
+	m.followUpPrevContext = &steerContextSnapshot{
+		svc:          m.svc,
+		plannerModel: m.plannerModel,
+		setProject:   m.setProject,
+		setHasProj:   m.setHasProj,
+		selected:     m.selected,
+		runBase:      m.runBase,
+		workspace:    m.workspace,
+		planner:      m.planner,
+		model:        m.model,
+		agent:        m.agent,
+		task:         m.task,
+		st:           m.st,
+	}
+}
+
+func (m *Model) restoreSteerContext() {
+	snap := m.followUpPrevContext
+	if snap == nil {
+		return
+	}
+	m.svc = snap.svc
+	m.plannerModel = snap.plannerModel
+	m.setProject = snap.setProject
+	m.setHasProj = snap.setHasProj
+	m.selected = snap.selected
+	m.runBase = snap.runBase
+	m.workspace = snap.workspace
+	m.planner = snap.planner
+	m.model = snap.model
+	m.agent = snap.agent
+	m.task = snap.task
+	m.st = snap.st
+	m.followUpPrevContext = nil
+}
+
 func (m *Model) clearSteeringState() {
+	m.followUpPrevContext = nil
 	m.steerFollowUp = ""
+	m.followUpOriginal = ""
+	m.followUpBaseline = ""
+	m.followUpSourceBrief = nil
+	m.followUpContext = nil
 	m.continuationMode = ""
 	m.continuationReason = ""
 	m.steerTarget = nil
@@ -31,6 +95,140 @@ func (m *Model) clearSteeringState() {
 	m.steerScroll = 0
 	m.steerComposer.Reset()
 	m.steerComposer.Focus(false)
+}
+
+// followUpActive reports whether the current planning flow is refining an
+// operator follow-up for a previous run rather than a fresh task.
+func (m *Model) followUpActive() bool {
+	return m.pendingResume != nil && strings.TrimSpace(m.steerFollowUp) != ""
+}
+
+// planTask returns the task text attached to the current planner request.
+func (m *Model) planTask() string {
+	if m.followUpActive() {
+		return m.steerFollowUp
+	}
+	return m.task
+}
+
+func sanitizeSummaryLines(items []string, limit int) []string {
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		line := strings.TrimSpace(redact.SanitizeLine(it))
+		if line == "" {
+			continue
+		}
+		out = append(out, line)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+// buildFollowUpContext assembles bounded, sanitized evidence from a source run
+// for the selected planner so a follow-up preserves original intent, skips
+// completed work, and addresses remaining/failed/blocked items.
+func (m *Model) buildFollowUpContext(target *state.Run) *planner.FollowUpContext {
+	if target == nil {
+		return nil
+	}
+	sum := m.steerSummary(target)
+	intent := strings.TrimSpace(target.Task)
+	if intent == "" && target.Brief != nil {
+		intent = strings.TrimSpace(target.Brief.Objective)
+		if intent == "" {
+			intent = target.Brief.Title
+		}
+	}
+	fc := &planner.FollowUpContext{
+		SourceRunID:    redact.SanitizeLine(target.ID),
+		SourceStatus:   redact.SanitizeLine(string(target.Status)),
+		OriginalIntent: redact.Clean(intent),
+		ApprovedPrompt: redact.Clean(steerApprovedPrompt(target)),
+	}
+	evidence := []string{"status: " + string(target.Status)}
+	if target.Error != "" {
+		evidence = append(evidence, "error: "+redact.SanitizeLine(target.Error))
+	}
+	if target.PermissionDenied {
+		evidence = append(evidence, "permission requests were auto-rejected")
+	}
+	if target.GitEvidenceError != "" {
+		evidence = append(evidence, "Git evidence: "+redact.SanitizeLine(target.GitEvidenceError))
+	}
+	if sum == nil {
+		fc.Evidence = sanitizeSummaryLines(evidence, 16)
+		return fc
+	}
+	if sum.Elapsed != "" {
+		evidence = append(evidence, "elapsed: "+sum.Elapsed)
+	}
+	if sum.Usage != "" {
+		evidence = append(evidence, "tokens: "+sum.Usage)
+	}
+	evidence = append(evidence, sum.Evidence...)
+	for _, t := range sum.TestResults {
+		evidence = append(evidence, "test: "+t)
+	}
+	for _, p := range sum.GitPaths {
+		evidence = append(evidence, "git: "+p)
+	}
+	for _, c := range sum.Commits {
+		evidence = append(evidence, "commit: "+c)
+	}
+	fc.Evidence = sanitizeSummaryLines(evidence, 32)
+	fc.Completed = sanitizeSummaryLines(sum.Completed, 24)
+	fc.Remaining = sanitizeSummaryLines(sum.Remaining, 24)
+	fc.Failed = sanitizeSummaryLines(sum.Failed, 16)
+	fc.Blocked = sanitizeSummaryLines(sum.Blocked, 16)
+	return fc
+}
+
+// resetFollowUpEdition clears the parsed follow-up brief state while leaving
+// the operator's typed follow-up draft in the steering composer.
+func (m *Model) resetFollowUpEdition() {
+	m.steerFollowUp = ""
+	m.followUpOriginal = ""
+	m.followUpBaseline = ""
+	m.followUpSourceBrief = nil
+	m.followUpContext = nil
+	m.continuationMode = ""
+	m.continuationReason = ""
+	m.pendingResume = nil
+	m.brief = nil
+	m.plannerBrief = nil
+	m.prevPlannerBrief = nil
+	m.briefUndo = nil
+	m.approvalDirty = false
+	m.approvalReason = ""
+	m.approvalHash = ""
+	m.approvalScroll = 0
+	m.prompt = ""
+}
+
+// leaveFollowUpToSteer returns to the follow-up screen with the typed draft
+// preserved and the source run untouched.
+func (m *Model) leaveFollowUpToSteer() {
+	m.restoreSteerContext()
+	m.resetFollowUpEdition()
+	m.mode = ModeSteer
+	m.steerShowPrompt = false
+	m.steerScroll = 0
+	m.steerComposer.Focus(true)
+	m.errMsg = ""
+}
+
+// cancelFollowUpPlanning aborts an in-flight follow-up planning turn and
+// returns to the follow-up screen without touching the source run.
+func (m *Model) cancelFollowUpPlanning(status string) (tea.Model, tea.Cmd) {
+	if m.cancelPlan != nil {
+		m.cancelPlan()
+		m.cancelPlan = nil
+	}
+	m.planID++
+	m.leaveFollowUpToSteer()
+	return m, m.setStatus(status)
 }
 
 // steerApprovedPrompt returns the exact execution prompt approved for a run,
@@ -57,12 +255,12 @@ func (m *Model) openSteer(ret Mode) (tea.Model, tea.Cmd) {
 		target = m.activeRun
 	}
 	if target == nil {
-		return m, m.setError("No run to steer yet — run or open a task first")
+		return m, m.setError("No run to follow up on yet — run or open a task first")
 	}
 	if m.run == nil {
 		m.run = target
 	}
-	if ret != ModeSummary && ret != ModeRunning {
+	if ret != ModeSummary && ret != ModeRunning && ret != ModeRuns {
 		if m.run != nil {
 			ret = ModeRunning
 		} else {
@@ -87,11 +285,11 @@ func (m *Model) openSteer(ret Mode) (tea.Model, tea.Cmd) {
 	m.mode = ModeSteer
 	switch {
 	case m.steerWaitRunID == target.ID:
-		return m, m.setStatus("Waiting for run " + redact.SanitizeLine(target.ID) + " to terminate before revising")
+		return m, m.setStatus("Waiting for run " + redact.SanitizeLine(target.ID) + " to terminate before refining follow-up")
 	case m.steerTargetLive(target):
-		return m, m.setStatus("Live injection unsupported — enter stops this run and waits for termination before continuing")
+		return m, m.setStatus("Live injection unsupported — enter stops this run, waits for termination, then refines your follow-up")
 	default:
-		return m, m.setStatus("Review the approved prompt and verified work, then enter a follow-up to continue")
+		return m, m.setStatus("Review approved prompt and verified work, then type a follow-up; the planner refines it into an editable brief")
 	}
 }
 
@@ -208,7 +406,19 @@ func (m *Model) previewSteeringPrompt(target *state.Run, followUp string) (promp
 	if followUp == "" {
 		return "", resume, reason, oldPrompt
 	}
-	b := m.buildSteerBriefWith(target, followUp, m.settingsForWorkspace(ws))
+	eff := m.settingsForWorkspace(ws)
+	if m.isDemoPlanner() {
+		var base *brief.Brief
+		if target != nil && target.Brief != nil {
+			cloned := target.Brief.Clone()
+			base = &cloned
+		}
+		refined := planner.DemoFollowUpBrief(base, followUp, m.buildFollowUpContext(target), gitPolicyLabel(eff))
+		refined.Normalize()
+		prompt = app.SteerPrompt(refined.Render(), followUp, resume, reason)
+		return prompt, resume, reason, oldPrompt
+	}
+	b := m.buildSteerBriefWith(target, followUp, eff)
 	prompt = app.SteerPrompt(b.Render(), followUp, resume, reason)
 	return prompt, resume, reason, oldPrompt
 }
@@ -340,7 +550,7 @@ func (m *Model) adoptSteerContext(target *state.Run) error {
 func (m *Model) handleSteerSubmit() (tea.Model, tea.Cmd) {
 	target := m.steerTarget
 	if target == nil {
-		return m, m.setError("No run selected to steer")
+		return m, m.setError("No run selected to follow up on")
 	}
 	if m.run != nil && m.run.ID == target.ID {
 		target = m.run
@@ -380,43 +590,67 @@ func (m *Model) handleSteerSubmit() (tea.Model, tea.Cmd) {
 	return m.applySteerFollowUp(target, val)
 }
 
-// applySteerFollowUp builds a new continuation from the target run without
-// mutating the original run, resets stale approval, and opens fresh approval.
+// applySteerFollowUp refines the operator's ordinary-language follow-up with
+// the selected planner using sanitized source-run evidence and original
+// intent, without mutating the source run. The refined brief lands in the
+// editable brief screen; approval remains the only launch point.
 func (m *Model) applySteerFollowUp(target *state.Run, followUp string) (tea.Model, tea.Cmd) {
 	if target == nil {
-		return m, m.setError("No run selected to steer")
+		return m, m.setError("No run selected to follow up on")
 	}
 	followUp = strings.TrimSpace(redact.Clean(followUp))
 	if followUp == "" {
 		return m, m.setError("Type a follow-up or change of direction first")
 	}
 	prevPending := m.pendingResume
+	prevBrief, prevPlannerBrief := m.brief, m.plannerBrief
+	prevTranscript := m.transcript
+	m.captureSteerContext()
 	m.pendingResume = target
 	if err := m.adoptSteerContext(target); err != nil {
+		m.restoreSteerContext()
 		m.pendingResume = prevPending
-		return m, m.setError("prepare steering workspace: " + err.Error())
+		return m, m.setError("prepare follow-up workspace: " + err.Error())
 	}
 	m.steerFollowUp = followUp
-	m.brief = m.buildSteerBrief(target, followUp)
-	m.plannerBrief = cloneBriefPtr(m.brief)
+	m.followUpOriginal = followUp
+	m.followUpBaseline = redact.Clean(steerApprovedPrompt(target))
+	if target.Brief != nil {
+		m.followUpSourceBrief = cloneBriefPtr(target.Brief)
+	} else {
+		m.followUpSourceBrief = nil
+	}
+	m.followUpContext = m.buildFollowUpContext(target)
+	m.brief = nil
+	m.plannerBrief = nil
 	m.prevPlannerBrief = nil
 	m.briefUndo = nil
 	m.briefVersion++
 	m.approvalScroll = 0
-	// Reset stale approval: the new fingerprint binds the follow-up, the
-	// source run, and the recomputed session/fresh continuation decision.
+	// Reset stale approval: the new fingerprint will bind the refined brief,
+	// follow-up, source run, and recomputed continuation decision.
 	m.approvalHash = ""
 	m.approvalDirty = false
 	m.approvalReason = ""
+	m.transcript = []planner.Turn{{Role: "user", Text: followUp}}
 	m.syncSteeringContinuation()
-	m.prompt = m.executionPrompt()
-	m.steerComposer.Reset()
+	// Keep the typed draft in m.steerComposer so cancelling planning/brief
+	// returns to the follow-up screen with the correction preserved.
 	m.steerComposer.Focus(false)
-	m.enterApproval()
-	if m.mode != ModeApproval {
-		return m, m.setError("could not open approval for the steering continuation")
+	m.errMsg = ""
+	cmd := m.startPlanning(false, followUp)
+	if m.mode != ModeThinking {
+		// Planner/context setup failed; preserve the draft and source state.
+		m.restoreSteerContext()
+		m.resetFollowUpEdition()
+		m.pendingResume = prevPending
+		m.brief, m.plannerBrief = prevBrief, prevPlannerBrief
+		m.transcript = prevTranscript
+		m.mode = ModeSteer
+		m.steerComposer.Focus(true)
+		return m, cmd
 	}
-	return m, m.setStatus("Steering follow-up prepared — previous approval reset; review and approve the new exact prompt")
+	return m, tea.Batch(cmd, m.setStatus("Refining follow-up with "+m.planner+" from sanitized evidence…"))
 }
 
 // steerDelta returns added/removed prompt lines between the approved prompt
@@ -435,11 +669,23 @@ func steerDelta(oldText, newText string) (lines []string, added, removed int) {
 	return lines, added, removed
 }
 
+// summaryNeedsRebuild detects missing or legacy cached summaries so the
+// follow-up evidence view and refinement context get the current fields.
+func summaryNeedsRebuild(s *state.RunSummary) bool {
+	if s == nil {
+		return true
+	}
+	if s.Outcome == "" && len(s.NextActions) == 0 {
+		return true
+	}
+	return strings.TrimSpace(s.Elapsed) == ""
+}
+
 func (m *Model) steerSummary(target *state.Run) *state.RunSummary {
 	if target == nil {
 		return nil
 	}
-	if target.Summary == nil || (target.Summary.Outcome == "" && len(target.Summary.NextActions) == 0) {
+	if summaryNeedsRebuild(target.Summary) {
 		target.Summary = target.BuildSummary(m.now())
 		m.saveRunSnapshot(target)
 	}
@@ -463,7 +709,7 @@ func (m *Model) updateSteer(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.steerShowPrompt = false
 			m.steerScroll = 0
 			m.steerComposer.Focus(true)
-			return m, m.setStatus("Approved prompt inspect closed — back to steering")
+			return m, m.setStatus("Approved prompt inspect closed — back to follow up")
 		case "pgup":
 			m.scrollSteerBy(-8)
 		case "pgdown", " ":
@@ -544,7 +790,7 @@ func (m *Model) viewSteer() string {
 	live := m.steerTargetLive(target)
 	waiting := m.steerWaitRunID == target.ID
 
-	body := []string{m.st.Title.Render("Steer run " + redact.SanitizeLine(target.ID))}
+	body := []string{m.st.Title.Render("Follow up · " + redact.SanitizeLine(target.ID))}
 	status := string(target.Status)
 	if live {
 		status = "running (live — no injection channel)"
@@ -554,6 +800,9 @@ func (m *Model) viewSteer() string {
 		orDash(redact.SanitizeLine(target.Workspace)), orDash(shortHash(orEmpty(target.PromptHash, event.Hash(oldPrompt))))), width)), width))
 	if target.ResumeOf != "" {
 		line := "Continuation of " + redact.SanitizeLine(target.ResumeOf)
+		if target.FollowUp != "" {
+			line = "Follow up of " + redact.SanitizeLine(target.ResumeOf)
+		}
 		if target.Continuation != "" {
 			line += " (" + redact.SanitizeLine(target.Continuation) + ")"
 		}
@@ -566,8 +815,10 @@ func (m *Model) viewSteer() string {
 	}
 
 	// Follow-up composer.
-	body = append(body, clipANSI(m.st.Heading.Render("Follow-up / change of direction"), width))
-	body = append(body, m.st.Muted.Render(clipPlain("Appended to the approved brief; completed work is not replayed.", width)))
+	body = append(body, clipANSI(m.st.Heading.Render("Follow up · ordinary-language correction"), width))
+	for _, l := range wrapPlain("Planner "+m.planner+" refines sanitized evidence; changes shown before approval.", width) {
+		body = append(body, m.st.Muted.Render(l))
+	}
 	compLines := strings.Split(m.steerComposer.View(m.st), "\n")
 	for i, l := range compLines {
 		prefix := m.st.Subtle.Render("│ ")
@@ -585,30 +836,38 @@ func (m *Model) viewSteer() string {
 		for _, l := range wrapPlain(redact.SanitizeLine(sum.Outcome), width) {
 			body = append(body, m.st.Text.Render(l))
 		}
-		addSteerList := func(heading string, items []string, limit int, style func(string) string) {
-			if len(items) == 0 {
+		addInline := func(heading string, items []string, limit int, style func(string) string) {
+			clean := sanitizeSummaryLines(items, 0)
+			if len(clean) == 0 {
 				body = append(body, m.st.Muted.Render(clipPlain("  "+heading+": none observed", width)))
 				return
 			}
-			body = append(body, clipANSI(m.st.Subtle.Render(clipPlain("  "+heading+":", width)), width))
-			for i, it := range items {
-				if i >= limit {
-					body = append(body, clipANSI(m.st.Muted.Render(clipPlain(fmt.Sprintf("    … %d more in /summary", len(items)-limit), width)), width))
-					break
-				}
-				for _, l := range wrapPlain("    • "+redact.SanitizeLine(it), width) {
-					body = append(body, style(clipANSI(l, width)))
-				}
+			extra := 0
+			if limit > 0 && len(clean) > limit {
+				extra = len(clean) - limit
+				clean = clean[:limit]
+			}
+			text := "  " + heading + ": " + strings.Join(clean, "; ")
+			if extra > 0 {
+				text += fmt.Sprintf(" … +%d more in /summary", extra)
+			}
+			for _, l := range wrapPlain(text, width) {
+				body = append(body, style(clipANSI(l, width)))
 			}
 		}
-		addSteerList("Completed (observed)", sum.Completed, 6, func(s string) string { return m.st.Text.Render(s) })
-		addSteerList("Remaining / unresolved", sum.Remaining, 6, func(s string) string { return m.st.Warning.Render(s) })
-		if sum.Usage != "" {
-			for _, l := range wrapPlain("  Tokens: "+redact.SanitizeLine(sum.Usage), width) {
-				body = append(body, m.st.Muted.Render(clipPlain(l, width)))
-			}
+		addInline("Completed (observed)", sum.Completed, 3, func(s string) string { return m.st.Text.Render(s) })
+		addInline("Remaining / unresolved", sum.Remaining, 3, func(s string) string { return m.st.Warning.Render(s) })
+		addInline("Failed", sum.Failed, 2, func(s string) string { return m.st.Danger.Render(s) })
+		addInline("Blocked", sum.Blocked, 2, func(s string) string { return m.st.Warning.Render(s) })
+		addInline("Tests (reported)", sum.TestResults, 3, func(s string) string { return m.st.Text.Render(s) })
+		addInline("Git-verified paths & hashes", sum.GitPaths, 3, func(s string) string { return m.st.Subtle.Render(s) })
+		if len(sum.Commits) > 0 {
+			addInline("Commits", sum.Commits, 2, func(s string) string { return m.st.Subtle.Render(s) })
 		}
-		addSteerList("Next actions", sum.NextActions, 4, func(s string) string { return m.st.Subtle.Render(s) })
+		if len(sum.Uncommitted) > 0 {
+			addInline("Uncommitted paths", sum.Uncommitted, 2, func(s string) string { return m.st.Subtle.Render(s) })
+		}
+		addInline("Next actions", sum.NextActions, 3, func(s string) string { return m.st.Subtle.Render(s) })
 	}
 
 	// Continuation plan and safe stop barrier.
@@ -636,6 +895,11 @@ func (m *Model) viewSteer() string {
 	for _, l := range wrapPlain(modeLine, width) {
 		body = append(body, modeStyle(l))
 	}
+	if resume {
+		for _, l := range wrapPlain("Resume consent — approving the refined prompt reuses session "+redact.SanitizeLine(target.SessionID)+" in the same workspace/model; changing either falls back to fresh.", width) {
+			body = append(body, m.st.Subtle.Render(l))
+		}
+	}
 	resetLine := "Approval reset — previous approval is not reused; a new approval is required before launch"
 	if target.ApprovalHash != "" {
 		resetLine = "Approval reset — previous approval " + shortHash(target.ApprovalHash) + " is not reused; a new approval is required before launch"
@@ -644,8 +908,8 @@ func (m *Model) viewSteer() string {
 		body = append(body, m.st.Muted.Render(l))
 	}
 
-	// Live delta preview against the approved prompt.
-	body = append(body, clipANSI(m.st.Heading.Render("Prompt delta · vs approved prompt"), width))
+	// Live delta preview against the approved source prompt.
+	body = append(body, clipANSI(m.st.Heading.Render("Prompt delta · vs approved source prompt"), width))
 	if previewPrompt == "" {
 		body = append(body, m.st.Muted.Render(clipPlain("Type a follow-up to preview added/removed lines against the approved prompt.", width)))
 	} else {
@@ -700,9 +964,9 @@ func (m *Model) viewSteer() string {
 	if off+mh < len(body) && len(win) > 0 {
 		win[len(win)-1] = m.st.Subtle.Render(clipPlain("↓ more below — pgdown", max(8, width)))
 	}
-	hints := "enter stop & wait / prepare follow-up · ctrl+j newline · ctrl+p inspect prompt · pgup/pgdn scroll · esc back"
+	hints := "enter stop & wait / refine follow-up with planner · ctrl+j newline · ctrl+p inspect prompt · pgup/pgdn scroll · esc back"
 	if live && waiting {
-		hints = "waiting for termination · ctrl+p inspect prompt · pgup/pgdn scroll · esc back"
+		hints = "waiting for termination — no early launch · ctrl+p inspect prompt · pgup/pgdn scroll · esc back"
 	}
 	return m.frame(win, hints)
 }
@@ -711,7 +975,11 @@ func (m *Model) viewSteerPrompt(target *state.Run, prompt string, width int) str
 	body := []string{m.st.Title.Render("Approved prompt · " + redact.SanitizeLine(target.ID))}
 	body = append(body, clipANSI(m.st.Muted.Render(clipPlain("Exact single execution prompt approved and sent; prompt hash "+orDash(shortHash(orEmpty(target.PromptHash, event.Hash(prompt))))+" · read-only inspect", width)), width))
 	if target.ResumeOf != "" {
-		line := "Continuation of " + redact.SanitizeLine(target.ResumeOf)
+		prefix := "Continuation of "
+		if target.FollowUp != "" {
+			prefix = "Follow up of "
+		}
+		line := prefix + redact.SanitizeLine(target.ResumeOf)
 		if target.Continuation != "" {
 			line += " (" + redact.SanitizeLine(target.Continuation) + ")"
 		}

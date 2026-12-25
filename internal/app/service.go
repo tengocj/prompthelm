@@ -460,7 +460,7 @@ func (s *Service) FinalizeRunFrom(ctx context.Context, r *state.Run, res executo
 					r.AutoCommitted = true
 					c := state.Commit{Hash: hash, Subject: msg, Source: "git", Trigger: "auto-end", Time: now}
 					r.AddCommit(c)
-					markCommitted(r, nil, paths)
+					markCommitted(r, nil, paths, hash)
 					after = git.Observe(ctx, r.Workspace)
 				}
 			}
@@ -656,7 +656,7 @@ func ApplyStepEvidence(r *state.Run, step *state.StepBoundary, ev StepEvidence) 
 		r.AddCommit(c)
 		addStepCommit(step, c)
 		step.Commit = c.Hash
-		markCommitted(r, step, ev.CommittedPaths)
+		markCommitted(r, step, ev.CommittedPaths, c.Hash)
 	}
 	if ev.AutoCommitError != "" {
 		r.Error = "step auto-commit failed: " + ev.AutoCommitError
@@ -821,7 +821,7 @@ func appendUnique(dst []string, items ...string) []string {
 
 // markCommitted flags only the current step boundary and run-level evidence,
 // never unrelated earlier steps that happened to touch the same path.
-func markCommitted(r *state.Run, step *state.StepBoundary, paths []string) {
+func markCommitted(r *state.Run, step *state.StepBoundary, paths []string, hash string) {
 	if r == nil || len(paths) == 0 {
 		return
 	}
@@ -832,12 +832,18 @@ func markCommitted(r *state.Run, step *state.StepBoundary, paths []string) {
 	for i := range r.ChangedFiles {
 		if set[r.ChangedFiles[i].Path] {
 			r.ChangedFiles[i].Committed = true
+			if hash != "" {
+				r.ChangedFiles[i].CommitHash = hash
+			}
 		}
 	}
 	if step != nil {
 		for i := range step.ChangedFiles {
 			if set[step.ChangedFiles[i].Path] {
 				step.ChangedFiles[i].Committed = true
+				if hash != "" {
+					step.ChangedFiles[i].CommitHash = hash
+				}
 			}
 		}
 	}

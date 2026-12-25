@@ -598,8 +598,8 @@ func TestVerificationInterruptionCorrectionAndSummaryWithFakeCLI(t *testing.T) {
 	// Second continuation run completes normally with the steer follow-up.
 	t.Setenv("VERIFY_OC_MODE", "normal")
 	sendAndPump(m, "enter")
-	if m.Mode() != ModeApproval {
-		t.Fatalf("continuation approval mode=%s err=%q view:\n%s", m.Mode(), m.errMsg, plainView(m))
+	if m.Mode() != ModeBrief {
+		t.Fatalf("continuation brief mode=%s err=%q view:\n%s", m.Mode(), m.errMsg, plainView(m))
 	}
 	if m.pendingResume == nil || m.pendingResume.ID != oldID {
 		t.Fatalf("continuation source missing: %+v", m.pendingResume)
@@ -607,13 +607,20 @@ func TestVerificationInterruptionCorrectionAndSummaryWithFakeCLI(t *testing.T) {
 	if m.continuationMode != "session" {
 		t.Fatalf("continuation mode=%q reason=%q", m.continuationMode, m.continuationReason)
 	}
-	if m.approvalHash == "" || m.approvalHash == originalHash {
-		t.Fatalf("stale approval hash reused: old=%q new=%q", originalHash, m.approvalHash)
-	}
 	if !strings.Contains(m.prompt, followUp) || m.prompt == originalPrompt {
 		t.Fatalf("continuation prompt missing follow-up:\n%s", m.prompt)
 	}
-	if !strings.Contains(plainView(m), "Steer "+oldID) || !strings.Contains(plainView(m), "ses-verify-1") {
+	if !strings.Contains(plainView(m), "Follow up of "+oldID) || !strings.Contains(plainView(m), "Approval reset") {
+		t.Fatalf("continuation brief missing provenance:\n%s", plainView(m))
+	}
+	sendAndPump(m, "a")
+	if m.Mode() != ModeApproval {
+		t.Fatalf("continuation approval mode=%s err=%q view:\n%s", m.Mode(), m.errMsg, plainView(m))
+	}
+	if m.approvalHash == "" || m.approvalHash == originalHash {
+		t.Fatalf("stale approval hash reused: old=%q new=%q", originalHash, m.approvalHash)
+	}
+	if !strings.Contains(plainView(m), "Follow up "+oldID) || !strings.Contains(plainView(m), "ses-verify-1") {
 		t.Fatalf("continuation approval missing provenance:\n%s", plainView(m))
 	}
 	contPrompt := m.prompt

@@ -72,7 +72,32 @@ func (d *Demo) Plan(ctx context.Context, req Request) (Response, error) {
 	}
 	var reply brief.PlannerReply
 	rawPreview := ""
-	if req.Revision && req.PreviousBrief != nil {
+	if req.FollowUp != nil && req.Revision && req.PreviousBrief != nil {
+		b := req.PreviousBrief.Clone()
+		change := strings.TrimSpace(req.Task)
+		if change == "" {
+			change = "Refine wording and tighten acceptance criteria."
+		}
+		change = redact.SanitizeLine(change)
+		demoApplyRevision(&b, change, req.GitPolicy)
+		b.Normalize()
+		reply = brief.PlannerReply{Kind: "brief", Brief: &b, Message: "Demo follow-up brief revised offline."}
+		rawPreview = "demo follow-up revision"
+	} else if req.FollowUp != nil {
+		var base *brief.Brief
+		if req.PreviousBrief != nil {
+			cloned := req.PreviousBrief.Clone()
+			base = &cloned
+		}
+		followUp := redact.SanitizeLine(strings.TrimSpace(req.Task))
+		if followUp == "" {
+			followUp = "Continue the remaining approved work."
+		}
+		b := demoFollowUpBrief(base, followUp, req.FollowUp, req.GitPolicy)
+		b.Normalize()
+		reply = brief.PlannerReply{Kind: "brief", Brief: &b, Message: "Demo follow-up refined offline."}
+		rawPreview = "demo follow-up"
+	} else if req.Revision && req.PreviousBrief != nil {
 		b := req.PreviousBrief.Clone()
 		change := strings.TrimSpace(req.Task)
 		if change == "" {
@@ -136,6 +161,137 @@ func lastUserAnswer(transcript []Turn) string {
 		}
 	}
 	return ""
+}
+
+func singleLine(s string, maxLen int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if maxLen > 0 && len([]rune(s)) > maxLen {
+		r := []rune(s)
+		return string(r[:maxLen-1]) + "…"
+	}
+	return s
+}
+
+func appendUniqueLine(list []string, line string) []string {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return list
+	}
+	for _, existing := range list {
+		if strings.TrimSpace(existing) == line {
+			return list
+		}
+	}
+	return append(list, line)
+}
+
+func prependUniqueLine(list []string, line string) []string {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return list
+	}
+	for _, existing := range list {
+		if strings.TrimSpace(existing) == line {
+			return list
+		}
+	}
+	return append([]string{line}, list...)
+}
+
+// DemoFollowUpBrief exposes the deterministic offline follow-up refinement so
+// the UI live delta preview matches what the offline planner will produce.
+func DemoFollowUpBrief(base *brief.Brief, followUp string, fc *FollowUpContext, gitPolicy string) brief.Brief {
+	return demoFollowUpBrief(base, followUp, fc, gitPolicy)
+}
+
+// demoFollowUpBrief deterministically refines a follow-up into a new editable
+// brief using the original brief/intent and sanitized prior-run evidence.
+func demoFollowUpBrief(base *brief.Brief, followUp string, fc *FollowUpContext, gitPolicy string) brief.Brief {
+	followUp = redact.SanitizeLine(strings.TrimSpace(followUp))
+	var b brief.Brief
+	if base != nil {
+		b = base.Clone()
+	} else {
+		intent := ""
+		source := "previous run"
+		if fc != nil {
+			intent = strings.TrimSpace(redact.Clean(fc.OriginalIntent))
+			if fc.SourceRunID != "" {
+				source = redact.SanitizeLine(fc.SourceRunID)
+			}
+		}
+		if intent == "" {
+			intent = "Continue the approved work from the previous run."
+		}
+		b = brief.Brief{
+			Title:     "Follow-up to " + source,
+			Objective: intent,
+			Steps: []string{
+				"Inspect the previous run output and current workspace state.",
+				"Apply only the follow-up / change of direction without replaying completed work.",
+				"Verify the result with relevant tests.",
+			},
+			AcceptanceCriteria: []string{"Follow-up work is completed and verified without replaying completed mutations."},
+		}
+	}
+	if strings.TrimSpace(b.Title) == "" {
+		source := "previous run"
+		if fc != nil && fc.SourceRunID != "" {
+			source = redact.SanitizeLine(fc.SourceRunID)
+		}
+		b.Title = "Follow-up to " + source
+	}
+	line := "Follow-up / change of direction: " + followUp
+	obj := strings.TrimSpace(b.Objective)
+	if obj == "" {
+		b.Objective = line
+	} else if !strings.Contains(obj, followUp) {
+		b.Objective = obj + "\n\n" + line
+	}
+	b.Steps = prependUniqueLine(b.Steps, "Apply the follow-up refinement: "+followUp)
+	b.AcceptanceCriteria = appendUniqueLine(b.AcceptanceCriteria, "Follow-up correction is implemented and verified: "+followUp)
+	lower := strings.ToLower(followUp)
+	if strings.Contains(lower, "test") || strings.Contains(lower, "verify") || strings.Contains(lower, "validat") || strings.Contains(lower, "acceptance") {
+		b.Tests = appendUniqueLine(b.Tests, "Verify the follow-up correction: "+followUp)
+	}
+	if fc != nil {
+		const maxEach = 6
+		limit := func(in []string) []string {
+			if len(in) > maxEach {
+				return in[:maxEach]
+			}
+			return in
+		}
+		for _, item := range limit(fc.Completed) {
+			b.Constraints = appendUniqueLine(b.Constraints, "Preserve completed work (do not replay): "+redact.SanitizeLine(item))
+		}
+		for _, item := range limit(fc.Remaining) {
+			b.Steps = prependUniqueLine(b.Steps, "Address remaining work from evidence: "+redact.SanitizeLine(item))
+		}
+		for _, item := range limit(fc.Failed) {
+			b.Constraints = appendUniqueLine(b.Constraints, "Address failed item from evidence: "+redact.SanitizeLine(item))
+		}
+		for _, item := range limit(fc.Blocked) {
+			b.Constraints = appendUniqueLine(b.Constraints, "Resolve blocked item from evidence: "+redact.SanitizeLine(item))
+		}
+		for _, item := range limit(fc.Evidence) {
+			line := strings.TrimSpace(redact.SanitizeLine(item))
+			if line == "" {
+				continue
+			}
+			b.Assumptions = appendUniqueLine(b.Assumptions, "Prior-run evidence: "+line)
+		}
+		if prompt := strings.TrimSpace(redact.Clean(fc.ApprovedPrompt)); prompt != "" {
+			b.Scope = appendUniqueLine(b.Scope, "Prior approved prompt (preserve working behavior): "+singleLine(prompt, 240))
+		}
+		if fc.OriginalIntent != "" && !strings.Contains(strings.ToLower(b.Objective), strings.ToLower(strings.TrimSpace(redact.Clean(fc.OriginalIntent)))) {
+			b.Scope = appendUniqueLine(b.Scope, "Original intent: "+strings.TrimSpace(redact.Clean(fc.OriginalIntent)))
+		}
+		b.Assumptions = appendUniqueLine(b.Assumptions, "Follow-up refined from sanitized prior-run evidence; unverified repository details are assumptions.")
+	}
+	b.CommitPolicy = brief.CommitPolicyText(gitPolicy)
+	b.Normalize()
+	return b
 }
 
 func demoApplyRevision(b *brief.Brief, change, gitPolicy string) {

@@ -437,6 +437,18 @@ func (m *Model) startPlanning(revision bool, taskForRequest string) tea.Cmd {
 		prev := m.brief.Clone()
 		req.PreviousBrief = &prev
 	}
+	if m.followUpActive() {
+		req.FollowUp = m.followUpContext
+		if req.PreviousBrief == nil {
+			if m.followUpSourceBrief != nil {
+				prev := m.followUpSourceBrief.Clone()
+				req.PreviousBrief = &prev
+			} else if m.pendingResume != nil && m.pendingResume.Brief != nil {
+				prev := m.pendingResume.Brief.Clone()
+				req.PreviousBrief = &prev
+			}
+		}
+	}
 	m.planID++
 	id := m.planID
 	ch := make(chan event.Event, 256)
@@ -508,6 +520,9 @@ func (m *Model) handlePlanDone(msg planDoneMsg) tea.Cmd {
 	if msg.err != nil {
 		if msg.revision && m.brief != nil {
 			m.mode = ModeBrief
+		} else if m.followUpActive() {
+			// Keep the typed follow-up draft and source run intact.
+			m.leaveFollowUpToSteer()
 		} else {
 			m.mode = ModeHome
 			m.composer.Focus(true)
@@ -519,7 +534,7 @@ func (m *Model) handlePlanDone(msg planDoneMsg) tea.Cmd {
 		m.plannerUsage = resp.Usage
 	}
 	reply := resp.Reply
-	if reply.Kind == "questions" && m.handsFreeEnabled() {
+	if reply.Kind == "questions" && m.handsFreeEnabled() && !m.followUpActive() {
 		// Hands-free resolves necessary clarifications with explicit
 		// assumptions. After three rounds it explicitly asks for a brief and,
 		// if the planner still asks, synthesizes a scoped brief so the flow
@@ -542,7 +557,7 @@ func (m *Model) handlePlanDone(msg planDoneMsg) tea.Cmd {
 			}
 			m.mode = ModeThinking
 			m.planElapsed = m.now()
-			return m.startPlanning(false, m.task)
+			return m.startPlanning(false, m.planTask())
 		case m.handsFreeRounds == 3:
 			m.handsFreeRounds++
 			assumption := m.handsFreeAssumption(reply.Questions)
@@ -550,7 +565,7 @@ func (m *Model) handlePlanDone(msg planDoneMsg) tea.Cmd {
 			m.transcript = append(m.transcript, planner.Turn{Role: "user", Text: "No more questions — return the brief now using safe defaults and these assumptions: " + assumption})
 			m.mode = ModeThinking
 			m.planElapsed = m.now()
-			return m.startPlanning(false, m.task)
+			return m.startPlanning(false, m.planTask())
 		default:
 			m.autoAnswers = append(m.autoAnswers, m.handsFreeAssumption(reply.Questions))
 			fb := m.handsFreeFallbackBrief()
@@ -621,6 +636,11 @@ func (m *Model) handlePlanDone(msg planDoneMsg) tea.Cmd {
 		}
 		m.mode = ModeBrief
 		m.errMsg = ""
+		if m.followUpActive() {
+			// Follow-up refinements always land in the editable brief so the
+			// operator sees changes and can edit/revise before approving.
+			return m.setStatus(fmt.Sprintf("Follow-up refined by %s (brief v%d) — review changes, edit/revise, or approve; source approval reset", m.planner, m.briefVersion))
+		}
 		if m.handsFreeEnabled() {
 			cp := m.brief.Clone()
 			cp.Normalize()
@@ -654,6 +674,9 @@ func (m *Model) handlePlanDone(msg planDoneMsg) tea.Cmd {
 func (m *Model) updateThinking(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc":
+		if m.followUpActive() {
+			return m.cancelFollowUpPlanning("Follow-up planning cancelled — draft preserved; source run unchanged")
+		}
 		if m.cancelPlan != nil {
 			m.cancelPlan()
 			m.cancelPlan = nil
@@ -670,13 +693,23 @@ func (m *Model) viewThinking() string {
 	spinner := []string{"◐", "◓", "◑", "◒"}
 	frame := spinner[m.spinnerFrame%len(spinner)]
 	elapsed := elapsedClock(m.now().Sub(m.planElapsed))
+	title := frame + " Planning with " + m.planner + "…"
+	if m.followUpActive() {
+		title = frame + " Refining follow-up with " + m.planner + "…"
+	}
 	body := []string{
-		m.st.Title.Render(frame + " Planning with " + m.planner + "…"),
+		m.st.Title.Render(title),
 		"",
 		m.st.Text.Render(fmt.Sprintf("Elapsed %s · read-only · tool-restricted · isolated directory", elapsed)),
 		m.st.Muted.Render(fmt.Sprintf("Context: %d file(s) · %s copied into a clean temp dir", len(m.selected), humanSize(m.selectedBytes()))),
 		m.st.Muted.Render("The planner never sees your working tree unless you selected files."),
 		"",
+	}
+	if m.followUpActive() && m.pendingResume != nil {
+		target := redact.SanitizeLine(m.pendingResume.ID)
+		body = append(body, m.st.Accent.Render("Follow-up refinement uses sanitized evidence from run "+target+" (original intent, completed/remaining/failed/blocked, tests, Git paths)."))
+		body = append(body, m.st.Muted.Render("Completed work is preserved; the refined brief stays editable before approval."))
+		body = append(body, "")
 	}
 	if m.isDemoPlanner() {
 		body = append(body, m.st.Accent.Render("Offline demo planner — deterministic scripted reply, no model call."))
@@ -697,8 +730,11 @@ func (m *Model) viewThinking() string {
 
 func (m *Model) updateQuestions(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if msg.String() == "esc" {
-		m.mode = ModeHome
 		m.answer.Focus(false)
+		if m.followUpActive() {
+			return m.cancelFollowUpPlanning("Follow-up clarification cancelled — draft preserved; source run unchanged")
+		}
+		m.mode = ModeHome
 		m.restoreTaskToComposer()
 		return m, m.setStatus("Clarification cancelled — task restored to composer")
 	}
@@ -710,16 +746,20 @@ func (m *Model) updateQuestions(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.answer.Reset()
 		m.answer.Focus(false)
 		m.transcript = append(m.transcript, planner.Turn{Role: "user", Text: val})
-		if m.run != nil {
+		if m.run != nil && !m.followUpActive() {
 			m.run.Planner = m.planner
 		}
-		return m, m.startPlanning(false, m.task)
+		return m, m.startPlanning(false, m.planTask())
 	}
 	return m, nil
 }
 
 func (m *Model) viewQuestions() string {
-	body := []string{m.st.Title.Render("The planner needs a little context")}
+	title := "The planner needs a little context"
+	if m.followUpActive() {
+		title = "The planner needs a little context for your follow-up"
+	}
+	body := []string{m.st.Title.Render(title)}
 	if m.questionsMsg != "" {
 		body = append(body, m.st.Muted.Render(clipPlain(redact.Clean(m.questionsMsg), max(10, m.w-2))))
 	}
@@ -944,6 +984,10 @@ func (m *Model) updateBrief(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "h":
 		return m, m.setStatus(m.toggleHandsFree())
 	case "esc":
+		if m.followUpActive() {
+			m.leaveFollowUpToSteer()
+			return m, m.setStatus("Follow-up cancelled — draft preserved; source run unchanged")
+		}
 		m.brief = nil
 		m.mode = ModeHome
 		m.restoreTaskToComposer()
@@ -959,6 +1003,22 @@ func (m *Model) briefFields() []brief.Field {
 	return m.brief.Fields()
 }
 
+func promptDiffText(fromText, toText string) string {
+	var sb strings.Builder
+	changes := 0
+	for _, l := range brief.DiffLines(fromText, toText) {
+		if l.Op == ' ' {
+			continue
+		}
+		changes++
+		fmt.Fprintf(&sb, "%c %s\n", l.Op, redact.SanitizeLine(l.Text))
+	}
+	if changes == 0 {
+		sb.WriteString("(no changes)\n")
+	}
+	return sb.String()
+}
+
 func (m *Model) openBriefDiff() {
 	if m.brief == nil {
 		return
@@ -969,6 +1029,14 @@ func (m *Model) openBriefDiff() {
 	case !equalBrief(m.brief, m.plannerBrief) && m.plannerBrief != nil:
 		from = m.plannerBrief
 		title = "Brief diff — edits since planner output ( - planner · + current )"
+	case m.followUpActive() && strings.TrimSpace(m.followUpBaseline) != "":
+		m.diffText = promptDiffText(m.followUpBaseline, m.executionPrompt())
+		m.diffTitle = "Follow-up diff — changes vs approved source prompt ( - approved · + refined )"
+		m.diffStyled = true
+		m.diffReturn = ModeBrief
+		m.diffScroll = 0
+		m.mode = ModeDiff
+		return
 	case m.prevPlannerBrief != nil:
 		from = m.prevPlannerBrief
 		title = "Brief diff — planner revision ( - previous · + revised )"
@@ -1015,6 +1083,54 @@ func (m *Model) viewBrief() string {
 	}
 	body = append(body, m.st.Title.Render("Review the execution brief"))
 	body = append(body, m.st.Muted.Render(clipPlain(meta, max(10, m.w-2))))
+	if m.followUpActive() {
+		width := max(10, m.w-2)
+		prevApproval := "(none recorded)"
+		srcID := "source run"
+		if target := m.pendingResume; target != nil {
+			srcID = redact.SanitizeLine(target.ID)
+			if target.ApprovalHash != "" {
+				prevApproval = shortHash(target.ApprovalHash)
+			}
+		}
+		prov := []string{
+			"Follow up of " + srcID + " · refined by " + m.planner + " from sanitized evidence",
+			"Original follow-up: " + redact.Clean(m.steerFollowUp),
+		}
+		if m.continuationMode == "session" {
+			prov = append(prov, "Continuation: resume recorded session (consent on approve) — "+redact.Clean(m.continuationReason))
+		} else {
+			prov = append(prov, "Continuation: fresh continuation — "+redact.Clean(m.continuationReason))
+		}
+		prov = append(prov, "Approval reset — source approval "+prevApproval+" is not reused; approve this refined prompt to launch")
+		for _, p := range prov {
+			for _, l := range wrapPlain(p, width) {
+				body = append(body, m.st.Subtle.Render(l))
+			}
+		}
+		delta, added, removed := steerDelta(m.followUpBaseline, m.prompt)
+		line := fmt.Sprintf("Changes vs approved source prompt: +%d added · -%d removed line(s) · d full diff", added, removed)
+		for _, l := range wrapPlain(line, width) {
+			body = append(body, m.st.Muted.Render(l))
+		}
+		for i, l := range delta {
+			if i >= 3 {
+				for _, ml := range wrapPlain(fmt.Sprintf("… %d more changed line(s) — press d for full diff", len(delta)-3), width) {
+					body = append(body, m.st.Muted.Render(ml))
+				}
+				break
+			}
+			style := m.st.Text.Render
+			if strings.HasPrefix(l, "+ ") {
+				style = m.st.Success.Render
+			} else if strings.HasPrefix(l, "- ") {
+				style = m.st.Warning.Render
+			}
+			for _, w := range wrapPlain(l, width) {
+				body = append(body, style(clipANSI(w, width)))
+			}
+		}
+	}
 	body = append(body, "")
 	fields := m.briefFields()
 	changed := !equalBrief(m.brief, m.plannerBrief)
@@ -1094,6 +1210,9 @@ func (m *Model) viewBrief() string {
 		body = append(body, noteStyle.Render(l))
 	}
 	hints := "↑↓ field · e edit · u undo · a approve · h hands-free · r revise · d diff · c copy · s save · p payload · esc cancel"
+	if m.followUpActive() {
+		hints = "↑↓ field · e edit · u undo · a approve refined follow-up · r revise · d diff vs approved · esc back to follow up"
+	}
 	return m.frame(body, hints)
 }
 
@@ -1165,9 +1284,13 @@ func (m *Model) updateRevise(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) viewRevise() string {
+	subtitle := "The planner receives the previous brief JSON plus your instruction."
+	if m.followUpActive() {
+		subtitle = "The planner receives the current refined brief, follow-up context, and your revision instruction."
+	}
 	body := []string{
 		m.st.Title.Render("Revise the brief with " + m.planner),
-		m.st.Muted.Render("The planner receives the previous brief JSON plus your instruction."),
+		m.st.Muted.Render(subtitle),
 		"",
 	}
 	if m.brief != nil {
@@ -1855,17 +1978,20 @@ func (m *Model) approvalMeta() []string {
 		old := m.pendingResume
 		if m.steerFollowUp != "" {
 			if m.continuationMode == "session" {
-				text := "Steer " + redact.SanitizeLine(old.ID) + " → resume session " + redact.SanitizeLine(old.SessionID) + " (" + redact.SanitizeLine(m.continuationReason) + ")"
+				text := "Follow up " + redact.SanitizeLine(old.ID) + " → resume session " + redact.SanitizeLine(old.SessionID) + " (" + redact.SanitizeLine(m.continuationReason) + ")"
 				for _, l := range wrapPlain(text, width) {
 					out = append(out, m.st.Accent.Render(l))
 				}
+				for _, l := range wrapPlain("Resume consent: approving reuses recorded session "+redact.SanitizeLine(old.SessionID)+" in the same workspace/model; changing either falls back to fresh", width) {
+					out = append(out, m.st.Subtle.Render(l))
+				}
 			} else {
-				text := "▲ Steer " + redact.SanitizeLine(old.ID) + " → fresh continuation (" + redact.SanitizeLine(m.continuationReason) + ")"
+				text := "▲ Follow up " + redact.SanitizeLine(old.ID) + " → fresh continuation (" + redact.SanitizeLine(m.continuationReason) + ")"
 				for _, l := range wrapPlain(text, width) {
 					out = append(out, m.st.Warning.Render(l))
 				}
 			}
-			for _, l := range wrapPlain("Follow-up: "+redact.Clean(m.steerFollowUp), width) {
+			for _, l := range wrapPlain("Follow-up: "+redact.Clean(m.steerFollowUp)+" · refined by "+m.planner+" into the brief below", width) {
 				out = append(out, m.st.Text.Render(l))
 			}
 			prev := old.ApprovalHash
@@ -1874,13 +2000,16 @@ func (m *Model) approvalMeta() []string {
 			} else {
 				prev = shortHash(prev)
 			}
-			reset := fmt.Sprintf("▲ Approval reset — previous approval %s is not reused; new approval binds this follow-up", prev)
+			reset := fmt.Sprintf("▲ Approval reset — previous approval %s is not reused; new approval binds this refined follow-up", prev)
 			for _, l := range wrapPlain(reset, width) {
 				out = append(out, m.st.Warning.Render(l))
 			}
-			oldPrompt := steerApprovedPrompt(old)
+			oldPrompt := m.followUpBaseline
+			if strings.TrimSpace(oldPrompt) == "" {
+				oldPrompt = steerApprovedPrompt(old)
+			}
 			if lines, added, removed := steerDelta(oldPrompt, m.prompt); len(lines) > 0 {
-				for _, l := range wrapPlain(fmt.Sprintf("Prompt delta vs approved prompt: +%d added · -%d removed line(s)", added, removed), width) {
+				for _, l := range wrapPlain(fmt.Sprintf("Prompt delta vs approved source prompt: +%d added · -%d removed line(s)", added, removed), width) {
 					out = append(out, m.st.Muted.Render(l))
 				}
 				for i, l := range lines {

@@ -84,7 +84,11 @@ func summaryText(run *state.Run) string {
 	fmt.Fprintf(&b, "%s — %s\n", clean(run.ID), clean(s.Headline))
 	fmt.Fprintf(&b, "status: %s\n", clean(s.Status))
 	if run.ResumeOf != "" {
-		fmt.Fprintf(&b, "continuation of: %s", clean(run.ResumeOf))
+		kind := "continuation"
+		if run.FollowUp != "" {
+			kind = "follow up"
+		}
+		fmt.Fprintf(&b, "%s of: %s", kind, clean(run.ResumeOf))
 		if run.Continuation != "" {
 			fmt.Fprintf(&b, " (%s)", clean(run.Continuation))
 		}
@@ -102,6 +106,9 @@ func summaryText(run *state.Run) string {
 	if s.Usage != "" {
 		fmt.Fprintf(&b, "usage summary: %s\n", clean(s.Usage))
 	}
+	if s.Elapsed != "" {
+		fmt.Fprintf(&b, "elapsed: %s\n", clean(s.Elapsed))
+	}
 	fmt.Fprintf(&b, "changed %d · tests reported %d (pass %d · fail %d) · failed agents %d · commits %d\n",
 		s.ChangedFiles, s.TestsReported, s.TestsPassed, s.TestsFailed, s.FailedAgents, len(s.Commits))
 	for _, l := range s.Completed {
@@ -109,6 +116,18 @@ func summaryText(run *state.Run) string {
 	}
 	for _, l := range s.Remaining {
 		fmt.Fprintf(&b, "remaining: %s\n", clean(l))
+	}
+	for _, l := range s.Failed {
+		fmt.Fprintf(&b, "failed: %s\n", clean(l))
+	}
+	for _, l := range s.Blocked {
+		fmt.Fprintf(&b, "blocked: %s\n", clean(l))
+	}
+	for _, l := range s.TestResults {
+		fmt.Fprintf(&b, "tests: %s\n", clean(l))
+	}
+	for _, l := range s.GitPaths {
+		fmt.Fprintf(&b, "git path: %s\n", clean(l))
 	}
 	for _, l := range s.Commits {
 		fmt.Fprintf(&b, "commit: %s\n", clean(l))
@@ -146,7 +165,7 @@ func (m *Model) viewSummary() string {
 	if run == nil {
 		return m.frame([]string{m.st.Muted.Render("No run loaded.")}, "esc back")
 	}
-	if run.Summary == nil || (run.Summary.Outcome == "" && len(run.Summary.NextActions) == 0) {
+	if summaryNeedsRebuild(run.Summary) {
 		run.Summary = run.BuildSummary(m.now())
 		m.saveRunSnapshot(run)
 	}
@@ -163,8 +182,14 @@ func (m *Model) viewSummary() string {
 	} else {
 		body = append(body, m.st.Warning.Render(clipPlain(headline, width)))
 	}
-	body = append(body, m.st.Muted.Render(clipPlain(fmt.Sprintf("changed %d · tests reported %d (pass %d · fail %d) · failed agents %d · commits %d",
-		s.ChangedFiles, s.TestsReported, s.TestsPassed, s.TestsFailed, s.FailedAgents, len(s.Commits)), width)))
+	elapsed := s.Elapsed
+	if elapsed == "" {
+		elapsed = "unknown"
+	}
+	for _, l := range wrapPlain(fmt.Sprintf("time %s · changed %d · tests reported %d (pass %d · fail %d) · failed agents %d · commits %d",
+		redact.SanitizeLine(elapsed), s.ChangedFiles, s.TestsReported, s.TestsPassed, s.TestsFailed, s.FailedAgents, len(s.Commits)), width) {
+		body = append(body, m.st.Muted.Render(l))
+	}
 	usageLine := "Usage: tokens unknown · cost unknown (provider supplied none)"
 	if run.Usage.Known() {
 		usageLine = "Usage: " + strings.Join(usageBreakdown(run.Usage), " · ") + " · source " + orDash(redact.SanitizeLine(run.Usage.Source))
@@ -197,11 +222,28 @@ func (m *Model) viewSummary() string {
 	}
 	addList("Completed (observed)", s.Completed, func(s string) string { return clipANSI(m.st.Text.Render(s), width) })
 	addList("Remaining / unresolved", s.Remaining, func(s string) string { return clipANSI(m.st.Warning.Render(s), width) })
+	addList("Failed", s.Failed, func(s string) string { return clipANSI(m.st.Danger.Render(s), width) })
+	addList("Blocked", s.Blocked, func(s string) string { return clipANSI(m.st.Warning.Render(s), width) })
+	tests := s.TestResults
+	if len(tests) == 0 && len(run.Tests) > 0 {
+		for _, t := range run.Tests {
+			status := redact.SanitizeLine(t.Status)
+			if !strings.Contains(strings.ToLower(status), "reported") {
+				status += " (reported)"
+			}
+			tests = append(tests, redact.SanitizeLine(t.Name)+" — "+status)
+		}
+	}
+	addList("Tests (reported)", tests, func(s string) string { return clipANSI(m.st.Text.Render(s), width) })
 	if len(s.NextActions) > 0 {
 		addList("Next actions", s.NextActions, func(s string) string { return clipANSI(m.st.Accent.Render(s), width) })
 	}
 	if run.ResumeOf != "" {
-		line := "Continuation of " + redact.SanitizeLine(run.ResumeOf)
+		kind := "Continuation of "
+		if run.FollowUp != "" {
+			kind = "Follow up of "
+		}
+		line := kind + redact.SanitizeLine(run.ResumeOf)
 		if run.Continuation != "" {
 			line += " (" + redact.SanitizeLine(run.Continuation) + ")"
 		}
@@ -212,13 +254,20 @@ func (m *Model) viewSummary() string {
 			body = append(body, m.st.Subtle.Render(l))
 		}
 	}
-	if s.Outcome != "" {
-		for _, l := range wrapPlain("Outcome: "+redact.Clean(s.Outcome), width) {
-			body = append(body, m.st.Text.Render(clipANSI(l, width)))
-		}
-	}
-	if len(s.Commits) > 0 || len(s.Uncommitted) > 0 {
+	if len(s.GitPaths) > 0 || len(s.Commits) > 0 || len(s.Uncommitted) > 0 {
 		body = append(body, clipANSI(m.st.Heading.Render("Git evidence · verified"), width))
+		for _, p := range s.GitPaths {
+			mark, style := "✓", m.st.Success
+			switch {
+			case strings.Contains(p, " · uncommitted"):
+				mark, style = "Δ", m.st.Text
+			case strings.Contains(p, " · cleaned"), strings.Contains(p, " · pre-existing"):
+				mark, style = "•", m.st.Muted
+			}
+			for _, l := range wrapPlain("  "+mark+" "+redact.SanitizeLine(p), max(8, width)) {
+				body = append(body, clipANSI(style.Render(l), width))
+			}
+		}
 		for _, c := range s.Commits {
 			for _, l := range wrapPlain("  ✓ "+redact.SanitizeLine(c), max(8, width)) {
 				body = append(body, clipANSI(m.st.Success.Render(l), width))
@@ -236,9 +285,14 @@ func (m *Model) viewSummary() string {
 	if len(s.Evidence) > 0 {
 		addList("Evidence notes", s.Evidence, func(s string) string { return clipANSI(m.st.Subtle.Render(s), width) })
 	}
+	if s.Outcome != "" {
+		for _, l := range wrapPlain("Outcome: "+redact.Clean(s.Outcome), width) {
+			body = append(body, m.st.Text.Render(clipANSI(l, width)))
+		}
+	}
 	body = append(body, "")
 	body = append(body, clipANSI(m.st.Heading.Render("Actions"), width))
-	for _, l := range wrapPlain("  enter/v view run · u steer/follow-up · d git diff · r saved runs · n new task · c copy summary · esc back", width) {
+	for _, l := range wrapPlain("  enter/v view run · u follow up · d git diff · r saved runs · n new task · c copy summary · esc back", width) {
 		body = append(body, l)
 	}
 	mh := m.bodyHeight()
@@ -253,7 +307,7 @@ func (m *Model) viewSummary() string {
 	if off+mh < len(body) && len(win) > 0 {
 		win[len(win)-1] = m.st.Subtle.Render(clipPlain("↓ more below — pgdown/end", max(8, width)))
 	}
-	hints := "↑↓/pgup/pgdn scroll · enter view run · u steer · d diff · r runs · n new task · c copy · esc back"
+	hints := "↑↓/pgup/pgdn scroll · enter view run · u follow up · d diff · r runs · n new task · c copy · esc back"
 	return m.frame(win, hints)
 }
 

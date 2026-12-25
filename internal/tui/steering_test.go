@@ -48,7 +48,7 @@ func TestSteeringDemoFlowInspectDeltaApprovalResetAndPersistence(t *testing.T) {
 		t.Fatalf("u from run mode=%s err=%q", m.Mode(), m.errMsg)
 	}
 	view := plainView(m)
-	for _, want := range []string{"Steer run", "Verified work", "Continuation plan", "Fresh continuation", "Approval reset", "Follow-up", "Approved prompt", "Next actions"} {
+	for _, want := range []string{"Follow up ·", "Verified work", "Continuation plan", "Fresh continuation", "Approval reset", "Follow up: describe", "Approved prompt", "Next actions"} {
 		if !strings.Contains(view, want) {
 			t.Errorf("steer view missing %q:\n%s", want, view)
 		}
@@ -72,7 +72,7 @@ func TestSteeringDemoFlowInspectDeltaApprovalResetAndPersistence(t *testing.T) {
 	follow := "Focus on divide-by-zero edge cases API_TOKEN=supersecret123"
 	send(m, follow)
 	sendAndPump(m, "enter")
-	if m.Mode() != ModeApproval {
+	if m.Mode() != ModeBrief {
 		t.Fatalf("steer submit mode=%s err=%q view:\n%s", m.Mode(), m.errMsg, plainView(m))
 	}
 	if m.pendingResume == nil || m.pendingResume.ID != oldID {
@@ -90,11 +90,26 @@ func TestSteeringDemoFlowInspectDeltaApprovalResetAndPersistence(t *testing.T) {
 	if strings.Contains(m.prompt, "supersecret123") {
 		t.Fatalf("secret leaked into prompt: %q", m.prompt)
 	}
+	bview := plainView(m)
+	for _, want := range []string{"Follow up of " + oldID, "Original follow-up:", "Approval reset", "Changes vs approved source prompt", "fresh continuation", "[REDACTED]"} {
+		if !strings.Contains(bview, want) {
+			t.Errorf("brief view missing %q:\n%s", want, bview)
+		}
+	}
+	if strings.Contains(bview, "supersecret123") {
+		t.Fatalf("secret displayed in brief view:\n%s", bview)
+	}
+	// Approval is still a separate explicit step: press a to review the
+	// refined exact prompt, hash binding, and launch metadata.
+	sendAndPump(m, "a")
+	if m.Mode() != ModeApproval {
+		t.Fatalf("brief approve mode=%s err=%q view:\n%s", m.Mode(), m.errMsg, plainView(m))
+	}
 	if m.approvalHash == "" || m.approvalHash == oldApprovalHash || m.approvalHash != m.approvalFingerprint() {
 		t.Fatalf("approval did not reset/new-bind: old=%q new=%q fingerprint=%q", oldApprovalHash, m.approvalHash, m.approvalFingerprint())
 	}
 	aview := plainView(m)
-	for _, want := range []string{"Steer", "Follow-up:", "Approval reset", "Prompt delta", "fresh continuation", "[REDACTED]"} {
+	for _, want := range []string{"Follow up " + oldID, "Follow-up:", "Approval reset", "Prompt delta", "fresh continuation", "[REDACTED]"} {
 		if !strings.Contains(aview, want) {
 			t.Errorf("approval view missing %q:\n%s", want, aview)
 		}
@@ -280,9 +295,10 @@ func TestSteeringLiveStopWaitBarrierAndNoDuplicateContinuation(t *testing.T) {
 		t.Fatalf("cancelled summary not persisted: %+v", loaded)
 	}
 
-	// Only after termination does enter prepare the continuation approval.
+	// Only after termination does enter refine the continuation into an
+	// editable brief; approval is still an explicit press of a.
 	sendAndPump(m, "enter")
-	if m.Mode() != ModeApproval {
+	if m.Mode() != ModeBrief {
 		t.Fatalf("continue after stop mode=%s err=%q", m.Mode(), m.errMsg)
 	}
 	if m.pendingResume == nil || m.pendingResume.ID != old.ID {
@@ -291,11 +307,15 @@ func TestSteeringLiveStopWaitBarrierAndNoDuplicateContinuation(t *testing.T) {
 	if m.continuationMode != "fresh" || !strings.HasPrefix(m.prompt, "Start a fresh continuation") {
 		t.Fatalf("fresh continuation not explicit: mode=%q prompt=%q", m.continuationMode, m.prompt)
 	}
-	if m.approvalHash == "" || m.approvalHash == old.ApprovalHash || m.approvalHash != m.approvalFingerprint() {
-		t.Fatalf("approval not reset: old=%q new=%q fingerprint=%q", old.ApprovalHash, m.approvalHash, m.approvalFingerprint())
-	}
 	if runs, _ := m.svc.Store.ListRuns(); len(runs) != 1 {
 		t.Fatalf("continuation launched before approval: %d runs", len(runs))
+	}
+	sendAndPump(m, "a")
+	if m.Mode() != ModeApproval {
+		t.Fatalf("continue brief approval mode=%s err=%q", m.Mode(), m.errMsg)
+	}
+	if m.approvalHash == "" || m.approvalHash == old.ApprovalHash || m.approvalHash != m.approvalFingerprint() {
+		t.Fatalf("approval not reset: old=%q new=%q fingerprint=%q", old.ApprovalHash, m.approvalHash, m.approvalFingerprint())
 	}
 	sendAndPump(m, "enter")
 	cont := m.Run()
@@ -381,7 +401,7 @@ func TestSteeringSessionCompatibilityAndFreshFallback(t *testing.T) {
 	}
 	send(m, "add table-driven validation")
 	sendAndPump(m, "enter")
-	if m.Mode() != ModeApproval {
+	if m.Mode() != ModeBrief {
 		t.Fatalf("steer submit mode=%s err=%q", m.Mode(), m.errMsg)
 	}
 	if m.continuationMode != "session" {
@@ -389,6 +409,10 @@ func TestSteeringSessionCompatibilityAndFreshFallback(t *testing.T) {
 	}
 	if !strings.HasPrefix(m.prompt, "Continue the approved brief from where the previous run stopped") || !strings.Contains(m.prompt, "add table-driven validation") {
 		t.Fatalf("session resume prompt mismatch: %q", m.prompt)
+	}
+	sendAndPump(m, "a")
+	if m.Mode() != ModeApproval {
+		t.Fatalf("brief approve mode=%s err=%q", m.Mode(), m.errMsg)
 	}
 	if plain := plainView(m); !strings.Contains(plain, "resume session ses-compatible-1") || !strings.Contains(plain, "Approval reset") {
 		t.Fatalf("approval missing session/reset metadata:\n%s", plain)
@@ -501,7 +525,7 @@ func TestSteeringGeometryPromptInspectScrollAndBack(t *testing.T) {
 		m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
 		assertFrameBounds(t, m)
 		view := plainView(m)
-		if !strings.Contains(view, "Steer run") {
+		if !strings.Contains(view, "Follow up ·") {
 			t.Errorf("steer %dx%d missing title:\n%s", sz[0], sz[1], view)
 		}
 		sendAndPump(m, "ctrl+p")
@@ -635,7 +659,7 @@ func TestSteeringInspectReadOnlyEntryPointsVisibilityAndEmptyStop(t *testing.T) 
 	}
 	// Composer is visible at 64x20 together with the title.
 	view64 := plainView(m)
-	if !strings.Contains(view64, "Steer run") || !strings.Contains(view64, "Follow-up / change of direction") || !strings.Contains(view64, "▸") {
+	if !strings.Contains(view64, "Follow up ·") || !strings.Contains(view64, "Follow up: describe") || !strings.Contains(view64, "▸") {
 		t.Fatalf("64x20 steer missing title/composer:\n%s", view64)
 	}
 	// Legacy summaries are rebuilt and persisted with outcome/next actions.
@@ -753,8 +777,12 @@ func TestSteeringExecDoneBarrierWaitsForFinalizeBeforeRevising(t *testing.T) {
 		t.Fatalf("finalization did not release barrier: wait=%q target=%+v", m.steerWaitRunID, m.steerTarget)
 	}
 	sendAndPump(m, "enter")
-	if m.Mode() != ModeApproval || m.pendingResume == nil || m.pendingResume.ID != old.ID {
-		t.Fatalf("continuation not prepared after finalize: mode=%s err=%q pending=%v", m.Mode(), m.errMsg, m.pendingResume)
+	if m.Mode() != ModeBrief || m.pendingResume == nil || m.pendingResume.ID != old.ID {
+		t.Fatalf("continuation brief not prepared after finalize: mode=%s err=%q pending=%v", m.Mode(), m.errMsg, m.pendingResume)
+	}
+	sendAndPump(m, "a")
+	if m.Mode() != ModeApproval {
+		t.Fatalf("continuation approval not prepared: mode=%s err=%q", m.Mode(), m.errMsg)
 	}
 }
 
@@ -804,14 +832,18 @@ func TestSteeringCrossWorkspacePreviewMatchesApprovalAndPreservesBrief(t *testin
 	}
 	send(m, follow)
 	sendAndPump(m, "enter")
-	if m.Mode() != ModeApproval {
+	if m.Mode() != ModeBrief {
 		t.Fatalf("steer submit mode=%s err=%q", m.Mode(), m.errMsg)
 	}
 	if m.prompt != preview {
-		t.Fatalf("approved prompt differs from preview:\npreview=%q\napproved=%q", preview, m.prompt)
+		t.Fatalf("refined prompt differs from preview:\npreview=%q\nrefined=%q", preview, m.prompt)
 	}
 	if m.workspace != wsB || m.svc.Workspace != wsB {
 		t.Fatalf("workspace not adopted: m=%q svc=%q want %q", m.workspace, m.svc.Workspace, wsB)
+	}
+	sendAndPump(m, "a")
+	if m.Mode() != ModeApproval || m.prompt != preview {
+		t.Fatalf("approval mode=%s prompt differs from preview:\npreview=%q\napproved=%q", m.Mode(), preview, m.prompt)
 	}
 	// Saving the brief during steering must not overwrite the source run's
 	// brief artifact.

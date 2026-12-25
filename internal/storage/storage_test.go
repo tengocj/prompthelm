@@ -355,11 +355,16 @@ func TestSaveRunSanitizesSteeringFieldsAndSummary(t *testing.T) {
 		Headline:    "headline API_TOKEN=headlinesecret123\x1b",
 		Outcome:     "failed API_TOKEN=outcomesecret123\x1b",
 		Usage:       "tokens 5 API_TOKEN=usagesecret123",
+		Elapsed:     "12s API_TOKEN=elapsedsecret123\x1b",
 		Completed:   []string{"done API_TOKEN=completedsecret123\x1b"},
 		Remaining:   []string{"todo API_TOKEN=remainingsecret123"},
+		Failed:      []string{"failed API_TOKEN=failedsecret123\x1b"},
+		Blocked:     []string{"blocked API_TOKEN=blockedsecret123"},
 		Evidence:    []string{"evidence API_TOKEN=evidencesecret123"},
 		Commits:     []string{"commit API_TOKEN=commitsecret123"},
 		Uncommitted: []string{"path API_TOKEN=uncommittedsecret123"},
+		TestResults: []string{"go test API_TOKEN=testsecret123\x1b"},
+		GitPaths:    []string{"a.go API_TOKEN=gitpathsecret123"},
 		NextActions: []string{"next API_TOKEN=nextsecret123\x1b"},
 	}
 	if err := store.SaveRun(r, 100, nil); err != nil {
@@ -373,7 +378,7 @@ func TestSaveRunSanitizesSteeringFieldsAndSummary(t *testing.T) {
 	if strings.ContainsRune(text, 0x1b) {
 		t.Fatalf("control escape persisted:\n%s", text)
 	}
-	for _, secret := range []string{"followsecret123", "reasonsecret123", "headlinesecret123", "outcomesecret123", "usagesecret123", "completedsecret123", "remainingsecret123", "evidencesecret123", "commitsecret123", "uncommittedsecret123", "nextsecret123"} {
+	for _, secret := range []string{"followsecret123", "reasonsecret123", "headlinesecret123", "outcomesecret123", "usagesecret123", "elapsedsecret123", "completedsecret123", "remainingsecret123", "failedsecret123", "blockedsecret123", "evidencesecret123", "commitsecret123", "uncommittedsecret123", "testsecret123", "gitpathsecret123", "nextsecret123"} {
 		if strings.Contains(text, secret) {
 			t.Fatalf("secret %q leaked:\n%s", secret, text)
 		}
@@ -392,10 +397,10 @@ func TestSaveRunSanitizesSteeringFieldsAndSummary(t *testing.T) {
 		t.Fatal("summary lost")
 	}
 	s := loaded.Summary
-	if strings.ContainsRune(s.Headline+s.Outcome+s.Usage, 0x1b) || s.Outcome == "" || len(s.NextActions) != 1 {
+	if strings.ContainsRune(s.Headline+s.Outcome+s.Usage+s.Elapsed, 0x1b) || s.Outcome == "" || s.Elapsed == "" || len(s.NextActions) != 1 {
 		t.Fatalf("summary fields not cleaned: %+v", s)
 	}
-	for _, list := range [][]string{s.Completed, s.Remaining, s.Evidence, s.Commits, s.Uncommitted, s.NextActions} {
+	for _, list := range [][]string{s.Completed, s.Remaining, s.Failed, s.Blocked, s.Evidence, s.Commits, s.Uncommitted, s.TestResults, s.GitPaths, s.NextActions} {
 		for _, v := range list {
 			if !strings.Contains(v, "[REDACTED]") || strings.ContainsRune(v, 0x1b) {
 				t.Fatalf("summary list entry not cleaned: %q", v)

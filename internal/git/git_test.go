@@ -308,3 +308,80 @@ func TestAutoCommitFailureRestoresExactIndex(t *testing.T) {
 		t.Fatalf("pre-existing staged change lost: %q", status)
 	}
 }
+
+func TestAutoCommitSubdirectoryWorkspaceUsesRootRelativePaths(t *testing.T) {
+	dir := initRepo(t)
+	ctx := context.Background()
+	sub := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "x.go"), []byte("package sub\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, dir, "add", "sub/x.go")
+	gitCmd(t, dir, "commit", "-q", "-m", "add sub")
+	if err := os.WriteFile(filepath.Join(sub, "x.go"), []byte("package sub\n// changed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "unrelated.txt"), []byte("keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := Observe(ctx, sub)
+	if len(before.Files) != 2 || before.StatusMap["sub/x.go"] == "" {
+		t.Fatalf("subdir observe: %+v", before)
+	}
+	changed := ChangedSince(Snapshot{IsRepo: true, StatusMap: map[string]string{}}, before)
+	paths := []string{}
+	for _, fc := range changed {
+		if fc.Path == "sub/x.go" {
+			paths = append(paths, fc.Path)
+		}
+	}
+	if len(paths) != 1 {
+		t.Fatalf("subdir changed paths: %+v", changed)
+	}
+	hash, err := AutoCommit(ctx, sub, "sub change", paths)
+	if err != nil || hash == "" {
+		t.Fatalf("subdir AutoCommit hash=%q err=%v", hash, err)
+	}
+	if show := gitCmd(t, dir, "show", "--name-only", "--format=", "HEAD"); strings.TrimSpace(show) != "sub/x.go" {
+		t.Fatalf("subdir commit paths = %q", show)
+	}
+	status := gitCmd(t, dir, "status", "--porcelain")
+	if !strings.Contains(status, "?? unrelated.txt") || strings.Contains(status, "x.go") {
+		t.Fatalf("subdir status unexpected: %q", status)
+	}
+}
+
+func TestAutoCommitPreservesStagedRenameAndUnrelatedStagedUntracked(t *testing.T) {
+	dir := initRepo(t)
+	ctx := context.Background()
+	if err := os.WriteFile(filepath.Join(dir, "c.txt"), []byte("staged user\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, dir, "add", "c.txt")
+	if err := os.WriteFile(filepath.Join(dir, "u.txt"), []byte("untracked user\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, dir, "mv", "a.txt", "moved.txt")
+	// Commit only the rename; unrelated staged/untracked work must survive.
+	hash, err := AutoCommit(ctx, dir, "rename a", []string{"moved.txt"})
+	if err != nil || hash == "" {
+		t.Fatalf("rename AutoCommit hash=%q err=%v", hash, err)
+	}
+	show := gitCmd(t, dir, "show", "--name-status", "--format=", "HEAD")
+	if !strings.Contains(show, "R") || !strings.Contains(show, "a.txt") || !strings.Contains(show, "moved.txt") {
+		t.Fatalf("rename commit name-status = %q", show)
+	}
+	if strings.Contains(show, "c.txt") || strings.Contains(show, "u.txt") {
+		t.Fatalf("rename commit swept unrelated work: %q", show)
+	}
+	status := gitCmd(t, dir, "status", "--porcelain")
+	if !strings.Contains(status, "A  c.txt") || !strings.Contains(status, "?? u.txt") {
+		t.Fatalf("pre-existing staged/untracked work changed: %q", status)
+	}
+	if strings.Contains(status, "moved.txt") || strings.Contains(status, "a.txt") {
+		t.Fatalf("rename left dirty state: %q", status)
+	}
+}

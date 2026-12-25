@@ -137,13 +137,18 @@ type RunSummary struct {
 	Headline      string    `json:"headline"`
 	Outcome       string    `json:"outcome,omitempty"`
 	Usage         string    `json:"usage,omitempty"`
+	Elapsed       string    `json:"elapsed,omitempty"`
 	NextActions   []string  `json:"next_actions,omitempty"`
 	GeneratedAt   time.Time `json:"generated_at"`
 	Completed     []string  `json:"completed,omitempty"`
 	Remaining     []string  `json:"remaining,omitempty"`
+	Failed        []string  `json:"failed,omitempty"`
+	Blocked       []string  `json:"blocked,omitempty"`
 	Evidence      []string  `json:"evidence,omitempty"`
 	Commits       []string  `json:"commits,omitempty"`
 	Uncommitted   []string  `json:"uncommitted,omitempty"`
+	TestResults   []string  `json:"test_results,omitempty"`
+	GitPaths      []string  `json:"git_paths,omitempty"`
 	ChangedFiles  int       `json:"changed_files,omitempty"`
 	FailedAgents  int       `json:"failed_agents,omitempty"`
 	TestsReported int       `json:"tests_reported,omitempty"`
@@ -158,6 +163,9 @@ type FileChange struct {
 	Verified    bool   `json:"verified"`
 	Preexisting bool   `json:"preexisting,omitempty"`
 	Committed   bool   `json:"committed,omitempty"`
+	// CommitHash records the observed commit that last covered this path so
+	// summaries can attribute Git-verified paths to exact commits.
+	CommitHash string `json:"commit_hash,omitempty"`
 }
 
 // Run is the complete persisted state of one execution run.
@@ -694,8 +702,11 @@ func (r *Run) applySideEffects(e event.Event) {
 			step = r.stepByIndex(idx)
 		}
 		if step == nil && !explicit {
+			// An uncorrelated completion only closes an implicit step. Never
+			// let a generic completion close an explicitly indexed step and
+			// turn it into a step-commit trigger.
 			for i := len(r.Steps) - 1; i >= 0; i-- {
-				if r.Steps[i].Status != "completed" {
+				if r.Steps[i].Status != "completed" && !r.Steps[i].Explicit {
 					step = &r.Steps[i]
 					break
 				}
@@ -715,8 +726,12 @@ func (r *Run) applySideEffects(e event.Event) {
 			if step.CompletedAt.IsZero() || e.Time.Before(step.CompletedAt) {
 				step.CompletedAt = e.Time
 			}
-			if explicit {
+			if explicit && !step.Explicit {
 				step.Explicit = true
+				// If an implicit completion already finalized this boundary via
+				// a skipped evidence pass, reopen finalization so the explicit
+				// correlated completion can commit and merge its evidence.
+				step.FinalizedAt = time.Time{}
 			}
 		}
 		if e.Usage != nil {
@@ -932,6 +947,7 @@ func (r *Run) BuildSummary(now time.Time) *RunSummary {
 		GeneratedAt:   now,
 		TestsReported: len(r.Tests),
 	}
+	s.Elapsed = summaryElapsed(r, now)
 	observedPaths := 0
 	for _, f := range r.ChangedFiles {
 		if f.Status != "cleaned" || f.Committed {
@@ -959,15 +975,66 @@ func (r *Run) BuildSummary(now time.Time) *RunSummary {
 	failedTests := map[string]bool{}
 	for _, t := range r.Tests {
 		status := strings.ToLower(t.Status)
+		label := strings.TrimSpace(t.Name + " — " + t.Status)
+		if !strings.Contains(status, "pass") && !strings.Contains(status, "fail") {
+			s.Remaining = append(s.Remaining, "test result reported without pass/fail: "+t.Name)
+		}
 		if strings.Contains(status, "pass") {
 			s.TestsPassed++
 			delete(failedTests, t.Name)
 		} else if strings.Contains(status, "fail") {
 			s.TestsFailed++
 			failedTests[t.Name] = true
-		} else {
-			s.Remaining = append(s.Remaining, "test result reported without pass/fail: "+t.Name)
 		}
+		if !strings.Contains(status, "reported") {
+			label += " (reported)"
+		}
+		if label != "" {
+			s.TestResults = append(s.TestResults, label)
+		}
+	}
+	// Git-verified paths with the commit hash that covers each path when one
+	// is known. Hashes come from observed commit records only; legacy records
+	// without per-path hashes fall back to their step boundary commit.
+	pathHash := map[string]string{}
+	for _, step := range r.Steps {
+		if step.Commit == "" {
+			continue
+		}
+		for _, f := range step.ChangedFiles {
+			if f.Committed {
+				pathHash[f.Path] = step.Commit
+			}
+		}
+	}
+	for _, f := range r.ChangedFiles {
+		if f.Status == "" && f.Path == "" {
+			continue
+		}
+		label := strings.TrimSpace(f.Path)
+		if f.Status != "" {
+			label += " [" + f.Status + "]"
+		}
+		if f.Preexisting {
+			label += " · pre-existing"
+		}
+		switch {
+		case f.Committed:
+			hash := strings.TrimSpace(f.CommitHash)
+			if hash == "" {
+				hash = pathHash[f.Path]
+			}
+			if hash != "" {
+				label += " · commit " + hash
+			} else {
+				label += " · committed"
+			}
+		case f.Status == "cleaned":
+			label += " · cleaned"
+		default:
+			label += " · uncommitted"
+		}
+		s.GitPaths = append(s.GitPaths, label)
 	}
 	listedSteps := 0
 	for _, step := range r.Steps {
@@ -1002,7 +1069,9 @@ func (r *Run) BuildSummary(now time.Time) *RunSummary {
 		s.Evidence = append(s.Evidence, fmt.Sprintf("%d model turn(s) observed (not planned step completion)", r.ModelTurns))
 	}
 	for _, name := range sortedKeys(failedTests) {
-		s.Remaining = append(s.Remaining, "reported test failing: "+name)
+		msg := "reported test failing: " + name
+		s.Remaining = append(s.Remaining, msg)
+		s.Failed = appendUniqueStrings(s.Failed, msg)
 	}
 	if s.FailedAgents > 0 {
 		for _, a := range r.AgentList() {
@@ -1012,13 +1081,49 @@ func (r *Run) BuildSummary(now time.Time) *RunSummary {
 					msg += ": " + a.Error
 				}
 				s.Remaining = append(s.Remaining, msg)
+				s.Failed = appendUniqueStrings(s.Failed, msg)
 			}
 		}
+	}
+	blockedAgents := map[string]bool{}
+	for _, a := range r.AgentList() {
+		if a == nil || a.Status == AgentFailed {
+			continue
+		}
+		if blocker := r.BlockerFor(a.ID); blocker != "" {
+			msg := a.Name + " blocked: " + blocker
+			s.Blocked = appendUniqueStrings(s.Blocked, msg)
+			blockedAgents[a.ID] = true
+		}
+	}
+	for _, w := range r.OpenApprovalWaits() {
+		if w.AgentID != "" && blockedAgents[w.AgentID] {
+			// The agent blocker already describes this approval wait.
+			continue
+		}
+		msg := "approval waiting"
+		if w.AgentID != "" {
+			msg += " for " + w.AgentID
+		}
+		if w.Text != "" {
+			msg += ": " + w.Text
+		}
+		s.Blocked = appendUniqueStrings(s.Blocked, msg)
+	}
+	if r.PermissionDenied {
+		s.Blocked = appendUniqueStrings(s.Blocked, "permission requests were auto-rejected")
 	}
 	if r.Status != StatusCompleted && r.Status != "" {
 		s.Remaining = append(s.Remaining, "run status: "+string(r.Status))
 		if r.Error != "" {
 			s.Remaining = append(s.Remaining, "error: "+r.Error)
+		}
+		if r.Status == StatusFailed || r.Status == StatusIncomplete {
+			msg := "run " + string(r.Status)
+			if r.Error != "" {
+				msg += ": " + r.Error
+			}
+			s.Failed = appendUniqueStrings(s.Failed, msg)
 		}
 	}
 	if r.Status == StatusCompleted && r.Error != "" {
@@ -1191,8 +1296,49 @@ func summaryOutcome(r *Run, s *RunSummary) string {
 	if len(s.NextActions) > 0 {
 		next = strings.Join(s.NextActions, "; ")
 	}
-	return fmt.Sprintf("%s · changed %d · tests %d reported (%d pass, %d fail) · commits %d · remaining %d · %s · next: %s",
-		status, s.ChangedFiles, s.TestsReported, s.TestsPassed, s.TestsFailed, len(s.Commits), len(s.Remaining), tokens, next)
+	elapsed := s.Elapsed
+	if elapsed == "" {
+		elapsed = "unknown"
+	}
+	return fmt.Sprintf("%s · time %s · changed %d · tests %d reported (%d pass, %d fail) · commits %d · completed %d · remaining %d · failed %d · blocked %d · %s · next: %s",
+		status, elapsed, s.ChangedFiles, s.TestsReported, s.TestsPassed, s.TestsFailed, len(s.Commits), len(s.Completed), len(s.Remaining), len(s.Failed), len(s.Blocked), tokens, next)
+}
+
+// summaryElapsed reports observed wall time from run start to end. Unknown or
+// missing timestamps stay explicit instead of reading as zero.
+func summaryElapsed(r *Run, now time.Time) string {
+	if r == nil {
+		return "unknown"
+	}
+	start := r.StartedAt
+	if start.IsZero() {
+		start = r.CreatedAt
+	}
+	if start.IsZero() {
+		return "unknown"
+	}
+	end := r.EndedAt
+	if end.IsZero() {
+		switch r.Status {
+		case StatusCompleted, StatusFailed, StatusCancelled, StatusIncomplete:
+			// Legacy terminal journals may lack EndedAt; use the last persisted
+			// update instead of letting elapsed time grow on every view.
+			if r.UpdatedAt.IsZero() {
+				return "unknown"
+			}
+			end = r.UpdatedAt
+		default:
+			end = now
+		}
+	}
+	d := end.Sub(start)
+	if d < 0 {
+		d = 0
+	}
+	if d < time.Second {
+		return "<1s"
+	}
+	return d.Round(time.Second).String()
 }
 
 func appendUniqueStrings(dst []string, items ...string) []string {

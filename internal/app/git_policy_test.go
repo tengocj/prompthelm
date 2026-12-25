@@ -279,3 +279,51 @@ func TestStepEvidenceReapplyKeepsCommittedAndCleanedNotUncommitted(t *testing.T)
 		}
 	}
 }
+
+func TestGitPoliciesCommitSubdirectoryWorkspaceSafely(t *testing.T) {
+	for _, policy := range []string{settings.GitPolicyEnd, settings.GitPolicyStep} {
+		t.Run(policy, func(t *testing.T) {
+			repo := newRepo(t)
+			sub := filepath.Join(repo, "services", "api")
+			if err := os.MkdirAll(sub, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(sub, "main.go"), []byte("package api\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			gitRun(t, repo, "add", "services/api/main.go")
+			gitRun(t, repo, "commit", "-q", "-m", "add subdir file")
+			if err := os.WriteFile(filepath.Join(repo, "user.txt"), []byte("pre-existing\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			before := git.Observe(context.Background(), sub)
+			svc := policyService(t, sub)
+			r := policyRun(svc, sub, before, policy)
+			if err := os.WriteFile(filepath.Join(sub, "main.go"), []byte("package api\n// run change\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			step := &state.StepBoundary{Index: 1, Label: "implement", Status: "completed", Explicit: true}
+			if policy == settings.GitPolicyStep {
+				r.Append(event.Event{Type: event.StepStarted, AgentID: "root", Name: "implement", Status: "started", Data: map[string]any{"index": 1}}, 100)
+				r.Append(event.Event{Type: event.StepCompleted, AgentID: "root", Name: "implement", Status: "completed", Data: map[string]any{"index": 1}}, 100)
+				step = r.CurrentStep()
+				svc.FinalizeStep(context.Background(), r, step, before)
+				if step.Commit == "" || len(step.Commits) == 0 || step.Commits[0].Trigger != "auto-step" {
+					t.Fatalf("subdir step commit missing: %+v err=%s", step, r.Error)
+				}
+			}
+			svc.FinalizeRunFrom(context.Background(), r, executor.RunResult{ExitCode: 0, Completed: true}, before)
+			if r.Status != state.StatusCompleted || r.Error != "" {
+				t.Fatalf("status=%s err=%q", r.Status, r.Error)
+			}
+			show := gitRun(t, repo, "show", "--name-only", "--format=", "HEAD")
+			if strings.TrimSpace(show) != "services/api/main.go" {
+				t.Fatalf("subdir commit paths = %q", show)
+			}
+			status := gitRun(t, repo, "status", "--porcelain")
+			if strings.Contains(status, "main.go") || !strings.Contains(status, "user.txt") {
+				t.Fatalf("subdir status unexpected: %q", status)
+			}
+		})
+	}
+}

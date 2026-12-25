@@ -329,36 +329,41 @@ type Model struct {
 	trustReturn Mode
 
 	// end summary / sessions
-	summaryReturn      Mode
-	logsReturn         Mode
-	logsText           string
-	logsScroll         int
-	sessions           []executor.SessionInfo
-	sessionsErr        string
-	sessionsLoading    bool
-	sessionsReq        int
-	sessionIdx         int
-	sessionsReturn     Mode
-	sessionInfo        *executor.SessionInfo
-	sessionErr         string
-	sessionErrRunID    string
-	sessionEvReq       int
-	sessionsScope      string
-	sessionZones       []clickZone
-	summaryScroll      int
-	steerTarget        *state.Run
-	steerReturn        Mode
-	steerScroll        int
-	steerShowPrompt    bool
-	steerWaitRunID     string
-	steerFollowUp      string
-	continuationMode   string
-	continuationReason string
-	lastButtonX        int
-	lastButtonID       string
-	lastClickAt        time.Time
-	lastClickMode      Mode
-	lastClickKind      string
+	summaryReturn       Mode
+	logsReturn          Mode
+	logsText            string
+	logsScroll          int
+	sessions            []executor.SessionInfo
+	sessionsErr         string
+	sessionsLoading     bool
+	sessionsReq         int
+	sessionIdx          int
+	sessionsReturn      Mode
+	sessionInfo         *executor.SessionInfo
+	sessionErr          string
+	sessionErrRunID     string
+	sessionEvReq        int
+	sessionsScope       string
+	sessionZones        []clickZone
+	summaryScroll       int
+	steerTarget         *state.Run
+	steerReturn         Mode
+	steerScroll         int
+	steerShowPrompt     bool
+	steerWaitRunID      string
+	steerFollowUp       string
+	followUpOriginal    string
+	followUpBaseline    string
+	followUpSourceBrief *brief.Brief
+	followUpContext     *planner.FollowUpContext
+	followUpPrevContext *steerContextSnapshot
+	continuationMode    string
+	continuationReason  string
+	lastButtonX         int
+	lastButtonID        string
+	lastClickAt         time.Time
+	lastClickMode       Mode
+	lastClickKind       string
 
 	// async per-step Git evidence queue (serialized; never blocks Update)
 	stepQueue        []stepEvidenceTask
@@ -412,7 +417,7 @@ func New(opt Options) *Model {
 	m.composer = NewComposer("Describe the task, or type / for commands…")
 	m.answer = NewComposer("Answer the planner's questions…")
 	m.revise = NewComposer("Describe what to change in the brief…")
-	m.steerComposer = NewComposer("Follow-up or change of direction for this run…")
+	m.steerComposer = NewComposer("Follow up: describe a correction or remaining work for this run…")
 	m.editor = NewComposer("")
 	m.composer.Focus(true)
 	m.layoutComposers()
@@ -858,6 +863,9 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		switch m.mode {
 		case ModeThinking:
+			if m.followUpActive() {
+				return m.cancelFollowUpPlanning("Follow-up planning cancelled — draft preserved; source run unchanged")
+			}
 			if m.cancelPlan != nil {
 				m.cancelPlan()
 				m.cancelPlan = nil
@@ -868,6 +876,9 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, m.setStatus("Planning cancelled — task restored to composer")
 		case ModeQuestions:
 			m.answer.Focus(false)
+			if m.followUpActive() {
+				return m.cancelFollowUpPlanning("Follow-up clarification cancelled — draft preserved; source run unchanged")
+			}
 			m.mode = ModeHome
 			m.restoreTaskToComposer()
 			return m, m.setStatus("Clarification cancelled — task restored to composer")
@@ -1062,7 +1073,7 @@ func (m *Model) modeLabel() string {
 	case ModeLogs:
 		return "run logs"
 	case ModeSteer:
-		return "steer"
+		return "follow up"
 	}
 	return string(m.mode)
 }
@@ -1621,7 +1632,8 @@ var paletteItems = []paletteItem{
 	{"summary", "/summary", "End-of-run summary, evidence, and action menu"},
 	{"sessions", "/sessions", "Discover workspace-scoped OpenCode sessions and usage"},
 	{"logs", "/logs", "Detailed sanitized run log (separate from run overview)"},
-	{"steer", "/steer", "Inspect approved prompt and continue with a follow-up"},
+	{"steer", "/steer", "Follow up on a run: inspect verified work and refine a continuation"},
+	{"followup", "/followup", "Follow up on a run: alias for /steer with planner refinement"},
 	{"trust", "/trust", "Trust or untrust this repository's settings"},
 	{"stop", "/stop", "Cancel the active planning or execution"},
 	{"resume", "/resume", "Open runs and resume a session without replay"},
@@ -1827,8 +1839,9 @@ func (m *Model) viewHelp() string {
 	add("  Any material change re-binds; hash shown on approval.")
 	add("  Hands-free (h or /hands-free): opt-in auto-plan/approve/run.")
 	add("  Git policy: off observe-only; end after run; step per boundary.")
-	add("  Steer (u on run/summary, /steer): inspect approved prompt + verified work; enter stops/waits")
-	add("  before revising (no live inject), resets approval, shows delta; resumes session only if compatible.")
+	add("  Follow up: u on run/summary/runs, /followup or /steer.")
+	add("  Enter stops/waits live runs; planner refines an editable brief; approval resets.")
+	add("  Resume session only if compatible (same workspace/model consent).")
 	body = append(body, m.st.Heading.Render("Slash commands (type at home composer)"))
 	for _, it := range paletteItems {
 		prefix := fmt.Sprintf("  %-10s ", it.Name)
@@ -1854,9 +1867,10 @@ func (m *Model) viewHelp() string {
 	add("  brief: ↑↓ field · e edit · u undo · a approve · h hands-free · r revise · d diff · c copy · s save · p payload")
 	add("  approval: enter approve · u undo · h hands-free · m model · g agent · w dir · b brief · p payload · ↑↓/pg scroll")
 	add("  run: tab focus · ↑↓ select/scroll · enter drill · ←→/h/l fold agents · f filter · / search · x failure")
-	add("       s summary · u steer · d git diff · r runs · p payload · ctrl+c cancel · esc back")
-	add("  summary: ↑↓/pg scroll · enter/v run · u steer · d diff · r runs · n home · c copy · esc back")
-	add("  steer: follow-up · enter stop & wait/prepare · ctrl+p prompt · pgup/pgdn scroll · esc back")
+	add("       s summary · u follow up · d git diff · r runs · p payload · ctrl+c cancel · esc back")
+	add("  summary: ↑↓/pg scroll · enter/v run · u follow up · d diff · r runs · n home · c copy · esc back")
+	add("  follow up: type correction · enter stop & wait / refine with planner · ctrl+p prompt · esc back")
+	add("  runs: u follow up on selected historical run (lineage preserved) · enter view · r resume")
 	add("  sessions: ↑↓ select · enter attach evidence to current run · r refresh · esc back")
 	add("  logs: ↑↓/pg scroll sanitized detailed log · esc back")
 	add("  lists: type to filter · ↑↓/pgup/pgdn/home/end move · enter select · esc back")

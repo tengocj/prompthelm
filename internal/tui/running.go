@@ -964,7 +964,11 @@ func (m *Model) evidenceLines(width int) []string {
 		wrapLine("▲ "+redact.SanitizeLine(run.StepSkipNote), m.st.Warning.Render)
 	}
 	if run.ResumeOf != "" {
-		line := "Resume of " + redact.SanitizeLine(run.ResumeOf) + " · session " + orDash(redact.SanitizeLine(run.SessionID))
+		prefix := "Continuation of "
+		if run.FollowUp != "" {
+			prefix = "Follow up of "
+		}
+		line := prefix + redact.SanitizeLine(run.ResumeOf) + " · session " + orDash(redact.SanitizeLine(run.SessionID))
 		if run.Continuation != "" {
 			line += " · " + redact.SanitizeLine(run.Continuation)
 		}
@@ -1275,11 +1279,11 @@ func (m *Model) viewRunning() string {
 	if mh < 3 {
 		mh = 3
 	}
-	hints := "tab focus · ↑↓ select/scroll · enter drill · ←→ fold · f filter · / search · x failure · s summary · u steer · d diff · r runs · esc"
+	hints := "tab focus · ↑↓ select/scroll · enter drill · ←→ fold · f filter · / search · x failure · s summary · u follow up · d diff · r runs · esc"
 	if active {
-		hints = "u steer · tab focus · r runs · p payload · ctrl+c cancel · esc detach · s summary · ↑↓ select/scroll · enter drill · ←→ fold · f filter · / search · x failure · d diff"
+		hints = "u follow up · tab focus · r runs · p payload · ctrl+c cancel · esc detach · s summary · ↑↓ select/scroll · enter drill · ←→ fold · f filter · / search · x failure · d diff"
 	} else if m.running {
-		hints = "active " + redact.SanitizeLine(m.activeRun.ID) + " · ctrl+c cancels · r runs · p payload · ↑↓ scroll · ←→ fold · f filter · / search · x failure · s summary · u steer · d diff · esc"
+		hints = "active " + redact.SanitizeLine(m.activeRun.ID) + " · ctrl+c cancels · r runs · p payload · ↑↓ scroll · ←→ fold · f filter · / search · x failure · s summary · u follow up · d diff · esc"
 	}
 
 	w := m.w
@@ -2576,6 +2580,18 @@ func (m *Model) updateRuns(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, nil
+	case "u":
+		if len(m.runs) == 0 {
+			return m, m.setError("No saved run to follow up on")
+		}
+		if m.runIdx >= len(m.runs) {
+			m.runIdx = len(m.runs) - 1
+		}
+		r := m.runs[m.runIdx]
+		m.run = r
+		m.fromRuns = true
+		m.syncCollapsedFromRun(r)
+		return m.openSteer(ModeRuns)
 	case "r":
 		if len(m.runs) == 0 {
 			return m, nil
@@ -2732,7 +2748,17 @@ func (m *Model) viewRuns() string {
 			session = " · session " + clipPlain(redact.SanitizeLine(r.SessionID), 18)
 		}
 		if r.ResumeOf != "" {
-			session += " · resume of " + redact.SanitizeLine(r.ResumeOf)
+			kind := "continuation"
+			if r.FollowUp != "" {
+				kind = "follow-up"
+			}
+			session += " · " + kind + " of " + redact.SanitizeLine(r.ResumeOf)
+			switch r.Continuation {
+			case "fresh":
+				session += " (fresh)"
+			case "session":
+				session += " (resumed session)"
+			}
 		}
 		line := fmt.Sprintf("%s%s %-10s %s  %s  %s%s", sel, g, label, redact.SanitizeLine(r.ID), r.CreatedAt.Local().Format("01-02 15:04"), redact.SanitizeLine(summary), session)
 		rowY := 2 + len(body)
@@ -2762,10 +2788,22 @@ func (m *Model) viewRuns() string {
 	}
 	sessionLine := "session " + session
 	if selected.ResumeOf != "" {
-		sessionLine += " · resume of " + redact.SanitizeLine(selected.ResumeOf)
+		kind := "continuation"
+		if selected.FollowUp != "" {
+			kind = "follow-up"
+		}
+		sessionLine += " · " + kind + " of " + redact.SanitizeLine(selected.ResumeOf)
+		if selected.Continuation == "fresh" {
+			sessionLine += " (fresh continuation)"
+		} else if selected.Continuation == "session" {
+			sessionLine += " (resumed session)"
+		}
 	}
 	if selected.ResumedSession {
 		sessionLine += " · resumed without replay"
+	}
+	if selected.FollowUp != "" {
+		sessionLine += " · follow-up: " + redact.Clean(selected.FollowUp)
 	}
 	body = append(body, "", clipANSI(m.st.Heading.Render("Selected ")+m.st.Text.Render(clipPlain(selected.ID+" · "+m.st.StatusLabel(mapRunStatus(status)), max(12, m.w-9))), m.w))
 	body = append(body, clipANSI(m.st.Muted.Render("  "+clipPlain(sessionLine, max(12, m.w-2))), m.w))
@@ -2779,7 +2817,7 @@ func (m *Model) viewRuns() string {
 		prompt = prompt[:i]
 	}
 	body = append(body, clipANSI(m.st.Muted.Render(clipPlain("  prompt "+orDash(redact.SanitizeLine(prompt)), max(12, m.w))), m.w))
-	hints := "↑↓/pg/home/end select · enter view · r resume · d git diff · R refresh · esc back"
+	hints := "↑↓ select · enter view · u follow up · r resume · d diff · R refresh · esc back"
 	return m.frame(body, hints)
 }
 

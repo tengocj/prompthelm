@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -291,31 +292,98 @@ func AutoCommit(ctx context.Context, dir, message string, paths []string) (strin
 	if len(paths) == 0 {
 		return "", nil
 	}
+	// Observed paths are repository-root relative. Run staging and committing
+	// from the repository root so a workspace rooted in a subdirectory still
+	// resolves those pathspecs exactly once (git -C <subdir> would reinterpret
+	// them relative to the subdirectory).
+	root := dir
+	if top, err := runGit(ctx, dir, "rev-parse", "--show-toplevel"); err == nil && strings.TrimSpace(top) != "" {
+		root = strings.TrimSpace(top)
+	}
+	addPaths := uniqueSorted(paths)
+	if len(addPaths) == 0 {
+		return "", nil
+	}
+	// A staged rename/copy is recorded by porcelain only at its destination
+	// path (the source is a separate NUL record). Include the source path in
+	// the commit pathspec so committing the destination does not leave the
+	// deletion behind. The source may no longer exist in the worktree, so it
+	// is only added to the commit pathspec, not to `git add`.
+	commitPaths := uniqueSorted(expandRenameSources(ctx, root, append([]string(nil), addPaths...)))
 	// Snapshot the real index before staging anything so a failed add or
 	// commit restores the exact pre-existing index (including already-staged
 	// changes and unborn repositories with no HEAD to reset against).
-	indexPath, indexData, indexExisted := snapshotIndex(ctx, dir)
+	indexPath, indexData, indexExisted := snapshotIndex(ctx, root)
 	restore := func() {
-		restoreIndex(dir, indexPath, indexData, indexExisted)
+		restoreIndex(root, indexPath, indexData, indexExisted)
 	}
-	args := append([]string{"add", "-A", "--"}, paths...)
-	if _, err := runGit(ctx, dir, args...); err != nil {
+	args := append([]string{"add", "-A", "--"}, addPaths...)
+	if _, err := runGit(ctx, root, args...); err != nil {
 		restore()
 		return "", fmt.Errorf("git add: %w", err)
 	}
 	if message == "" {
 		message = "prompthelm: apply reviewed brief"
 	}
-	commitArgs := append([]string{"commit", "-m", message, "--"}, paths...)
-	if _, err := runGit(ctx, dir, commitArgs...); err != nil {
+	commitArgs := append([]string{"commit", "-m", message, "--"}, commitPaths...)
+	if _, err := runGit(ctx, root, commitArgs...); err != nil {
 		restore()
 		return "", fmt.Errorf("git commit: %w", err)
 	}
-	head, err := runGit(ctx, dir, "rev-parse", "--short", "HEAD")
+	head, err := runGit(ctx, root, "rev-parse", "--short", "HEAD")
 	if err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(head), nil
+}
+
+// expandRenameSources adds the source path of staged rename/copy records whose
+// destination is one of paths. Plain moves show up as independent deleted and
+// untracked records already, while `git mv`/staged renames only expose the
+// destination through Observe.
+func expandRenameSources(ctx context.Context, root string, paths []string) []string {
+	wanted := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		wanted[p] = true
+	}
+	status, err := runGit(ctx, root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+	if err != nil {
+		return paths
+	}
+	records := strings.Split(status, "\x00")
+	for i := 0; i < len(records); i++ {
+		rec := records[i]
+		if len(rec) < 4 || rec[2] != ' ' {
+			continue
+		}
+		code := rec[:2]
+		dest := rec[3:]
+		if code[0] == 'R' || code[0] == 'C' {
+			if i+1 < len(records) {
+				orig := records[i+1]
+				i++
+				if wanted[dest] && orig != "" && !wanted[orig] {
+					paths = append(paths, orig)
+					wanted[orig] = true
+				}
+			}
+		}
+	}
+	return paths
+}
+
+func uniqueSorted(in []string) []string {
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // snapshotIndex reads the repository index file before an auto-commit so a

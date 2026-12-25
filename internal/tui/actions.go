@@ -136,7 +136,7 @@ func (m *Model) actions() []action {
 		controls := []action{
 			primaryAction("Inspect", "enter"),
 			secondaryAction("Diff", "d"),
-			secondaryAction("Steer", "u"),
+			secondaryAction("Follow up", "u"),
 			secondaryAction("Summary", "s"),
 		}
 		if m.isActiveRun(m.run) {
@@ -163,9 +163,13 @@ func (m *Model) actions() []action {
 		if m.steerShowPrompt {
 			return []action{secondaryAction("Back", "esc")}
 		}
-		submit := "Continue"
-		if m.running {
-			submit = "Stop & revise"
+		submit := "Refine follow-up"
+		if m.steerTarget != nil && m.steerTargetLive(m.steerTarget) {
+			if m.steerWaitRunID == m.steerTarget.ID {
+				submit = "Waiting…"
+			} else {
+				submit = "Stop & refine"
+			}
 		}
 		return []action{
 			primaryAction(submit, "enter"),
@@ -184,6 +188,7 @@ func (m *Model) actions() []action {
 	case ModeRuns:
 		return []action{
 			primaryAction("Open", "enter"),
+			secondaryAction("Follow up", "u"),
 			secondaryAction("Resume", "r"),
 			secondaryAction("Diff", "d"),
 			secondaryAction("Back", "esc"),

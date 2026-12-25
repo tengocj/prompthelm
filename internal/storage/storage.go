@@ -224,11 +224,16 @@ func sanitizeRunCopy(r *state.Run) *state.Run {
 		sc.Headline = redact.Clean(sc.Headline)
 		sc.Outcome = redact.Clean(sc.Outcome)
 		sc.Usage = redact.Clean(sc.Usage)
+		sc.Elapsed = redact.SanitizeLine(sc.Elapsed)
 		sc.Completed = cleanStringSlice(sc.Completed)
 		sc.Remaining = cleanStringSlice(sc.Remaining)
+		sc.Failed = cleanStringSlice(sc.Failed)
+		sc.Blocked = cleanStringSlice(sc.Blocked)
 		sc.Evidence = cleanStringSlice(sc.Evidence)
 		sc.Commits = cleanStringSlice(sc.Commits)
 		sc.Uncommitted = cleanStringSlice(sc.Uncommitted)
+		sc.TestResults = cleanStringSlice(sc.TestResults)
+		sc.GitPaths = cleanStringSlice(sc.GitPaths)
 		sc.NextActions = cleanStringSlice(sc.NextActions)
 		cp.Summary = &sc
 	}
@@ -298,6 +303,7 @@ func sanitizeRunCopy(r *state.Run) *state.Run {
 	for i, f := range r.ChangedFiles {
 		f.Path = redact.SanitizeLine(f.Path)
 		f.Status = redact.SanitizeLine(f.Status)
+		f.CommitHash = redact.SanitizeLine(f.CommitHash)
 		cp.ChangedFiles[i] = f
 	}
 	cp.ApprovalWaits = make([]state.ApprovalWait, len(r.ApprovalWaits))

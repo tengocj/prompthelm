@@ -28,6 +28,21 @@ type Turn struct {
 	Text string `json:"text"`
 }
 
+// FollowUpContext carries sanitized evidence from an earlier run so a
+// follow-up refinement preserves the original intent, avoids replaying
+// completed work, and addresses remaining/failed/blocked items.
+type FollowUpContext struct {
+	SourceRunID    string
+	SourceStatus   string
+	OriginalIntent string
+	ApprovedPrompt string
+	Evidence       []string
+	Completed      []string
+	Remaining      []string
+	Failed         []string
+	Blocked        []string
+}
+
 // Request is a single planning turn. The adapter runs the planner in
 // IsolatedDir with read-only, tool-restricted settings.
 type Request struct {
@@ -38,6 +53,9 @@ type Request struct {
 	Model         string
 	Revision      bool
 	PreviousBrief *brief.Brief
+	// FollowUp is set when refining an operator's ordinary-language follow-up
+	// or correction against a previous run.
+	FollowUp *FollowUpContext
 	// GitPolicy is the effective runtime Git policy PromptHelm enforces
 	// (off, end, or step). Generated prose must not conflict with it.
 	GitPolicy string

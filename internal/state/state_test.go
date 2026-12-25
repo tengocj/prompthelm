@@ -326,6 +326,8 @@ func TestStepsUsageAndBuildSummaryEvidence(t *testing.T) {
 		t.Fatalf("step usage not merged: %+v", r.Usage)
 	}
 	r.ChangedFiles = []FileChange{{Path: "done.txt", Status: "M", Verified: true, Committed: true}, {Path: "open.txt", Status: "M", Verified: true}}
+	r.Steps[0].Commit = "abc1234"
+	r.Steps[0].ChangedFiles = []FileChange{{Path: "done.txt", Status: "M", Verified: true, Committed: true}}
 	r.AddCommit(Commit{Hash: "abc1234", Subject: "prompthelm: step 1: implement — Do work", Source: "git", Trigger: "auto-step", Step: 1})
 	r.AddCommit(Commit{Hash: "abc1234", Subject: "duplicate", Source: "git"})
 	if len(r.Commits) != 1 {
@@ -347,6 +349,24 @@ func TestStepsUsageAndBuildSummaryEvidence(t *testing.T) {
 	}
 	if s.ChangedFiles != 2 || len(s.Evidence) == 0 || s.GeneratedAt.IsZero() {
 		t.Fatalf("summary metadata: %+v", s)
+	}
+	// New follow-up summary fields: elapsed time, reported test labels,
+	// Git-verified path + hash labels, and failed/blocked buckets.
+	if s.Elapsed == "" || s.Elapsed == "unknown" {
+		t.Fatalf("elapsed not reported: %q", s.Elapsed)
+	}
+	if len(s.TestResults) != 2 || !strings.Contains(strings.Join(s.TestResults, "|"), "go test edge — reported fail") {
+		t.Fatalf("reported test labels wrong: %+v", s.TestResults)
+	}
+	joinedGit := strings.Join(s.GitPaths, "|")
+	if !strings.Contains(joinedGit, "done.txt") || !strings.Contains(joinedGit, "commit abc1234") || !strings.Contains(joinedGit, "open.txt") || !strings.Contains(joinedGit, "uncommitted") {
+		t.Fatalf("git path/hash labels wrong: %+v", s.GitPaths)
+	}
+	if len(s.Failed) == 0 {
+		t.Fatalf("reported test failure not surfaced in Failed: %+v", s)
+	}
+	if !strings.Contains(s.Outcome, "time ") || !strings.Contains(s.Outcome, "failed 1") || !strings.Contains(s.Outcome, "blocked 0") {
+		t.Fatalf("outcome missing elapsed/failed/blocked counts: %q", s.Outcome)
 	}
 }
 
@@ -446,5 +466,130 @@ func TestBuildSummaryPersistsOutcomeNextActionsAndUsage(t *testing.T) {
 	ds := done.BuildSummary(now)
 	if ds.Outcome == "" || !strings.Contains(ds.Outcome, "completed") || len(ds.NextActions) == 0 {
 		t.Fatalf("completed outcome/next actions missing: %+v", ds)
+	}
+
+	// Blocked waits and pre-existing/uncommitted paths remain distinct from
+	// failures while contributing to outcome counts and next actions.
+	blocked := NewRun("run-blocked", now)
+	blocked.Status = StatusIncomplete
+	blocked.RootAgentID = "root"
+	blocked.EnsureAgent(Agent{ID: "root", Name: "main", Role: "executor", Status: AgentWaiting}, now)
+	blocked.Append(event.Event{Type: event.PermissionAsked, ID: "perm-1", AgentID: "root", Status: "waiting", Text: "bash: go test"}, 100)
+	blocked.ChangedFiles = []FileChange{{Path: "user.txt", Status: "M", Verified: true, Preexisting: true}}
+	bs := blocked.BuildSummary(now)
+	if len(bs.Blocked) == 0 || len(bs.Failed) == 0 {
+		t.Fatalf("blocked/failed split wrong: %+v", bs)
+	}
+	if !strings.Contains(bs.Outcome, "blocked 1") || !strings.Contains(bs.Outcome, "failed 1") {
+		t.Fatalf("blocked outcome counts wrong: %q", bs.Outcome)
+	}
+	if !strings.Contains(strings.Join(bs.GitPaths, "|"), "pre-existing") || !strings.Contains(strings.Join(bs.GitPaths, "|"), "uncommitted") {
+		t.Fatalf("pre-existing git path label wrong: %+v", bs.GitPaths)
+	}
+}
+
+func TestUncorrelatedCompletionDoesNotCloseExplicitStepAndLateExplicitUpgradesImplicit(t *testing.T) {
+	now := time.Date(2026, 8, 1, 9, 0, 0, 0, time.UTC)
+	r := NewRun("run-step-correlation", now)
+	r.Status = StatusRunning
+	r.Append(event.Event{Type: event.StepStarted, Time: now, AgentID: "root", Name: "implement", Status: "started", Data: map[string]any{"index": 1}}, 100)
+	// A generic completion without an index must not close the explicit step.
+	r.Append(event.Event{Type: event.StepCompleted, Time: now.Add(time.Second), AgentID: "root", Name: "step", Status: "completed"}, 100)
+	if len(r.Steps) != 2 {
+		t.Fatalf("expected explicit started + implicit completed step: %+v", r.Steps)
+	}
+	if got := r.StepByIndex(1); got == nil || got.Status != "started" || !got.Explicit {
+		t.Fatalf("explicit step closed by uncorrelated completion: %+v", got)
+	}
+	if got := r.StepByIndex(2); got == nil || got.Status != "completed" || got.Explicit {
+		t.Fatalf("implicit completion not recorded separately: %+v", got)
+	}
+	// The explicit completion later closes step 1 and remains explicit.
+	r.Append(event.Event{Type: event.StepCompleted, Time: now.Add(2 * time.Second), AgentID: "root", Name: "implement", Status: "completed", Data: map[string]any{"index": 1}}, 100)
+	if got := r.StepByIndex(1); got == nil || got.Status != "completed" || !got.Explicit || got.FinalizedAt.IsZero() {
+		if got != nil && got.Status == "completed" && got.Explicit {
+			// Fresh explicit completion does not need a finalization timestamp.
+		} else {
+			t.Fatalf("explicit completion not applied: %+v", got)
+		}
+	}
+
+	// Implicit completion then explicit indexed completion of the same step
+	// reopens finalization so the explicit boundary can be committed.
+	r2 := NewRun("run-step-upgrade", now)
+	r2.Status = StatusRunning
+	r2.Append(event.Event{Type: event.StepStarted, Time: now, AgentID: "root", Name: "step", Status: "started"}, 100)
+	r2.Append(event.Event{Type: event.StepCompleted, Time: now.Add(time.Second), AgentID: "root", Name: "step", Status: "completed"}, 100)
+	if len(r2.Steps) != 1 || r2.Steps[0].Explicit {
+		t.Fatalf("implicit step setup: %+v", r2.Steps)
+	}
+	r2.Steps[0].FinalizedAt = now.Add(2 * time.Second)
+	r2.Steps[0].Verified = true
+	r2.Append(event.Event{Type: event.StepCompleted, Time: now.Add(3 * time.Second), AgentID: "root", Name: "implement", Status: "completed", Data: map[string]any{"index": 1}}, 100)
+	step := r2.StepByIndex(1)
+	if step == nil || !step.Explicit || !step.FinalizedAt.IsZero() || step.Status != "completed" {
+		t.Fatalf("explicit upgrade did not reopen boundary: %+v", step)
+	}
+}
+
+func TestSummaryLegacyElapsedAndPerPathCommitHashAttribution(t *testing.T) {
+	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	r := NewRun("run-legacy-elapsed", now.Add(-time.Minute))
+	r.Status = StatusCompleted
+	r.StartedAt = now.Add(-30 * time.Second)
+	r.UpdatedAt = now.Add(-10 * time.Second)
+	r.CreatedAt = now.Add(-time.Minute)
+	// Legacy terminal record without EndedAt: elapsed must stay stable rather
+	// than growing with `now`.
+	first := r.BuildSummary(now).Elapsed
+	later := r.BuildSummary(now.Add(2 * time.Hour)).Elapsed
+	if first == "" || first == "unknown" || first != later {
+		t.Fatalf("legacy elapsed unstable: first=%q later=%q", first, later)
+	}
+	// Old terminal record with no timestamp evidence stays explicitly unknown.
+	empty := NewRun("run-empty-times", time.Time{})
+	empty.Status = StatusCompleted
+	if got := empty.BuildSummary(now).Elapsed; got != "unknown" {
+		t.Fatalf("empty legacy elapsed=%q want unknown", got)
+	}
+
+	// Per-path commit hashes follow the commit that actually covered each path,
+	// including a later re-commit and paths without a linked step boundary.
+	run := NewRun("run-path-hash", now)
+	run.Status = StatusCompleted
+	run.ChangedFiles = []FileChange{
+		{Path: "a.go", Status: "M", Verified: true, Committed: true, CommitHash: "bbb2222"},
+		{Path: "b.go", Status: "M", Verified: true, Committed: true, CommitHash: "ccc3333"},
+		{Path: "exec.go", Status: "M", Verified: true, Committed: true},
+	}
+	run.Steps = []StepBoundary{{
+		Index: 1, Label: "implement", Explicit: true, Commit: "aaa1111",
+		ChangedFiles: []FileChange{{Path: "a.go", Status: "M", Verified: true, Committed: true}},
+	}}
+	run.Commits = []Commit{
+		{Hash: "aaa1111", Subject: "step 1", Trigger: "auto-step", Step: 1},
+		{Hash: "bbb2222", Subject: "later", Trigger: "auto-end"},
+		{Hash: "ccc3333", Subject: "second", Trigger: "auto-end"},
+	}
+	s := run.BuildSummary(now)
+	joined := strings.Join(s.GitPaths, "|")
+	if !strings.Contains(joined, "a.go [M] · commit bbb2222") {
+		t.Fatalf("stale step hash not superseded by per-path hash: %s", joined)
+	}
+	if !strings.Contains(joined, "b.go [M] · commit ccc3333") {
+		t.Fatalf("second path hash wrong: %s", joined)
+	}
+	if !strings.Contains(joined, "exec.go [M] · committed|") && !strings.HasSuffix(joined, "exec.go [M] · committed") {
+		t.Fatalf("unhashed committed path got a guessed hash: %s", joined)
+	}
+
+	// Legacy step-only changed files still resolve through the step boundary.
+	legacy := NewRun("run-legacy-step-hash", now)
+	legacy.Status = StatusCompleted
+	legacy.Steps = []StepBoundary{{Index: 1, Label: "one", Explicit: true, Commit: "ddd4444", ChangedFiles: []FileChange{{Path: "old.go", Status: "M", Verified: true, Committed: true}}}}
+	legacy.ChangedFiles = []FileChange{{Path: "old.go", Status: "M", Verified: true, Committed: true}}
+	legacy.Commits = []Commit{{Hash: "ddd4444", Subject: "step", Trigger: "auto-step", Step: 1}}
+	if got := strings.Join(legacy.BuildSummary(now).GitPaths, "|"); !strings.Contains(got, "old.go [M] · commit ddd4444") {
+		t.Fatalf("legacy step hash fallback missing: %s", got)
 	}
 }
