@@ -228,6 +228,9 @@ func (m *Model) cancelFollowUpPlanning(status string) (tea.Model, tea.Cmd) {
 	}
 	m.planID++
 	m.leaveFollowUpToSteer()
+	if m.qClaim != nil {
+		m.pauseQueueClaim("queued follow-up refinement cancelled — review before resuming")
+	}
 	return m, m.setStatus(status)
 }
 

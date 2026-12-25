@@ -185,6 +185,34 @@ func (m *Model) actions() []action {
 			secondaryAction("New task", "n"),
 			secondaryAction("History", "r"),
 		}
+	case ModeQueue:
+		return []action{
+			primaryAction("Authorize", "enter"),
+			secondaryAction("Add", "a"),
+			secondaryAction("Edit", "e"),
+			secondaryAction("Pause", "space"),
+			secondaryAction("Stop after", "s"),
+			secondaryAction("Clear", "x"),
+			secondaryAction("Reload", "r"),
+			secondaryAction("Back", "esc"),
+		}
+	case ModeQueueConsent:
+		return []action{
+			primaryAction("Authorize batch", "enter"),
+			secondaryAction("Keep awake", "K"),
+			secondaryAction("Back", "esc"),
+		}
+	case ModeQueueAdd, ModeQueueEdit:
+		return []action{
+			primaryAction("Save", "enter"),
+			secondaryAction("Clear", "ctrl+u"),
+			secondaryAction("Back", "esc"),
+		}
+	case ModeQueueClear:
+		return []action{
+			primaryAction("Clear", "enter"),
+			secondaryAction("Back", "esc"),
+		}
 	case ModeRuns:
 		return []action{
 			primaryAction("Open", "enter"),

@@ -438,6 +438,27 @@ func (m *Model) handleMouse(mm tea.MouseMsg) (tea.Model, tea.Cmd) {
 				return m.updateRuns(tea.KeyMsg{Type: tea.KeyEnter})
 			}
 		}
+	case ModeQueue:
+		if z := hit(m.qZones); z != nil && z.Index >= 0 {
+			if m.qState == nil || z.Index >= len(m.qState.Items) {
+				return m, nil
+			}
+			tracked = true
+			double := isDouble("queue-item", z.Index)
+			m.qIdx = z.Index
+			if double {
+				return m.openQueueConsent()
+			}
+		}
+	case ModeQueueClear:
+		if z := hit(m.qClearZones); z != nil && z.Index >= 0 && z.Index < len(queueClearScopes) {
+			tracked = true
+			double := isDouble("queue-clear", z.Index)
+			m.qClearIdx = z.Index
+			if double {
+				return m.updateQueueClear(tea.KeyMsg{Type: tea.KeyEnter})
+			}
+		}
 	}
 	if !tracked {
 		clearClick()
@@ -557,6 +578,22 @@ func (m *Model) handleWheel(up bool) (tea.Model, tea.Cmd) {
 			}
 		} else {
 			m.steerScroll++
+		}
+	case ModeQueue:
+		if up {
+			if m.qIdx > 0 {
+				m.qIdx--
+			}
+		} else if m.qState != nil && m.qIdx < len(m.qState.Items)-1 {
+			m.qIdx++
+		}
+	case ModeQueueConsent:
+		if up {
+			if m.qConsentScroll > 0 {
+				m.qConsentScroll--
+			}
+		} else {
+			m.qConsentScroll++
 		}
 	case ModeRunning:
 		if m.eventFilterOpen {

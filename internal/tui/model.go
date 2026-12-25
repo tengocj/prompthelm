@@ -16,7 +16,9 @@ import (
 	"github.com/prompthelm/prompthelm/internal/event"
 	"github.com/prompthelm/prompthelm/internal/executor"
 	"github.com/prompthelm/prompthelm/internal/git"
+	"github.com/prompthelm/prompthelm/internal/keepawake"
 	"github.com/prompthelm/prompthelm/internal/planner"
+	"github.com/prompthelm/prompthelm/internal/queue"
 	"github.com/prompthelm/prompthelm/internal/redact"
 	"github.com/prompthelm/prompthelm/internal/settings"
 	"github.com/prompthelm/prompthelm/internal/state"
@@ -27,36 +29,41 @@ import (
 type Mode string
 
 const (
-	ModeOnboarding  Mode = "onboarding"
-	ModeHome        Mode = "home"
-	ModeQuestions   Mode = "questions"
-	ModeThinking    Mode = "thinking"
-	ModeBrief       Mode = "brief"
-	ModeBriefEdit   Mode = "brief-edit"
-	ModeRevise      Mode = "revise"
-	ModeContext     Mode = "context"
-	ModePreview     Mode = "preview"
-	ModeExactPrompt Mode = "exact-prompt"
-	ModeActionMenu  Mode = "action-menu"
-	ModeApproval    Mode = "approval"
-	ModeWorkspace   Mode = "workspace"
-	ModeRunning     Mode = "run"
-	ModeModels      Mode = "models"
-	ModeAgents      Mode = "agents"
-	ModeAgentDrill  Mode = "agent-drill"
-	ModeRunSearch   Mode = "run-search"
-	ModeSettings    Mode = "settings"
-	ModeSetEdit     Mode = "settings-edit"
-	ModeRuns        Mode = "runs"
-	ModeDiff        Mode = "diff"
-	ModeHelp        Mode = "help"
-	ModePalette     Mode = "palette"
-	ModeConnect     Mode = "connect"
-	ModeTrust       Mode = "trust"
-	ModeSummary     Mode = "summary"
-	ModeSessions    Mode = "sessions"
-	ModeLogs        Mode = "logs"
-	ModeSteer       Mode = "steer"
+	ModeOnboarding   Mode = "onboarding"
+	ModeHome         Mode = "home"
+	ModeQuestions    Mode = "questions"
+	ModeThinking     Mode = "thinking"
+	ModeBrief        Mode = "brief"
+	ModeBriefEdit    Mode = "brief-edit"
+	ModeRevise       Mode = "revise"
+	ModeContext      Mode = "context"
+	ModePreview      Mode = "preview"
+	ModeExactPrompt  Mode = "exact-prompt"
+	ModeActionMenu   Mode = "action-menu"
+	ModeApproval     Mode = "approval"
+	ModeWorkspace    Mode = "workspace"
+	ModeRunning      Mode = "run"
+	ModeModels       Mode = "models"
+	ModeAgents       Mode = "agents"
+	ModeAgentDrill   Mode = "agent-drill"
+	ModeRunSearch    Mode = "run-search"
+	ModeSettings     Mode = "settings"
+	ModeSetEdit      Mode = "settings-edit"
+	ModeRuns         Mode = "runs"
+	ModeDiff         Mode = "diff"
+	ModeHelp         Mode = "help"
+	ModePalette      Mode = "palette"
+	ModeConnect      Mode = "connect"
+	ModeTrust        Mode = "trust"
+	ModeSummary      Mode = "summary"
+	ModeSessions     Mode = "sessions"
+	ModeLogs         Mode = "logs"
+	ModeSteer        Mode = "steer"
+	ModeQueue        Mode = "queue"
+	ModeQueueConsent Mode = "queue-consent"
+	ModeQueueAdd     Mode = "queue-add"
+	ModeQueueEdit    Mode = "queue-edit"
+	ModeQueueClear   Mode = "queue-clear"
 )
 
 // Options configures the TUI model.
@@ -385,6 +392,28 @@ type Model struct {
 	lastClickMode       Mode
 	lastClickKind       string
 
+	// durable follow-up queue (distinct from the step-evidence queue below)
+	qStore         *queue.Store
+	qState         *queue.Queue
+	qWorkspace     string
+	qErr           string
+	qIdx           int
+	qScroll        int
+	qZones         []clickZone
+	qClearZones    []clickZone
+	qComposer      Composer
+	qEditID        string
+	qReturn        Mode
+	qConsentScroll int
+	qClearIdx      int
+	qClearReturn   Mode
+	qKeepAwake     bool
+	qKeepAwakeCtl  *keepawake.Controller
+	qClaim         *queue.Claim
+	qLastRun       *state.Run
+	qNotices       []string
+	qBusy          bool
+
 	// async per-step Git evidence queue (serialized; never blocks Update)
 	stepQueue        []stepEvidenceTask
 	stepEvidenceBusy bool
@@ -438,9 +467,12 @@ func New(opt Options) *Model {
 	m.answer = NewComposer("Answer the planner's questions…")
 	m.revise = NewComposer("Describe what to change in the brief…")
 	m.steerComposer = NewComposer("Follow up: describe a correction or remaining work for this run…")
+	m.qComposer = NewComposer("Queue a follow-up request…")
+	m.qKeepAwakeCtl = keepawake.New()
 	m.editor = NewComposer("")
 	m.composer.Focus(true)
 	m.layoutComposers()
+	m.initQueue()
 	m.setProject, m.setHasProj, _ = settings.LoadProject(opt.Workspace)
 	if m.setProject.Version == 0 {
 		m.setProject.Version = 1
@@ -799,6 +831,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.steerTarget = run
 		}
 		cmd := m.finishRunStatus(run)
+		if qCmd := m.queueAfterRunFinalized(run); qCmd != nil {
+			cmd = tea.Batch(cmd, qCmd)
+		}
 		if steerStopped {
 			if m.mode == ModeSteer {
 				m.steerScroll = 0
@@ -875,6 +910,8 @@ func (m *Model) layoutComposers() {
 	m.revise.SetMaxLines(5)
 	m.steerComposer.SetWidth(w)
 	m.steerComposer.SetMaxLines(4)
+	m.qComposer.SetWidth(w)
+	m.qComposer.SetMaxLines(4)
 	m.editor.SetWidth(w)
 	m.editor.SetMaxLines(12)
 }
@@ -901,6 +938,9 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.mode = ModeHome
 			m.planID++
 			m.restoreTaskToComposer()
+			if m.qClaim != nil {
+				m.pauseQueueClaim("queued planning cancelled — review before resuming")
+			}
 			return m, m.setStatus("Planning cancelled — task restored to composer")
 		case ModeQuestions:
 			m.answer.Focus(false)
@@ -909,6 +949,9 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			m.mode = ModeHome
 			m.restoreTaskToComposer()
+			if m.qClaim != nil {
+				m.pauseQueueClaim("queued clarification cancelled — review before resuming")
+			}
 			return m, m.setStatus("Clarification cancelled — task restored to composer")
 		case ModeWorkspace:
 			m.editor.Focus(false)
@@ -930,7 +973,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.mode = ret
 			return m, nil
 		default:
-			return m, tea.Quit
+			return m, m.quitModel()
 		}
 	}
 
@@ -939,7 +982,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.mode == ModeRevise || m.mode == ModeContext || m.mode == ModeSetEdit ||
 		m.mode == ModeWorkspace || m.mode == ModePalette || m.mode == ModeModels ||
 		m.mode == ModeAgents || m.mode == ModeOnboarding || m.mode == ModeConnect ||
-		m.mode == ModeRunSearch || m.mode == ModeSteer
+		m.mode == ModeRunSearch || m.mode == ModeSteer || m.mode == ModeQueueAdd || m.mode == ModeQueueEdit
 	if !typing && key == m.svc.Settings.Keys.Palette {
 		m.openPalette()
 		return m, nil
@@ -1019,6 +1062,14 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.updateLogs(msg)
 	case ModeSteer:
 		return m.updateSteer(msg)
+	case ModeQueue:
+		return m.updateQueue(msg)
+	case ModeQueueConsent:
+		return m.updateQueueConsent(msg)
+	case ModeQueueAdd, ModeQueueEdit:
+		return m.updateQueueInput(msg)
+	case ModeQueueClear:
+		return m.updateQueueClear(msg)
 	}
 	return m, nil
 }
@@ -1102,6 +1153,16 @@ func (m *Model) modeLabel() string {
 		return "run logs"
 	case ModeSteer:
 		return "follow up"
+	case ModeQueue:
+		return "follow-up queue"
+	case ModeQueueConsent:
+		return "queue consent"
+	case ModeQueueAdd:
+		return "queue request"
+	case ModeQueueEdit:
+		return "edit queued request"
+	case ModeQueueClear:
+		return "clear queue scope"
 	}
 	return string(m.mode)
 }
@@ -1315,6 +1376,14 @@ func (m *Model) View() string {
 		return m.viewLogs()
 	case ModeSteer:
 		return m.viewSteer()
+	case ModeQueue:
+		return m.viewQueue()
+	case ModeQueueConsent:
+		return m.viewQueueConsent()
+	case ModeQueueAdd, ModeQueueEdit:
+		return m.viewQueueInput()
+	case ModeQueueClear:
+		return m.viewQueueClear()
 	}
 	return ""
 }
@@ -1368,7 +1437,7 @@ func (m *Model) updateOnboarding(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "h":
 		return m, m.setStatus(m.toggleHandsFree())
 	case "q":
-		return m, tea.Quit
+		return m, m.quitModel()
 	}
 	return m, nil
 }
@@ -1425,7 +1494,7 @@ func (m *Model) updateConnect(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		m.mode = ModeHome
 	case "q":
-		return m, tea.Quit
+		return m, m.quitModel()
 	}
 	return m, nil
 }
@@ -1661,6 +1730,7 @@ var paletteItems = []paletteItem{
 	{"sessions", "/sessions", "Discover workspace-scoped OpenCode sessions and usage"},
 	{"logs", "/logs", "Detailed sanitized run log (separate from run overview)"},
 	{"steer", "/steer", "Follow up on a run: inspect verified work and refine a continuation"},
+	{"queue", "/queue", "Durable FIFO follow-up queue and hands-free batch consent"},
 	{"trust", "/trust", "Trust or untrust this repository's settings"},
 	{"stop", "/stop", "Cancel the active planning or execution"},
 	{"copy", "/copy", "Copy the current brief prompt to the clipboard"},
@@ -1768,9 +1838,15 @@ func (m *Model) stopActiveWork() (tea.Model, tea.Cmd) {
 		m.cancelPlan = nil
 		m.planCh = nil
 		m.mode = ModeHome
+		m.queueDisarmQuiet()
+		m.stopQueueKeepAwake()
+		if m.qClaim != nil {
+			m.pauseQueueClaim("queued planning stopped — review before resuming")
+		}
 		return m, m.setStatus("Planning cancelled")
 	case m.running:
 		m.cancelActiveRun()
+		m.stopQueueKeepAwake()
 		return m, nil
 	default:
 		return m, m.setStatus("No active run to stop")

@@ -528,6 +528,9 @@ func (m *Model) handsFreeFallbackBrief() brief.Brief {
 
 func (m *Model) handlePlanDone(msg planDoneMsg) tea.Cmd {
 	if msg.err != nil {
+		if m.qClaim != nil {
+			m.pauseQueueClaim("queued planning failed — review before resuming")
+		}
 		if msg.revision && m.brief != nil {
 			m.mode = ModeBrief
 		} else if m.followUpActive() {
@@ -647,8 +650,13 @@ func (m *Model) handlePlanDone(msg planDoneMsg) tea.Cmd {
 		m.mode = ModeBrief
 		m.errMsg = ""
 		if m.followUpActive() {
-			// Follow-up refinements always land in the editable brief so the
-			// operator sees changes and can edit/revise before approving.
+			if m.qClaim != nil && m.handsFreeEnabled() {
+				if handled, cmd := m.queueAutoApproveFollowUp(); handled {
+					return cmd
+				}
+			}
+			// Follow-up refinements land in the editable brief so the operator
+			// sees changes and can edit/revise before approving.
 			return m.setStatus(fmt.Sprintf("Follow-up refined by %s (brief v%d) — review changes, edit/revise, or approve; source approval reset", m.planner, m.briefVersion))
 		}
 		if m.handsFreeEnabled() {
@@ -658,7 +666,17 @@ func (m *Model) handlePlanDone(msg planDoneMsg) tea.Cmd {
 				m.brief = &cp
 				m.enterApproval()
 				if !m.handsFreeTrusted() {
+					if m.qClaim != nil {
+						m.pauseQueueClaim("hands-free batch needs a trusted workspace")
+					}
 					return m.setStatus("Hands-free setup needs a trusted workspace — trust it in /settings (t) or approve manually")
+				}
+				if route := m.currentRouting(); route.Mode == routing.ModeAsk {
+					m.invalidateApproval("auto agent routing needs fresh discovery")
+					if m.qClaim != nil {
+						m.pauseQueueClaim("auto agent routing needs fresh discovery (" + route.Reason + ")")
+					}
+					return tea.Batch(m.setStatus("Auto agent routing needs fresh discovery ("+route.Reason+") — refreshing; review /queue"), m.discoverAgentsCmd())
 				}
 				// Revalidate consent immediately before launching: the mode must
 				// still be opted in, the workspace trusted, and the approved
@@ -666,14 +684,24 @@ func (m *Model) handlePlanDone(msg planDoneMsg) tea.Cmd {
 				consentHash := m.approvalHash
 				if !m.handsFreeEnabled() || !m.handsFreeTrusted() || consentHash == "" || consentHash != m.approvalFingerprint() {
 					m.invalidateApproval("hands-free consent changed before launch")
+					if m.qClaim != nil {
+						m.pauseQueueClaim("hands-free consent changed before launch")
+					}
 					return m.setStatus("Hands-free consent changed — reconfirm approval before running")
 				}
 				m.tickSeq++
 				return tea.Batch(m.setStatus("Hands-free setup — brief auto-approved; running"), m.startRun(m.tickSeq))
 			}
 			if err := cp.Validate(); err == nil && !m.isDemoExecution() && m.model == "" {
+				if m.qClaim != nil {
+					m.pauseQueueClaim("queued item needs a destination model")
+				}
 				return m.setError("Hands-free setup needs a destination model — press m to choose one, then approve")
 			}
+		}
+		if m.qClaim != nil && m.handsFreeEnabled() && !m.running {
+			m.pauseQueueClaim("hands-free queued brief could not auto-launch — review before resuming")
+			return m.setError("Queue paused: hands-free queued brief could not auto-launch")
 		}
 		return m.setStatus(fmt.Sprintf("Brief ready (v%d) — review, edit, or approve", m.briefVersion))
 	}
@@ -694,6 +722,9 @@ func (m *Model) updateThinking(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.planID++
 		m.mode = ModeHome
 		m.restoreTaskToComposer()
+		if m.qClaim != nil {
+			m.pauseQueueClaim("queued planning cancelled — review before resuming")
+		}
 		return m, m.setStatus("Planning cancelled — task restored to composer")
 	}
 	return m, nil
@@ -745,6 +776,9 @@ func (m *Model) updateQuestions(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.mode = ModeHome
 		m.restoreTaskToComposer()
+		if m.qClaim != nil {
+			m.pauseQueueClaim("queued clarification cancelled — review before resuming")
+		}
 		return m, m.setStatus("Clarification cancelled — task restored to composer")
 	}
 	if m.answer.HandleKey(msg) {
@@ -995,6 +1029,9 @@ func (m *Model) updateBrief(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		if m.followUpActive() {
 			m.leaveFollowUpToSteer()
+			if m.qClaim != nil {
+				m.pauseQueueClaim("queued follow-up review cancelled — review before resuming")
+			}
 			return m, m.setStatus("Follow-up cancelled — draft preserved; source run unchanged")
 		}
 		m.brief = nil
@@ -2321,6 +2358,12 @@ func (m *Model) startRun(tickSeq int) tea.Cmd {
 	if err := m.brief.Validate(); err != nil {
 		return m.setError(err.Error())
 	}
+	if m.qClaim != nil {
+		if ok, reason := m.queueRevalidateClaim(); !ok {
+			m.pauseQueueClaim(reason)
+			return m.setError("Queue item paused: " + reason + " — review in /queue and re-authorize")
+		}
+	}
 	demo := m.isDemoExecution()
 	if !demo && m.model == "" {
 		return m.setError("choose a destination model first (press m)")
@@ -2411,6 +2454,7 @@ func (m *Model) startRun(tickSeq int) tea.Cmd {
 	run.Demo = demo
 	run.Task = m.task
 	run.PromptHash = event.Hash(run.Prompt)
+	m.queueOnClaimAttached(run)
 	run.ApprovedAt = now
 	run.StartedAt = now
 	run.Status = state.StatusRunning
@@ -2518,6 +2562,9 @@ func (m *Model) cancelActiveRun() {
 		m.cancelRun()
 		m.status = "Cancelling run — stopping process group…"
 		m.errMsg = ""
+		// Stopping an active run disarms the queue so no pending follow-up
+		// launches later without fresh explicit review/authorization.
+		m.queueDisarmQuiet()
 	}
 }
 
@@ -2949,6 +2996,8 @@ func (m *Model) executeCommandFrom(id string, ret Mode) (tea.Model, tea.Cmd) {
 		m.summaryScroll = 0
 		m.summaryPinned = false
 		m.mode = ModeSummary
+	case "queue":
+		return m.openQueue(ret)
 	case "steer", "follow-up", "followup":
 		if m.run == nil && m.activeRun == nil {
 			return m, m.setError("No run to steer yet — run or open a task first")
@@ -3029,7 +3078,7 @@ func (m *Model) executeCommandFrom(id string, ret Mode) (tea.Model, tea.Cmd) {
 		m.run.ExecutorModel = m.model
 		return m, m.startPlanning(false, m.task)
 	case "quit":
-		return m, tea.Quit
+		return m, m.quitModel()
 	default:
 		return m, m.setError("Unknown command /" + id + " — try /help or ctrl+k palette")
 	}
