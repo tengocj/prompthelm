@@ -92,7 +92,7 @@ USAGE
 
 PLANNERS (choose one; credentials are reused as-is)
   codex    Codex CLI, read-only via codex exec --sandbox read-only --json
-  claude   Claude Code, read-only via claude -p --permission-mode plan
+  claude   Claude Code, read-only via claude -p --permission-mode plan --tools Read,Glob,Grep
   demo     Built-in deterministic offline planner
 
 EXECUTOR
@@ -116,7 +116,7 @@ FLAGS / ENVIRONMENT
 TUI COMMANDS
   /help /home /run /connect /model /settings /agents /runs /diff /stop /resume
   /context /preview /brief /revise /approve /trust /copy /save /clear /demo /palette /quit
-  /hands-free /summary /sessions /logs /steer
+  /hands-free /summary /sessions /logs /steer /followup /queue
   ctrl+k opens the searchable command palette; ctrl+c cancels active planning/execution.
   Mouse: click selects, double-click opens, wheel scrolls lists and run panes.
   Git commit policy: off (default), end (after a completed run), step (only at explicitly correlated planned step boundaries plus trailing changes).

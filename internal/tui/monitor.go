@@ -76,6 +76,14 @@ func (m *Model) setRunTabScroll(tab string, v int) {
 // replaces the old visual "All agents" row: the all-agents selection remains
 // reachable by keyboard (up/down to row 0) and agent rows stay clickable.
 func (m *Model) tabStripLine(width, baseY int) string {
+	return m.tabStripLineWithNote(width, baseY, "")
+}
+
+// tabStripLineWithNote appends an optional summary scroll note to the tab
+// strip. The note lives on the summary panel's own header row instead of the
+// TIMELINE header so scroll ownership stays unambiguous when pgup/pgdown
+// scroll the Agents summary.
+func (m *Model) tabStripLineWithNote(width, baseY int, note string) string {
 	if width < 10 {
 		width = 10
 	}
@@ -112,6 +120,31 @@ func (m *Model) tabStripLine(width, baseY int) string {
 		m.runTabZones = append(m.runTabZones, clickZone{
 			Y0: baseY, Y1: baseY, X0: start - 1, X1: min(width-1, x), Kind: "run-tab", ID: def.id,
 		})
+	}
+	if note = redact.SanitizeLine(note); note != "" {
+		candidates := []struct{ sep, text string }{
+			{" · ", note},
+			{" ", note},
+		}
+		if trimmed := strings.TrimPrefix(note, "Agents "); trimmed != note {
+			candidates = append(candidates,
+				struct{ sep, text string }{" · ", trimmed},
+				struct{ sep, text string }{" ", trimmed},
+			)
+		}
+		added := false
+		for _, c := range candidates {
+			if x+strWidth(c.sep)+strWidth(c.text) <= width {
+				b.WriteString(m.st.Subtle.Render(c.sep + c.text))
+				added = true
+				break
+			}
+		}
+		if !added {
+			if avail := width - x - 1; avail >= 2 {
+				b.WriteString(m.st.Subtle.Render(" " + clipPlainWords(note, avail)))
+			}
+		}
 	}
 	return clipANSI(b.String(), width)
 }

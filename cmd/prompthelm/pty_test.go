@@ -263,7 +263,13 @@ func TestPTYGuidedDemoFlowMultipleSizes(t *testing.T) {
 			}
 			s.send("\r")
 			s.waitFor("Run completed", 6*time.Second)
-			runWants := []string{"TIMELINE", "Evidence", "synthetic"}
+			runWants := []string{
+				"TIMELINE", "Evidence", "synthetic",
+				"Active agents", "Background jobs (separate", "Approval waits (separate",
+			}
+			if size.cols >= 80 {
+				runWants = append(runWants, "Inactive agents")
+			}
 			waitLabels(0, 6*time.Second, runWants...)
 			runFrame := s.output()
 			for _, want := range runWants {

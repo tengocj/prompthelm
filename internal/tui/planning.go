@@ -402,7 +402,14 @@ func (m *Model) viewHome() string {
 		}
 		body = append(body, prefix+l)
 	}
-	body = append(body, m.st.Subtle.Render("  ── enter plan · ctrl+j newline · paste supported · /help commands"))
+	composerHint := "  ── enter plan · ctrl+j newline · paste supported · /help commands"
+	if strWidth(composerHint) > m.w {
+		composerHint = "  ── enter plan · ctrl+j newline · paste ok · /help commands"
+		if strWidth(composerHint) > m.w {
+			composerHint = clipPlain(composerHint, max(8, m.w))
+		}
+	}
+	body = append(body, m.st.Subtle.Render(composerHint))
 	hints := "type a task or /command · ctrl+k palette · ctrl+o context · /help"
 	return m.frame(body, hints)
 }

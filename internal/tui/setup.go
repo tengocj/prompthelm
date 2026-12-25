@@ -620,6 +620,7 @@ func (m *Model) handleWheel(up bool) (tea.Model, tea.Cmd) {
 			}
 			return m.activateButton("down")
 		}
+		m.followSelAgent = false
 		if up {
 			m.narrowTopScroll = max(0, m.narrowTopScroll-1)
 		} else {
@@ -677,6 +678,8 @@ func (m *Model) selectedAgentID(id string) {
 			break
 		}
 	}
+	m.revealSelAgent = id != ""
+	m.followSelAgent = id != ""
 	m.timelineScroll = -1
 }
 

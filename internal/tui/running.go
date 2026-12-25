@@ -204,6 +204,8 @@ func (m *Model) selectAgentByIndex(idx int) {
 		m.agentIdx = idx
 		m.selAgent = rows[idx-1].ID
 	}
+	m.revealSelAgent = m.selAgent != ""
+	m.followSelAgent = m.selAgent != ""
 	m.timelineScroll = -1
 }
 
@@ -307,7 +309,8 @@ func (m *Model) updateRunning(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case "pgup":
 		if m.activityFocus == 0 {
-			m.narrowTopScroll -= 6
+			m.followSelAgent = false
+			m.narrowTopScroll -= m.summaryPageStep()
 			if m.narrowTopScroll < 0 {
 				m.narrowTopScroll = 0
 			}
@@ -322,7 +325,8 @@ func (m *Model) updateRunning(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case "pgdown", " ":
 		if m.activityFocus == 0 {
-			m.narrowTopScroll += 6
+			m.followSelAgent = false
+			m.narrowTopScroll += m.summaryPageStep()
 		} else if m.timelineScroll >= 0 {
 			m.timelineScroll += 6
 			if m.timelineScroll >= m.timelineMaxScroll() {
@@ -331,12 +335,14 @@ func (m *Model) updateRunning(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case "home":
 		if m.activityFocus == 0 {
+			m.followSelAgent = false
 			m.narrowTopScroll = 0
 		} else {
 			m.timelineScroll = 0
 		}
 	case "end":
 		if m.activityFocus == 0 {
+			m.followSelAgent = false
 			m.narrowTopScroll = 1 << 20
 		} else {
 			m.timelineScroll = -1
@@ -409,6 +415,15 @@ func (m *Model) updateRunning(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
+}
+
+// summaryPageStep pages the Agents summary/tree by a small overlap so narrow
+// windows do not skip selected or failed rows when scrolling one page at a time.
+func (m *Model) summaryPageStep() int {
+	if m.w < 100 {
+		return 4
+	}
+	return 6
 }
 
 func (m *Model) timelineEvents() []event.Event {
@@ -537,7 +552,12 @@ func eventRepeatKey(e event.Event) string {
 }
 
 func (m *Model) eventLines(events []event.Event, withAgent bool) []string {
+	return m.eventLinesAt(events, withAgent, m.w)
+}
+
+func (m *Model) eventLinesAt(events []event.Event, withAgent bool, width int) []string {
 	var out []string
+	width = max(8, width)
 	start := time.Time{}
 	if m.run != nil {
 		start = m.run.StartedAt
@@ -591,9 +611,10 @@ func (m *Model) eventLines(events []event.Event, withAgent bool) []string {
 		default:
 			styledPrefix = m.st.Muted.Render(prefix)
 		}
-		line := styledPrefix + m.st.Text.Render(clipPlain(text, max(8, m.w-strWidth(prefix)-3)))
+		textW := max(1, width-strWidth(prefix))
+		line := styledPrefix + m.st.Text.Render(clipPlain(text, textW))
 
-		out = append(out, line)
+		out = append(out, clipANSI(line, width))
 	}
 	return out
 }
@@ -697,23 +718,49 @@ func (m *Model) blockerFor(a *state.Agent) string {
 	return a.Blocker
 }
 
-// inlineSection renders a section heading followed by its first item on the
-// same line when it has items. This keeps narrow layouts readable while still
-// keeping background jobs and approval waits visually separate from agents.
-func (m *Model) inlineSection(heading string, items []string, width int) []string {
+// inlineSectionLayout is the rendered form of an inline section: the output
+// lines plus the line offset and x-shift of each item so click zones stay
+// aligned whether the heading and first item share a line or stack.
+type inlineSectionLayout struct {
+	lines  []string
+	rows   []int
+	shifts []int
+}
+
+// inlineSection renders a section heading followed by its items. When the
+// heading leaves too little room for a useful first item (split-pane left
+// panes and very narrow terminals), items move to their own lines instead of
+// being clipped to a few cells. This keeps background jobs and approval waits
+// readable while still visually separate from agents.
+func (m *Model) inlineSection(heading string, items []string, width int) inlineSectionLayout {
 	if len(items) == 0 {
-		return nil
+		return inlineSectionLayout{}
 	}
+	const minInlineContent = 30
 	headingStyled := m.st.Heading.Render(heading)
 	// If the heading prefix is styled, clipping the combined raw string is
 	// unsafe; clip only the plain item when the heading leaves room.
 	hw := strWidth(heading) + 3
-	if hw >= width {
-		return []string{clipANSI(headingStyled, width)}
+	stacked := width-hw < minInlineContent
+	out := inlineSectionLayout{}
+	if !stacked {
+		out.lines = append(out.lines, clipANSI(headingStyled+m.st.Subtle.Render(" · ")+clipANSI(items[0], max(4, width-hw)), width))
+		out.rows = append(out.rows, 0)
+		out.shifts = append(out.shifts, hw)
+		for _, item := range items[1:] {
+			out.lines = append(out.lines, clipANSI("  "+clipANSI(item, max(4, width-2)), width))
+			out.rows = append(out.rows, len(out.lines)-1)
+			out.shifts = append(out.shifts, 2)
+		}
+		return out
 	}
-	out := []string{clipANSI(headingStyled+m.st.Subtle.Render(" · ")+clipANSI(items[0], max(4, width-hw)), width)}
-	for _, item := range items[1:] {
-		out = append(out, clipANSI("  "+clipANSI(item, max(4, width-2)), width))
+	// Stack the heading above every item; when even the heading alone does
+	// not fit it is clipped, but items remain visible on following rows.
+	out.lines = append(out.lines, clipANSI(headingStyled, width))
+	for _, item := range items {
+		out.lines = append(out.lines, clipANSI("  "+clipANSI(item, max(4, width-2)), width))
+		out.rows = append(out.rows, len(out.lines)-1)
+		out.shifts = append(out.shifts, 2)
 	}
 	return out
 }
@@ -724,6 +771,14 @@ func (m *Model) agentSectionLines(width int) []string {
 }
 
 func (m *Model) agentSectionLinesAt(width, baseY int) []string {
+	return m.agentSectionLinesWithEvidence(width, baseY, nil, false)
+}
+
+func (m *Model) narrowSummaryLines(width, baseY int) []string {
+	return m.agentSectionLinesWithEvidence(width, baseY, m.evidenceLines(width), true)
+}
+
+func (m *Model) agentSectionLinesWithEvidence(width, baseY int, evidence []string, narrow bool) []string {
 	if m.run == nil {
 		return []string{m.st.Muted.Render("No run loaded.")}
 	}
@@ -735,8 +790,10 @@ func (m *Model) agentSectionLinesAt(width, baseY int) []string {
 	// Clickable tab strip replaces the old visual all-agents row; selection
 	// semantics (row 0 = all agents) are preserved for keyboard and detail.
 	out = append(out, m.tabStripLine(width, baseY))
-	if planLine := m.planSummaryLine(m.run, width, baseY+len(out)); planLine != "" {
-		out = append(out, planLine)
+	if !narrow {
+		if planLine := m.planSummaryLine(m.run, width, baseY+len(out)); planLine != "" {
+			out = append(out, planLine)
+		}
 	}
 
 	renderAgent := func(a *state.Agent) string {
@@ -792,19 +849,16 @@ func (m *Model) agentSectionLinesAt(width, baseY int) []string {
 			items = append(items, renderAgent(a))
 		}
 		bgStart := len(out)
-		const bgHeading = "Background jobs (separate from active agents)"
-		out = append(out, m.inlineSection(bgHeading, items, width)...)
+		bgHeading := "Background jobs (separate from active agents)"
+		if width < 100 {
+			bgHeading = "Background jobs (separate)"
+		}
+		layout := m.inlineSection(bgHeading, items, width)
+		out = append(out, layout.lines...)
 		for i, a := range bg {
-			rowY := baseY + bgStart + i
+			rowY := baseY + bgStart + layout.rows[i]
 			if m.hasAgentChildren(a.ID) {
-				// inlineSection puts the first job after the heading prefix and
-				// later jobs after a two-space indent; keep the fold zone on the
-				// visible marker position for both cases.
-				shift := 2
-				if i == 0 {
-					shift = strWidth(bgHeading) + 3
-				}
-				fx := shift + foldX(a)
+				fx := layout.shifts[i] + foldX(a)
 				m.agentZones = append(m.agentZones, clickZone{Y0: rowY, Y1: rowY, X0: fx, X1: min(max(4, width), fx+4), Kind: "agent-toggle", ID: a.ID, Index: rowIdx})
 			}
 			m.agentZones = append(m.agentZones, clickZone{Y0: rowY, Y1: rowY, X0: 0, X1: max(4, width), Kind: "agent", ID: a.ID, Index: rowIdx})
@@ -836,10 +890,23 @@ func (m *Model) agentSectionLinesAt(width, baseY int) []string {
 			line := g + " " + strings.ToUpper(status) + " " + who + " · " + text + at
 			items = append(items, st.Render(clipPlain(line, width)))
 		}
-		out = append(out, m.inlineSection("Approval waits (separate from agents)", items, width)...)
+		approvalHeading := "Approval waits (separate from agents)"
+		if width < 100 {
+			approvalHeading = "Approval waits (separate)"
+		}
+		layout := m.inlineSection(approvalHeading, items, width)
+		out = append(out, layout.lines...)
+	}
+	evidenceHeadShown := false
+	if narrow && len(evidence) > 0 && len(active) == 0 {
+		// With no live agents, keep the compact Evidence head visible before
+		// the inactive tree at tight sizes so Evidence remains present while
+		// the tree stays reachable via the summary scroll indicator.
+		out = append(out, evidence[0])
+		evidenceHeadShown = true
 	}
 	if len(inactive) > 0 {
-		const inactiveHeading = "Inactive agents"
+		const inactiveHeading = "Inactive agents · done / failed"
 		if m.w < 100 {
 			// Compact narrow layouts share the heading line with the first
 			// inactive row so evidence and timeline stay visible.
@@ -848,15 +915,12 @@ func (m *Model) agentSectionLinesAt(width, baseY int) []string {
 				items = append(items, renderAgent(a))
 			}
 			rowY := baseY + len(out)
-			out = append(out, m.inlineSection(inactiveHeading, items, width)...)
+			layout := m.inlineSection(inactiveHeading, items, width)
+			out = append(out, layout.lines...)
 			for i, a := range inactive {
-				zy := rowY + i
+				zy := rowY + layout.rows[i]
 				if m.hasAgentChildren(a.ID) {
-					shift := 2
-					if i == 0 {
-						shift = strWidth(inactiveHeading) + 3
-					}
-					fx := shift + foldX(a)
+					fx := layout.shifts[i] + foldX(a)
 					m.agentZones = append(m.agentZones, clickZone{Y0: zy, Y1: zy, X0: fx, X1: min(max(4, width), fx+4), Kind: "agent-toggle", ID: a.ID, Index: rowIdx})
 				}
 				m.agentZones = append(m.agentZones, clickZone{Y0: zy, Y1: zy, X0: 0, X1: max(4, width), Kind: "agent", ID: a.ID, Index: rowIdx})
@@ -867,6 +931,20 @@ func (m *Model) agentSectionLinesAt(width, baseY int) []string {
 			for _, a := range inactive {
 				appendAgentRow(a)
 			}
+		}
+	}
+	if narrow {
+		if len(evidence) > 0 {
+			if evidenceHeadShown {
+				out = append(out, evidence[1:]...)
+			} else {
+				out = append(out, evidence...)
+			}
+		}
+		// Keep the plan summary reachable below the evidence/detail rows on
+		// narrow layouts instead of spending the first summary row on it.
+		if planLine := m.planSummaryLine(m.run, width, baseY+len(out)); planLine != "" {
+			out = append(out, planLine)
 		}
 	}
 	return out
@@ -1178,6 +1256,44 @@ func runPaneWidth(width int) int {
 	return min(52, width/2)
 }
 
+// revealAgentScroll adjusts a summary scroll window so the selected agent's
+// row is visible. It only runs after a selection change so manual pgup/pgdown
+// scrolling still lets the user inspect evidence below the tree.
+func revealAgentScroll(zones []clickZone, id string, topY, height, maxStart, start int) int {
+	if maxStart < 0 {
+		maxStart = 0
+	}
+	if start < 0 {
+		start = 0
+	}
+	if start > maxStart {
+		start = maxStart
+	}
+	if id == "" || height <= 0 {
+		return start
+	}
+	for _, z := range zones {
+		if z.Kind != "agent" || z.ID != id {
+			continue
+		}
+		row := z.Y0 - topY
+		if row < start {
+			start = row
+		}
+		if row >= start+height {
+			start = row - height + 1
+		}
+		break
+	}
+	if start < 0 {
+		start = 0
+	}
+	if start > maxStart {
+		start = maxStart
+	}
+	return start
+}
+
 func (m *Model) viewRunning() string {
 	run := m.run
 	if run == nil {
@@ -1214,19 +1330,48 @@ func (m *Model) viewRunning() string {
 	if idBudget < 1 {
 		idBudget = 1
 	}
-	headerParts := []string{
-		glyphText + " Run " + clipPlain(runID, idBudget) + " " + label,
-		"phase " + redact.SanitizeLine(phase),
-		"elapsed " + elapsed,
-		"updated " + updated,
+	compactHeader := m.w < 100
+	buildHeaderParts := func(runWidth int) []string {
+		parts := []string{
+			glyphText + " Run " + clipPlain(runID, runWidth) + " " + label,
+			"phase " + redact.SanitizeLine(phase),
+			"elapsed " + elapsed,
+		}
+		if !active && m.running && m.activeRun != nil {
+			parts = append(parts, "active "+redact.SanitizeLine(m.activeRun.ID)+" continues")
+		}
+		if run.Demo {
+			// Keep the demo marker on the run header so the narrow dashboard does
+			// not spend a separate count line on it and can still show evidence.
+			parts = append(parts, "demo")
+		}
+		return parts
 	}
-	if !active && m.running && m.activeRun != nil {
-		headerParts = append(headerParts, "active "+redact.SanitizeLine(m.activeRun.ID)+" continues")
-	}
-	if run.Demo {
-		// Keep the demo marker on the run header so the narrow dashboard does
-		// not spend a separate count line on it and can still show evidence.
-		headerParts = append(headerParts, "demo")
+	headerParts := buildHeaderParts(idBudget)
+	updatedInCounts := false
+	if compactHeader {
+		// On narrow/medium terminals prefer keeping the updated time on the
+		// run line when it fits; otherwise move it to the counts row instead of
+		// spending a whole extra header row on it (preserving summary/evidence
+		// space at 64 and 80 columns).
+		trial := append(append([]string(nil), headerParts...), "updated "+updated)
+		if lines, truncated := packSegments(trial, width, 1); len(lines) == 1 && !truncated {
+			headerParts = trial
+		} else {
+			updatedInCounts = true
+			// A long run ID can otherwise force phase/elapsed onto a second
+			// row. Narrow the ID first so the identity line stays one row and
+			// the summary/evidence block keeps its compact budget.
+			for n := idBudget; n >= 1; n-- {
+				candidate := buildHeaderParts(n)
+				if lines, truncated := packSegments(candidate, width, 1); len(lines) == 1 && !truncated {
+					headerParts = candidate
+					break
+				}
+			}
+		}
+	} else {
+		headerParts = append(headerParts, "updated "+updated)
 	}
 	headerLines, _ := packSegments(headerParts, width, 2)
 	headerBlock := make([]string, 0, 6)
@@ -1252,6 +1397,9 @@ func (m *Model) viewRunning() string {
 		countParts = append(countParts, fmt.Sprintf("approval waits %d", len(run.ApprovalWaits)))
 	}
 	metaCarriesCounts := m.w < 100 && width >= 80
+	if updatedInCounts {
+		countParts = append(countParts, "updated "+updated)
+	}
 	if !metaCarriesCounts {
 		countParts = append(countParts, inactiveTotal)
 	}
@@ -1350,11 +1498,11 @@ func (m *Model) viewRunning() string {
 	if mh < 3 {
 		mh = 3
 	}
-	hints := "tab focus · ↑↓ select/scroll · enter drill · ←→ fold · f filter · / search · x failure · s summary · u follow up · d diff · r runs · esc"
+	hints := "tab focus · ↑↓ select · enter drill · ←→ fold · f filter · / search · x failure · s summary · u follow up · d diff · r runs · esc"
 	if active {
-		hints = "u follow up · tab focus · r runs · p payload · ctrl+c cancel · esc detach · s summary · ↑↓ select/scroll · enter drill · ←→ fold · f filter · / search · x failure · d diff"
+		hints = "u follow · tab focus · r runs · p payload · ctrl+c · esc detach · s summary · x failure · d diff · f filter · / search · ↑↓ select · enter drill · ←→ fold"
 	} else if m.running {
-		hints = "active " + redact.SanitizeLine(m.activeRun.ID) + " · ctrl+c cancels · r runs · p payload · ↑↓ scroll · ←→ fold · f filter · / search · x failure · s summary · u follow up · d diff · esc"
+		hints = "active " + redact.SanitizeLine(m.activeRun.ID) + " · ctrl+c · r runs · p payload · esc · s summary · x failure · f filter · / search · d diff · u follow · ↑↓ select · ←→ fold"
 	}
 
 	w := m.w
@@ -1405,22 +1553,35 @@ func (m *Model) viewRunning() string {
 		if rightW < 30 {
 			rightW = 30
 		}
-		left := m.leftPaneLines(run, leftW, 2+len(headerBlock))
-		if len(left) > mh {
+		leftAll := m.leftPaneLines(run, leftW, 2+len(headerBlock))
+		left := leftAll
+		if len(leftAll) > mh && mh > 1 {
+			// Reserve the last pane row for an explicit summary scroll
+			// indicator instead of hiding the tail with no feedback.
+			contentH := mh - 1
+			maxStart := len(leftAll) - contentH
+			if m.revealSelAgent {
+				m.narrowTopScroll = revealAgentScroll(m.agentZones, m.selAgent, 2+len(headerBlock), contentH, maxStart, m.narrowTopScroll)
+				m.revealSelAgent = false
+			}
 			if m.narrowTopScroll < 0 {
 				m.narrowTopScroll = 0
 			}
-			maxStart := len(left) - mh
 			if m.narrowTopScroll > maxStart {
 				m.narrowTopScroll = maxStart
 			}
 			start := m.narrowTopScroll
-			left = append([]string(nil), left[start:start+mh]...)
-			m.agentZones = clipZoneRows(m.agentZones, start, mh, 2+len(headerBlock))
-			m.runTabZones = clipZoneRows(m.runTabZones, start, mh, 2+len(headerBlock))
-			m.planZones = clipZoneRows(m.planZones, start, mh, 2+len(headerBlock))
-		} else if m.narrowTopScroll > 0 {
-			m.narrowTopScroll = 0
+			summaryNote := fmt.Sprintf("summary %d-%d of %d · pgup/pgdown scroll", start+1, start+contentH, len(leftAll))
+			left = append([]string(nil), leftAll[start:start+contentH]...)
+			left = append(left, clipANSI(m.st.Subtle.Render(summaryNote), leftW))
+			m.agentZones = clipZoneRows(m.agentZones, start, contentH, 2+len(headerBlock))
+			m.runTabZones = clipZoneRows(m.runTabZones, start, contentH, 2+len(headerBlock))
+			m.planZones = clipZoneRows(m.planZones, start, contentH, 2+len(headerBlock))
+		} else {
+			m.revealSelAgent = false
+			if m.narrowTopScroll > 0 {
+				m.narrowTopScroll = 0
+			}
 		}
 		right := m.rightPaneLines(run, rightW, mh)
 		body := make([]string, 0, len(headerBlock)+mh)
@@ -1441,25 +1602,39 @@ func (m *Model) viewRunning() string {
 		return m.frame(body, hints)
 	}
 
-	// Narrow layout: summary block then timeline window.
+	// Narrow layout: pinned tab strip/summary block then timeline window.
 	body := append([]string{}, headerBlock...)
 	m.agentZones = nil
-	top := m.agentSectionLinesAt(w, 2+len(headerBlock))
-	top = append(top, m.evidenceLines(w)...)
+	baseY := 2 + len(headerBlock)
+	allTop := m.narrowSummaryLines(w, baseY)
+	tabStrip := ""
+	if len(allTop) > 0 {
+		tabStrip = allTop[0]
+		allTop = allTop[1:]
+	} else {
+		tabStrip = m.tabStripLine(w, baseY)
+	}
+	top := append([]string{}, allTop...)
 	budget := m.bodyHeight() - len(headerBlock)
 	if budget < 3 {
 		budget = 3
 	}
-	maxTop := budget - 2
+	// The pinned tab strip, timeline header, and at least one timeline event
+	// row keep their space; the Agents summary scrolls in the remainder.
+	maxTop := budget - 3
 	if maxTop < 1 {
 		maxTop = 1
 	}
 	summaryNote := ""
 	if len(top) > maxTop {
+		maxStart := len(top) - maxTop
+		if m.revealSelAgent {
+			m.narrowTopScroll = revealAgentScroll(m.agentZones, m.selAgent, baseY+1, maxTop, maxStart, m.narrowTopScroll)
+			m.revealSelAgent = false
+		}
 		if m.narrowTopScroll < 0 {
 			m.narrowTopScroll = 0
 		}
-		maxStart := len(top) - maxTop
 		if m.narrowTopScroll > maxStart {
 			m.narrowTopScroll = maxStart
 		}
@@ -1467,20 +1642,31 @@ func (m *Model) viewRunning() string {
 		m.narrowTopScroll = start
 		moreBelow := len(top) - (start + maxTop)
 		top = append([]string(nil), top[start:start+maxTop]...)
-		m.agentZones = clipZoneRows(m.agentZones, start, len(top), 2+len(headerBlock))
-		m.runTabZones = clipZoneRows(m.runTabZones, start, len(top), 2+len(headerBlock))
-		m.planZones = clipZoneRows(m.planZones, start, len(top), 2+len(headerBlock))
+		m.agentZones = clipZoneRows(m.agentZones, start, maxTop, baseY+1)
+		m.planZones = clipZoneRows(m.planZones, start, maxTop, baseY+1)
 		switch {
 		case start > 0 && moreBelow > 0:
-			summaryNote = fmt.Sprintf("↑ pgup · ↓%d pgdown", moreBelow)
+			summaryNote = fmt.Sprintf("Agents ↑pgup ↓%d pgdown", moreBelow)
 		case moreBelow > 0:
-			summaryNote = fmt.Sprintf("↓%d pgdown", moreBelow)
+			summaryNote = fmt.Sprintf("Agents ↓%d pgdown", moreBelow)
 		case start > 0:
-			summaryNote = "↑ pgup"
+			summaryNote = "Agents ↑pgup"
+		}
+	} else {
+		m.revealSelAgent = false
+		if m.narrowTopScroll > 0 {
+			m.narrowTopScroll = 0
 		}
 	}
+	if summaryNote != "" {
+		// Rebuild the tab strip with the scroll note so its click zones stay
+		// registered exactly once while the note remains visible while pinned.
+		m.runTabZones = nil
+		tabStrip = m.tabStripLineWithNote(w, baseY, summaryNote)
+	}
+	body = append(body, tabStrip)
 	body = append(body, top...)
-	timelineHeader := m.timelineHeaderLinesWithNote(w, summaryNote)
+	timelineHeader := m.timelineHeaderLines(w)
 	body = append(body, timelineHeader...)
 	remaining := m.bodyHeight() - len(body)
 	if remaining < 1 {
@@ -1544,7 +1730,7 @@ func (m *Model) eventLinesNarrow(events []event.Event, width int) []string {
 			agent = m.shortAgentName(e.AgentID) + " "
 		}
 		prefix := fmt.Sprintf("%s %-9s %6s %s", glyph, label, offset, agent)
-		bodyW := max(8, width-strWidth(prefix))
+		bodyW := max(1, width-strWidth(prefix))
 		wrapped := wrapPlain(text, bodyW)
 		first := prefix + wrapped[0]
 		style := m.st.Text
@@ -1593,12 +1779,10 @@ func (m *Model) rightPaneLines(run *state.Run, width, height int) []string {
 	if remaining < 1 {
 		remaining = 1
 	}
-	lines := m.eventLines(m.timelineEvents(), false)
+	lines := m.eventLinesAt(m.timelineEvents(), false, width)
 	if len(lines) == 0 {
-		lines = []string{m.st.Muted.Render("  No events match yet.")}
+		lines = []string{m.st.Muted.Render(clipPlain("No events match yet.", width))}
 	}
-	// Right pane is wider than the full terminal clip width assumption in
-	// eventLines; clip to pane width now.
 	win, off := viewport(lines, m.timelineScrollOrBottom(len(lines), remaining), remaining)
 	m.timelineScroll = off
 	for _, l := range win {
@@ -1805,6 +1989,8 @@ func (m *Model) jumpToFailure() tea.Cmd {
 		return m.setStatus("No failures observed in this run")
 	}
 	m.selAgent = target.ID
+	m.revealSelAgent = true
+	m.followSelAgent = true
 	m.agentIdx = 0
 	for i, a := range rows {
 		if a.ID == target.ID {
@@ -2546,6 +2732,10 @@ func (m *Model) viewAgentDrill() string {
 	if m.drillAgentIdx >= listRows {
 		start = m.drillAgentIdx - listRows + 1
 	}
+	if len(agents) > listRows {
+		shownEnd := min(len(agents), start+listRows)
+		body[0] = clipANSI(m.st.Title.Render("Observed agents · drill-down")+m.st.Muted.Render(fmt.Sprintf(" · rows %d-%d of %d · ↑↓ select", start+1, shownEnd, len(agents))), m.w)
+	}
 	for i := start; i < len(agents) && i < start+listRows; i++ {
 		a := agents[i]
 		status := string(a.Status)
@@ -2575,22 +2765,24 @@ func (m *Model) viewAgentDrill() string {
 	if strings.TrimSpace(m.drillQuery) != "" {
 		filterLabel += " · search=" + quoteSearch(m.drillQuery)
 	}
-	body = append(body, clipANSI(m.st.Heading.Render(fmt.Sprintf("Events · filter=%s · %d", filterLabel, len(events))), m.w))
 	lines := m.eventLines(events, false)
-	lines = append(lines, "")
-	// Keep room for the header we've built already? Use remaining rows. We
-	// render a window sized to the body; m.frame clips, so anchor on scroll
-	// but include all lines after the detail block.
-	mh := m.bodyHeight()
-	remaining := mh - len(body)
-	if remaining < 1 {
-		remaining = 1
-	}
 	if len(lines) == 0 {
 		lines = []string{m.st.Muted.Render("  No events match this filter.")}
 	}
+	// Account for the Events heading row when sizing the scroll window; show
+	// the visible line range in that heading so hidden events are discoverable.
+	mh := m.bodyHeight()
+	remaining := mh - len(body) - 1
+	if remaining < 1 {
+		remaining = 1
+	}
 	win, off := viewport(lines, m.drillScroll, remaining)
 	m.drillScroll = off
+	eventHeading := fmt.Sprintf("Events · filter=%s · %d", filterLabel, len(events))
+	if len(lines) > remaining {
+		eventHeading += fmt.Sprintf(" · lines %d-%d · pgup/pgdown", off+1, off+len(win))
+	}
+	body = append(body, clipANSI(m.st.Heading.Render(eventHeading), m.w))
 	body = append(body, win...)
 	hints := "↑↓ agent · f filter · / search · x failure · pgup/pgdn scroll · esc back"
 	return m.frame(body, hints)

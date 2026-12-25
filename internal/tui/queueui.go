@@ -1476,7 +1476,6 @@ func (m *Model) viewQueueConsent() string {
 			body = append(body, m.st.Muted.Render("   "+l))
 		}
 	}
-	body = append(body, "")
 	body = append(body, m.st.Heading.Render("Execution scope"))
 	scopeRows := []struct{ label, val string }{
 		{"Workspace", redact.SanitizeLine(base.Workspace)},

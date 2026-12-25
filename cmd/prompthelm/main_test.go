@@ -52,7 +52,7 @@ func TestVersionHelpAndUnknownCommand(t *testing.T) {
 	if code != 0 || !strings.Contains(out, "USAGE") || !strings.Contains(out, "No telemetry") || !strings.Contains(out, "PLANNERS") {
 		t.Fatalf("help code=%d out=%q", code, out)
 	}
-	for _, want := range []string{"/home", "/run", "--no-color", "--screen", "PROMPTHELM_DARK_BACKGROUND", "/hands-free", "/summary", "/sessions", "/steer", "git_policy=end or step", "hands_free=true"} {
+	for _, want := range []string{"/home", "/run", "--no-color", "--screen", "PROMPTHELM_DARK_BACKGROUND", "/hands-free", "/summary", "/sessions", "/steer", "/followup", "/queue", "--tools Read,Glob,Grep", "git_policy=end or step", "hands_free=true"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("help missing %q", want)
 		}

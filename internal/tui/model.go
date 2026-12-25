@@ -251,6 +251,8 @@ type Model struct {
 	// activity view
 	selAgent        string
 	agentIdx        int
+	revealSelAgent  bool
+	followSelAgent  bool
 	activityFocus   int // 0 agents, 1 timeline
 	timelineScroll  int
 	narrowTopScroll int
@@ -613,6 +615,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.h < 8 {
 			m.h = 8
+		}
+		if m.followSelAgent && m.selAgent != "" {
+			// Selection reveal follows the chosen agent across layout changes
+			// until the user manually scrolls the summary/tree pane.
+			m.revealSelAgent = true
 		}
 		m.layoutComposers()
 		m.resetPointerState()
@@ -1220,7 +1227,17 @@ func prioritizeEscapeHint(parts []string) []string {
 	return out
 }
 
+// footerHeight is 2 rows normally, and expands to 3 while a transient status
+// message is visible so the status row never steals contextual shortcut rows.
+func (m *Model) footerHeight() int {
+	if m.errMsg == "" && m.status != "" {
+		return 3
+	}
+	return 2
+}
+
 func (m *Model) renderFooter(hints string) []string {
+	footerH := m.footerHeight()
 	if m.errMsg != "" {
 		// Errors stay visible until the next action or explicit dismissal.
 		// Wrap them across both footer rows so long planner/OpenCode failures
@@ -1249,34 +1266,37 @@ func (m *Model) renderFooter(hints string) []string {
 		status = m.st.Accent.Render("◆ " + clipPlain(m.status, m.w-2))
 	}
 	parts := prioritizeEscapeHint(strings.Split(hints, " · "))
+	hintRows := footerH
 	if status != "" {
-		hintLine := ""
-		if hints != "" {
-			packed, _ := packSegments(parts, m.w, 1)
-			if len(packed) > 0 {
-				hintLine = m.st.Muted.Render(packed[0])
-			}
-		}
-		return []string{padANSI(status, m.w), padANSI(hintLine, m.w)}
+		hintRows = footerH - 1
 	}
-	// Without a transient status message, both footer rows are available for
-	// shortcuts so narrow terminals keep every key visible instead of clipping
-	// the hint line mid-binding.
-	packed, _ := packSegments(parts, m.w, 2)
-	lines := make([]string, 0, 2)
-	for i := 0; i < 2; i++ {
+	var packed []string
+	if hints != "" && hintRows > 0 {
+		packed, _ = packSegments(parts, m.w, hintRows)
+	}
+	lines := make([]string, 0, footerH)
+	if status != "" {
+		lines = append(lines, padANSI(status, m.w))
+	}
+	for i := 0; i < hintRows; i++ {
 		if i < len(packed) {
 			lines = append(lines, padANSI(m.st.Muted.Render(packed[i]), m.w))
 		} else {
 			lines = append(lines, strings.Repeat(" ", m.w))
 		}
 	}
+	for len(lines) < footerH {
+		lines = append(lines, strings.Repeat(" ", m.w))
+	}
+	if len(lines) > footerH {
+		lines = lines[:footerH]
+	}
 	return lines
 }
 
-// bodyHeight reserves 1 header + 1 rule + 2 footer lines.
+// bodyHeight reserves 1 header + 1 rule + footer rows.
 func (m *Model) bodyHeight() int {
-	h := m.h - 4
+	h := m.h - 2 - m.footerHeight()
 
 	if h < 3 {
 		h = 3
@@ -1286,6 +1306,7 @@ func (m *Model) bodyHeight() int {
 
 func (m *Model) frame(body []string, hints string) string {
 	mh := m.bodyHeight()
+	footerH := m.footerHeight()
 	win, _ := viewport(body, 0, mh)
 	lines := make([]string, 0, m.h)
 	lines = append(lines, m.renderHeader())
@@ -1297,7 +1318,7 @@ func (m *Model) frame(body []string, hints string) string {
 	for _, l := range win {
 		lines = append(lines, padANSI(l, m.w))
 	}
-	for len(lines) < m.h-2 {
+	for len(lines) < m.h-footerH {
 		lines = append(lines, strings.Repeat(" ", m.w))
 	}
 
@@ -1629,6 +1650,27 @@ func (m *Model) viewPlannerList(selected, baseY int) []string {
 	return lines
 }
 
+// onboardMetaLine renders a labelled onboarding metadata row without cutting
+// words in half. Compact values/phrases are chosen by the caller; if a value
+// still exceeds the width it is clipped at a word boundary with an ellipsis.
+func (m *Model) onboardMetaLine(label, value, note string) string {
+	const labelW = 11
+	label = strings.TrimRight(label, " ")
+	pad := label
+	if padW := strWidth(pad); padW < labelW {
+		pad += strings.Repeat(" ", labelW-padW)
+	}
+	budget := max(8, m.w-labelW)
+	if strWidth(value)+strWidth(note) <= budget {
+		return m.st.Muted.Render(pad) + m.st.Text.Render(value) + m.st.Subtle.Render(note)
+	}
+	if strWidth(value) <= budget {
+		rem := budget - strWidth(value)
+		return m.st.Muted.Render(pad) + m.st.Text.Render(value) + m.st.Subtle.Render(clipPlainWords(note, rem))
+	}
+	return m.st.Muted.Render(pad) + m.st.Text.Render(clipPlainWords(value, budget))
+}
+
 func (m *Model) viewOnboarding() string {
 	body := []string{}
 	body = append(body, m.st.Title.Render("Turn a conversation into a reviewed coding brief."))
@@ -1640,13 +1682,21 @@ func (m *Model) viewOnboarding() string {
 	body = append(body, m.viewPlannerList(m.connectIdx, 2+len(body))...)
 	body = append(body, "")
 	ocGlyph, _, ocLine := m.openCodeSummary()
-	body = append(body, m.st.Muted.Render("Executor   ")+m.st.Text.Render("OpenCode")+m.st.Subtle.Render(" · "+clipPlain(ocGlyph+" "+ocLine, max(10, m.w-24))))
+	body = append(body, m.onboardMetaLine("Executor", "OpenCode", " · "+ocGlyph+" "+ocLine))
 	model := m.model
 	if model == "" {
-		model = "(choose with m)"
+		if m.w < 72 {
+			model = "(choose m)"
+		} else {
+			model = "(choose with m)"
+		}
 	}
-	body = append(body, m.st.Muted.Render("Setup      ")+m.st.Text.Render(clipPlain("model "+model+" · agent "+orDash(m.agent), max(10, m.w-11)))+m.st.Subtle.Render(" · "+m.svc.Settings.Permissions+" permissions"))
-	body = append(body, m.st.Muted.Render("Policy     ")+m.st.Text.Render(gitPolicyLabel(m.svc.Settings))+m.st.Subtle.Render(" · setup mode "+m.handsFreeSummary()))
+	body = append(body, m.onboardMetaLine("Setup", "model "+model+" · agent "+orDash(m.agent), " · "+m.svc.Settings.Permissions+" permissions"))
+	policyNote := " · setup mode " + m.handsFreeSummary()
+	if m.w < 72 {
+		policyNote = strings.Replace(policyNote, " · scope ", " · ", 1)
+	}
+	body = append(body, m.onboardMetaLine("Policy", gitPolicyLabel(m.svc.Settings), policyNote))
 	body = append(body, m.st.Muted.Render("Your workspace: ")+clipPlain(m.workspace, max(10, m.w-16)))
 	if m.probeErr != nil {
 		body = append(body, m.st.Warning.Render("▲ Probe: "+clipPlain(redact.SanitizeLine(m.probeErr.Error()), max(10, m.w-10))))
@@ -1916,7 +1966,7 @@ func (m *Model) updateHelp(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) viewHelp() string {
-	body := []string{m.st.Title.Render("PromptHelm help"), ""}
+	body := []string{m.st.Title.Render("PromptHelm help")}
 	add := func(line string) {
 		leading := len(line) - len(strings.TrimLeft(line, " "))
 		cont := leading + 2
@@ -2012,15 +2062,15 @@ func (m *Model) viewHelp() string {
 		wrapped = append(wrapped, clipANSI(l, max(20, m.w)))
 	}
 	mh := m.bodyHeight()
-	win, off := viewport(wrapped, m.helpScroll, mh)
+	win, off, showTop, showBottom := viewportReserved(wrapped, m.helpScroll, mh, false)
 	m.helpScroll = off
-	filled := make([]string, mh)
-	copy(filled, win)
-	if off > 0 {
-		filled[0] = m.st.Subtle.Render(clipPlain("↑ more above — home/pgup", max(8, m.w)))
+	filled := make([]string, 0, mh)
+	if showTop {
+		filled = append(filled, m.st.Subtle.Render(clipPlain("↑ more above — home/pgup", max(8, m.w))))
 	}
-	if off+mh < len(wrapped) {
-		filled[mh-1] = m.st.Subtle.Render(clipPlain("↓ more below — pgdown/end", max(8, m.w)))
+	filled = append(filled, win...)
+	if showBottom {
+		filled = append(filled, m.st.Subtle.Render(clipPlain("↓ more below — pgdown/end", max(8, m.w))))
 	}
 	hints := "↑↓/pgup/pgdn/home/end scroll · esc close"
 	return m.frame(filled, hints)

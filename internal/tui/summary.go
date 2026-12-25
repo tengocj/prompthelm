@@ -297,7 +297,7 @@ func (m *Model) viewSummary() string {
 	}
 	body = append(body, "")
 	body = append(body, clipANSI(m.st.Heading.Render("Actions"), width))
-	for _, l := range wrapPlain("  enter/v view run · u follow up · d git diff · r saved runs · n new task · c copy summary · esc back", width) {
+	for _, l := range wrapPlain("  enter/v view run · u follow up · d git diff · r saved runs · n/home new task · c copy summary · esc back", width) {
 		body = append(body, l)
 	}
 	mh := m.bodyHeight()
@@ -310,16 +310,20 @@ func (m *Model) viewSummary() string {
 		// clamping to an intermediate size and jumping back up.
 		scroll = 1 << 20
 	}
-	win, off := viewport(body, scroll, mh)
+	win, off, showTop, showBottom := viewportReserved(body, scroll, mh, m.summaryPinned)
 	m.summaryScroll = off
-	if off > 0 && len(win) > 0 {
-		win[0] = m.st.Subtle.Render(clipPlain("↑ more above — pgup/home", max(8, width)))
+	viewLines := make([]string, 0, mh)
+	if showTop {
+		// Home is reserved for new-task navigation on this screen; g jumps to
+		// the top of the summary.
+		viewLines = append(viewLines, m.st.Subtle.Render(clipPlain("↑ more above — pgup/g", max(8, width))))
 	}
-	if off+mh < len(body) && len(win) > 0 {
-		win[len(win)-1] = m.st.Subtle.Render(clipPlain("↓ more below — pgdown/end", max(8, width)))
+	viewLines = append(viewLines, win...)
+	if showBottom {
+		viewLines = append(viewLines, m.st.Subtle.Render(clipPlain("↓ more below — pgdown/end", max(8, width))))
 	}
-	hints := "↑↓/pgup/pgdn scroll · enter view run · u follow up · d diff · r runs · n new task · c copy · esc back"
-	return m.frame(win, hints)
+	hints := "↑↓/pgup/pgdn · g top · G/end bottom · enter view run · u follow · d diff · r runs · n/home new task · c copy · esc back"
+	return m.frame(viewLines, hints)
 }
 
 // applySessionEvidence records provider-supplied session totals separately

@@ -37,8 +37,8 @@ func stripANSI(s string) string {
 }
 
 // clipANSI truncates a single line to at most w terminal cells while
-// preserving ANSI escape sequences. It appends a reset when any escape was
-// emitted before the cut.
+// preserving ANSI escape sequences. Truncated content carries an ellipsis so
+// split panes never cut a word or command in half silently.
 func clipANSI(s string, w int) string {
 	if w <= 0 {
 		return ""
@@ -46,7 +46,7 @@ func clipANSI(s string, w int) string {
 	if strWidth(s) <= w {
 		return s
 	}
-	out := ansi.Truncate(s, w, "")
+	out := ansi.Truncate(s, w, "…")
 	if strings.Contains(s, "\x1b") {
 		out += "\x1b[0m"
 	}
@@ -73,6 +73,27 @@ func clipPlain(s string, w int) string {
 		return s
 	}
 	return ansi.Truncate(s, w, "…")
+}
+
+// clipPlainWords clips plain text to width cells, preferring a word boundary
+// and marking truncation with an ellipsis.
+func clipPlainWords(s string, w int) string {
+	if w <= 0 {
+		return ""
+	}
+	if strWidth(s) <= w {
+		return s
+	}
+	if w == 1 {
+		return "…"
+	}
+	prefix := ansi.Truncate(s, w-1, "")
+	if i := strings.LastIndex(prefix, " "); i > 0 {
+		if trimmed := strings.TrimRight(prefix[:i], " "); trimmed != "" {
+			return trimmed + "…"
+		}
+	}
+	return strings.TrimRight(prefix, " ") + "…"
 }
 
 // padANSI clips or pads an ANSI-styled single line to exactly w cells.
@@ -117,7 +138,10 @@ func wrapPlain(s string, width int) []string {
 				continue
 			}
 			ww := strWidth(word)
-			if curW > 0 && curW+ww > width {
+			// Account for the separator space before deciding whether the word
+			// fits; otherwise the composed line exceeds width and later clipping
+			// drops the final characters.
+			if curW > 0 && curW+1+ww > width {
 				flush()
 			}
 			if ww > width {
@@ -195,6 +219,77 @@ func viewport(lines []string, scroll, height int) ([]string, int) {
 		end = len(lines)
 	}
 	return lines[scroll:end], scroll
+}
+
+// viewportReserved returns a clipped window of lines where scroll indicators
+// are given their own rows instead of overwriting content. showTop/showBottom
+// report which indicator rows the caller should render around win; off is the
+// effective scroll offset. pinned keeps the window anchored at the end.
+func viewportReserved(lines []string, scroll, height int, pinned bool) (win []string, off int, showTop, showBottom bool) {
+	if height <= 0 {
+		return nil, 0, false, false
+	}
+	n := len(lines)
+	if n == 0 {
+		return nil, 0, false, false
+	}
+	if n <= height {
+		return append([]string(nil), lines...), 0, false, false
+	}
+	if height == 1 {
+		if pinned {
+			return lines[n-1:], n - 1, false, false
+		}
+		if scroll < 0 {
+			scroll = 0
+		}
+		if scroll > n-1 {
+			scroll = n - 1
+		}
+		return lines[scroll : scroll+1], scroll, false, false
+	}
+	if pinned {
+		contentH := height - 1
+		off = n - contentH
+		if off < 0 {
+			off = 0
+		}
+		return lines[off:n], off, off > 0, false
+	}
+	if scroll < 0 {
+		scroll = 0
+	}
+	if scroll == 0 {
+		contentH := height - 1
+		return lines[:contentH], 0, false, true
+	}
+	rowsNoBottom := height - 1
+	if scroll+rowsNoBottom < n {
+		rows := height - 2
+		if rows < 1 {
+			rows = 1
+		}
+		maxOff := n - rows
+		if scroll > maxOff {
+			scroll = maxOff
+		}
+		if scroll <= 0 {
+			return lines[:max(1, height-1)], 0, false, true
+		}
+		end := scroll + rows
+		if end > n {
+			end = n
+		}
+		return lines[scroll:end], scroll, true, true
+	}
+	maxOff := n - rowsNoBottom
+	if scroll > maxOff {
+		scroll = maxOff
+	}
+	if scroll <= 0 {
+		return lines[:height-1], 0, false, true
+	}
+	return lines[scroll:n], scroll, true, false
 }
 
 // humanSize formats a byte count compactly.

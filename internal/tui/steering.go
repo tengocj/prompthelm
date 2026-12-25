@@ -355,7 +355,7 @@ func (m *Model) steeringCompatibilityFor(target *state.Run, workspace, model str
 	if strings.TrimSpace(model) != srcModel {
 		return false, "model changed from " + redact.SanitizeLine(srcModel) + " to " + redact.SanitizeLine(orDash(model)) + " — fresh continuation"
 	}
-	return true, "same workspace and model; resumes recorded OpenCode session " + redact.SanitizeLine(session) + " without replay"
+	return true, "same workspace and model · session " + redact.SanitizeLine(session)
 }
 
 // syncSteeringContinuation refreshes the session-resume vs fresh-continuation
@@ -899,7 +899,7 @@ func (m *Model) viewSteer() string {
 		body = append(body, modeStyle(l))
 	}
 	if resume {
-		for _, l := range wrapPlain("Resume consent — approving the refined prompt reuses session "+redact.SanitizeLine(target.SessionID)+" in the same workspace/model; changing either falls back to fresh.", width) {
+		for _, l := range wrapPlain("Resume session "+redact.SanitizeLine(target.SessionID)+" — approving the refined prompt reuses it in the same workspace/model; changing either falls back to fresh.", width) {
 			body = append(body, m.st.Subtle.Render(l))
 		}
 	}
