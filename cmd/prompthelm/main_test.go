@@ -51,6 +51,11 @@ func TestVersionHelpAndUnknownCommand(t *testing.T) {
 	if code != 0 || !strings.Contains(out, "USAGE") || !strings.Contains(out, "No telemetry") || !strings.Contains(out, "PLANNERS") {
 		t.Fatalf("help code=%d out=%q", code, out)
 	}
+	for _, want := range []string{"/home", "/run", "--no-color", "--screen", "PROMPTHELM_DARK_BACKGROUND"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("help missing %q", want)
+		}
+	}
 	for _, flag := range []string{"--help", "-h"} {
 		if code, out, _ := invoke(flag); code != 0 || !strings.Contains(out, "USAGE") {
 			t.Fatalf("%s code=%d out=%q", flag, code, out)

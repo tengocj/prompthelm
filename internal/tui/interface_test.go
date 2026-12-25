@@ -217,6 +217,16 @@ func TestInterfaceFlowScreensGeometryAndLabels(t *testing.T) {
 	m.model = "demo/synthetic"
 	m.invalidateApproval("")
 	checkAtSizes(t, "approval", m, "Approve execution", "Destination model", "Agent", "Working directory", "Permissions", "Auto-commit", "Planner", "enter approve", "scroll")
+	// Metadata notes keep a separating space after sanitization/trimming.
+	for _, size := range interfaceSizes {
+		m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
+		view := plainView(m)
+		for _, want := range []string{"Auto-commit off (off by default", "Planner demo · context 0 file(s)"} {
+			if !strings.Contains(view, want) {
+				t.Errorf("approval metadata %dx%d missing %q:\n%s", size[0], size[1], want, view)
+			}
+		}
+	}
 
 	// Working directory editor cancels with ctrl+c back to approval.
 	m.mode = ModeWorkspace

@@ -2,131 +2,896 @@
 
 PromptHelm turns a conversation into a reviewed coding brief and runs it with
 [OpenCode](https://opencode.ai). Plan read-only with the official Codex CLI or
-Claude Code (or the built-in offline demo), edit the resulting brief, approve
-the exact prompt, destination model, and working directory, then watch the run
-as observed parent/child/background activity.
+Claude Code (or use the built-in offline demo), edit the resulting brief,
+approve the exact prompt, destination model, and working directory, then watch
+the run as observed parent, child, and background activity.
 
-It is a single Go binary with a distinctive, restrained terminal UI that stays
-legible at 80x24 and uses split panes on wider terminals. No telemetry is sent;
-transcripts are opt-in.
+It is a single Go binary with a restrained terminal interface that stays
+legible at 80x24 and uses split panes on wider terminals. It has no server and
+sends no telemetry. Existing CLI logins are reused as-is. Transcripts are
+opt-in.
 
-## Install
+## What you need
 
-Requires Go 1.24+ to build.
+- **Go 1.24+** to build and install from this checkout.
+- **One planner** (only one is required):
+  - **Codex CLI** (`codex`) for read-only planning with an existing ChatGPT /
+    Codex login.
+  - **Claude Code** (`claude`) for read-only planning with existing Claude
+    Code.
+  - **Demo** (built in) for a completely offline run with a synthetic planner
+    and executor.
+- **OpenCode CLI** (`opencode`) for real execution. It is not needed for the
+  offline demo.
+- **Git** is optional. When the workspace is a Git repository, changed files
+  and commits are verified locally with Git; auto-commit is off by default.
+
+PromptHelm never asks for API keys or credentials. Login is only launched when
+you explicitly request it.
+
+## Install from this checkout
+
+Run these commands from the repository checkout:
 
 ```sh
+cd /path/to/prompthelm
 go install ./cmd/prompthelm
-# or build locally
+prompthelm version
+```
+
+`go install` places the binary in the Go binary directory, usually
+`$(go env GOPATH)/bin` (or `$(go env GOBIN)` when set). If `prompthelm` is not
+found, see [PATH troubleshooting](#prompthelm-command-not-found) below.
+
+To build a local binary without installing it on your PATH:
+
+```sh
 go build -o bin/prompthelm ./cmd/prompthelm
+./bin/prompthelm version
 ```
 
-At runtime you need at least one planner and OpenCode for real execution:
+`bin/` and dependencies are already used by the repository's local release
+checks. Upgrading is the same as installing: pull or update the checkout and run
+`go install ./cmd/prompthelm` again.
 
-| Component | Why | Offline demo |
+## Two-minute offline demo
+
+The offline demo needs no CLI, account, network, or Git, and it never modifies
+your working tree. All events are clearly marked synthetic.
+
+```sh
+prompthelm demo                # print the deterministic demo walkthrough
+prompthelm demo --interactive  # launch the guided demo in the TUI
+```
+
+You can also launch it with `prompthelm --demo`. In the interactive demo:
+
+1. Press `enter` to submit the prefilled task, "Add a safe divide helper to the
+   calculator".
+2. The offline planner asks two clarifying questions. Type an answer and press
+   `enter`.
+3. Review the editable brief, then press `a` to open approval.
+4. Press `enter` to approve and run the synthetic executor (it takes about one
+   second).
+5. Watch the run activity: the root delegates to concurrent `test-runner` and
+   `reviewer` children, a background `lint: go vet` job waits, an approval wait
+   (`demo-perm-1`) is resolved, the first test run fails, the root reports an
+   edit to `calc.go` and retries, a `verifier` child re-runs tests and passes,
+   and the reviewer finishes.
+6. Inspect the result:
+   - `tab` switches focus between the Agents tree and the timeline.
+   - `↑` / `↓` select an agent; `enter` opens its drill-down.
+   - `f` cycles the timeline filter (`all`, `tools`, `errors`, `text`, `tests`).
+   - `/` searches observed events; `x` jumps to the failed agent/event.
+   - `d` opens the observed Git diff (`r` opens saved runs, `p` opens the
+     approved prompt).
+   - `esc` returns to the run or home; `ctrl+c` cancels an active run.
+
+The demo labels its evidence as synthetic: reported tests come from the demo
+executor, and file changes/commits are **not** Git-verified.
+
+## First launch in a real project
+
+```sh
+cd ~/projects/calculator
+prompthelm
+```
+
+PromptHelm uses the current directory unless you pass `--dir DIR` or set the
+`workspace` setting. On first launch, when no planner has been saved yet, the
+planner selection screen appears (the offline demo is selected by default).
+Installed versions and auth status in the frame below are examples; your probe
+reports what is actually installed:
+
+```text
+◆ PROMPTHELM │ welcome                                              offline demo
+────────────────────────────────────────────────────────────────────────────────
+Turn a conversation into a reviewed coding brief.
+Plan read-only, edit the brief, approve the exact prompt, then run OpenCode.
+
+Choose a planner — only one is required
+  ✓ codex   Codex CLI · read-only plan mode, uses your existing `codex login`
+    ✓ installed 0.177.3 · auth ok (Logged in using ChatGPT)
+  ✓ claude  Claude Code · read-only plan mode, uses your existing Claude auth
+    ✓ installed 2.1.334 · auth ok (logged in (api_key))
+▸ ✓ demo    Built in · guided offline demo, no CLI, account, or network
+    ✓ installed offline · auth ok (offline demo ready)
+
+Executor   OpenCode · ✓ installed v2.6.7
+Your workspace: ~/projects/calculator
+
+↑↓ select · enter continue · l login · r probe · t trust · ? help · q quit
+```
+
+Select a planner with `↑` / `↓` (or `j` / `k`) and press `enter`. On this
+screen and in `/connect`:
+
+- `l` runs the official interactive login for the selected planner (`codex
+  login` or `claude auth login`). It does not run unless you press `l`.
+- `r` probes installed planners and OpenCode again.
+- `t` reviews and trusts repository overrides when `.prompthelm/config.json`
+  exists and is not trusted yet.
+- `?` opens help; `q` quits.
+
+Once a planner is selected, the Home composer opens. The normal flow is:
+
+1. **Describe the task** at the composer. Paste works, `ctrl+j` or `alt+enter`
+   inserts a newline, and `enter` submits. A line starting with `/` runs a slash
+   command instead of a task. `ctrl+k` opens the searchable command palette.
+2. **Optionally choose context** with `ctrl+o` (or `/context`). PromptHelm
+   copies only the files you select (up to 24 files and 128 KiB total, each
+   file up to 128 KiB) into a clean temporary directory at the same relative
+   paths. The planner never sees the rest of your working tree.
+3. **Answer clarifying questions** if the planner asks any. `enter` sends the
+   answer; `esc` cancels and restores your task to the composer.
+4. **Review the brief.** It contains title, objective, scope, out-of-scope,
+   constraints, ordered steps, acceptance criteria, tests, commit policy, and
+   assumptions. You can edit a field (`e` or `enter`), ask the planner to
+   revise it (`r`), view the diff (`d`), copy it (`c`), save it (`s`), or view
+   the exact payload (`p`). `esc` cancels planning and restores the task.
+5. **Approve** with `a`. The approval screen shows the exact prompt, destination
+   model, agent, working directory, permissions, auto-commit policy, planner,
+   and selected context. Press `enter` to run.
+6. **Watch and inspect the run.** See the
+   [live run and agent inspector](#live-run-and-agent-inspector) below.
+
+Any change after approval (editing the brief, revising it, changing the model,
+agent, or working directory, changing settings or trust, or changing context)
+invalidates approval and asks you to reconfirm. `esc` backs out of screens
+without losing your task. `ctrl+c` cancels active planning or an active run, or
+quits when nothing is running.
+
+## Connect Codex/ChatGPT, Claude Code, and OpenCode
+
+You can configure and verify everything from the terminal without the TUI:
+
+```sh
+prompthelm connect codex
+prompthelm connect claude
+prompthelm doctor
+```
+
+`prompthelm connect [codex|claude|demo]` shows installed versions, auth status,
+and actionable setup hints; it does not start a login unless you pass `--login`.
+`prompthelm doctor` prints a text report and `prompthelm doctor --json` prints
+the same report as JSON. Doctor exits non-zero only when settings are invalid;
+missing optional tools are reported but do not fail because the offline demo
+always works.
+
+PromptHelm's automated suite verifies probes, argument contracts, output
+parsing, and complete end-to-end flows with fake `codex`, `claude`, and
+`opencode` CLIs in temporary workspaces. Live provider accounts and paid model
+calls are not exercised automatically; verify your own account with
+`prompthelm connect <planner>` and a small task after setting it up.
+
+### Codex CLI (ChatGPT / Codex login)
+
+1. Install the Codex CLI and make sure `codex` is on your `PATH`:
+   <https://developers.openai.com/codex/cli/>
+2. Sign in using the official CLI if you are not already logged in:
+
+   ```sh
+   codex login
+   ```
+
+3. Verify that PromptHelm can see it:
+
+   ```sh
+   codex --version
+   codex login status
+   prompthelm connect codex
+   ```
+
+PromptHelm runs Codex in read-only sandbox mode (`codex exec --json --sandbox
+read-only`) from the clean isolated context directory. It reuses your existing
+Codex login; `prompthelm connect codex --login` runs `codex login` for you only
+when requested.
+
+### Claude Code
+
+1. Install Claude Code and make sure `claude` is on your `PATH`:
+   <https://docs.claude.com/en/docs/claude-code/overview>
+2. Sign in using the official CLI if you are not already logged in:
+
+   ```sh
+   claude auth login
+   ```
+
+3. Verify that PromptHelm can see it:
+
+   ```sh
+   claude --version
+   claude auth status
+   prompthelm connect claude
+   ```
+
+PromptHelm runs Claude Code in read-only plan mode (`claude -p
+--permission-mode plan`) with read-only tool restrictions where supported, from
+the clean isolated context directory. It reuses your existing Claude login;
+`prompthelm connect claude --login` runs `claude auth login` only when
+requested.
+
+### OpenCode setup and model selection
+
+1. Install OpenCode from <https://opencode.ai/docs/> and make sure `opencode`
+   is on your `PATH`.
+2. Configure at least one provider using OpenCode's own login/configuration:
+
+   ```sh
+   opencode auth login
+   ```
+
+3. Verify OpenCode and its discovery commands:
+
+   ```sh
+   opencode --version
+   opencode models
+   opencode debug agents
+   prompthelm models
+   prompthelm agents
+   ```
+
+`prompthelm models [--json] [filter]` and `prompthelm agents [--json]` run
+OpenCode's discovery commands and print the sanitized results. PromptHelm does
+not bundle providers or model names; if discovery is empty, configure a
+provider in OpenCode and retry.
+
+In the TUI, choose the destination model with `/model` or `m` on the approval
+screen:
+
+- Type to filter provider/model IDs.
+- `↑` / `↓` (or `ctrl+p` / `ctrl+n`), `home` / `end`, `pgup` / `pgdown` move.
+- `enter` selects the model.
+- `ctrl+r` refreshes discovery.
+- `ctrl+f` toggles a favorite (`★`), `ctrl+t` shows favorites only.
+- `ctrl+u` clears the filter; `esc` backs out.
+
+Model IDs with multiple slashes are preserved verbatim, and an optional
+`#variant` suffix is supported, for example:
+
+```sh
+prompthelm settings set executor_model "openrouter/anthropic/claude-sonnet-4#high"
+prompthelm settings set executor_agent "build"
+```
+
+Use `/agents` (or `g` on approval) to pick an OpenCode agent, or leave it empty
+to use OpenCode's default agent. Real execution requires a selected destination
+model; the offline demo uses the synthetic `demo/synthetic` model. Unknown or
+unavailable discovery data is shown as unavailable and can be refreshed with
+`ctrl+r` in the picker.
+
+## Privacy: what leaves your machine
+
+PromptHelm itself has no server and sends no telemetry. Data only goes to the
+tools you configure:
+
+- **Planner (Codex CLI or Claude Code):** your task, conversation turns,
+  previous brief when revising, and the selected context files are sent to the
+  planner CLI. PromptHelm copies only selected context files into a clean
+  temporary directory and runs the planner there in read-only mode. The planner
+  provider receives whatever the planner CLI sends according to its own
+  configuration.
+- **OpenCode and its provider:** when you approve and run, the exact approved
+  prompt and working directory are sent to `opencode run --format json`.
+  OpenCode, its configured provider, tools, and any delegated subagents may
+  read files in the working directory and send data to their provider. In
+  `standard` permission mode, non-interactive permission asks may be
+  auto-rejected. In `auto` mode, OpenCode's `--auto` flag is passed.
+- **PromptHelm's local data:**
+  - Global config: `~/.config/prompthelm/config.json` (directory `0700`, file
+    `0600`, written atomically). Override the config root with
+    `PROMPTHELM_CONFIG_DIR` or `XDG_CONFIG_HOME` as described in
+    [Settings and repository overrides](#settings-and-repository-overrides).
+  - Data: `~/.local/share/prompthelm` contains bounded run journals
+    (`runs/<run-id>.json`), saved briefs (`briefs/<run-id>.md`), and optional
+    redacted transcripts (`transcripts/<run-id>.json`). Planner context staging
+    directories (`prompthelm-plan-*`) are temporary files under the system temp
+    directory. Override the data root with `PROMPTHELM_DATA_DIR`.
+  - Repository overrides: `.prompthelm/config.json` in a workspace, applied
+    only after you trust that repository.
+- **Redaction and sanitization:** provider text is sanitized for terminal
+  escape/control sequences, and common secret shapes (bearer tokens, API-key
+  prefixes, `password=...`, private-key blocks) are redacted before display
+  and persistence. This is best-effort, not a guarantee against every secret;
+  avoid putting credentials in tasks or context.
+- **Transcripts:** off by default. When enabled with `transcripts=true`, a
+  redacted local transcript is written for each run.
+- **Telemetry:** off by default; the `telemetry` setting is reserved and
+  PromptHelm sends no telemetry regardless of its value.
+- **Clipboard:** `c` / `/copy` uses the local platform clipboard command
+  (`pbcopy`, `wl-copy`, `xclip`, or `xsel`). If none is available, PromptHelm
+  reports the error with guidance.
+- **Git:** diffs, changed files, commits, and optional auto-commits are
+  computed locally with Git. Auto-commit is off by default.
+
+## Approval, permissions, and auto-commit
+
+The approval screen shows the exact prompt that will be sent to OpenCode as one
+argument (never through a shell), the destination model, agent, working
+directory, permissions, auto-commit, planner, and context.
+
+```text
+◆ PROMPTHELM │ approve                                              offline demo
+────────────────────────────────────────────────────────────────────────────────
+Approve execution
+Destination model demo/synthetic (offline simulation — nothing is executed or
+written)
+Agent (default agent)
+Working directory ~/projects/calculator
+Permissions standard · OpenCode non-interactive auto-rejects permission asks
+Auto-commit off (off by default; commits only changed paths after a completed
+run)
+Planner demo · context 0 file(s)
+Exact prompt sent to OpenCode as one argument (data only, no shell):
+
+# Add a safe divide helper to the calculator
+
+## Objective
+Add a safe divide helper to the calculator
+
+## Scope
+- Make the smallest coherent change that satisfies the objective.
+- Keep existing public behavior unless the objective requires a change.
+↓ more below — pgdown to scroll
+◆ Brief ready (v1) — review, edit, or approve
+enter approve & run · esc brief · ↑↓/pgup/pgdn scroll · m model · g agent …
+```
+
+From approval:
+
+- `enter` (or `a`) approves and runs immediately.
+- `m` chooses the destination model, `g` chooses the executor agent, and `w`
+  edits the working directory. Changing any of them invalidates approval.
+- `p` shows the exact planner payload; `b` or `esc` returns to the brief.
+- `↑` / `↓` (or `j` / `k`), `pgup` / `pgdown`, and `space` scroll the prompt.
+
+Permissions:
+
+- `standard` (default) does **not** pass `--auto`. Because OpenCode runs
+  non-interactively, permission asks are auto-rejected; PromptHelm shows the
+  event and a recovery hint. Switch to `auto` in `/settings` (or
+  `prompthelm settings set permissions auto`), then re-approve the run.
+- `auto` passes `--auto` only when the installed OpenCode advertises it. It is
+  never enabled silently.
+- If the installed OpenCode is missing a required flag, PromptHelm fails with
+  an actionable error instead of guessing.
+
+Auto-commit:
+
+- Off by default. When enabled globally or in a trusted repository, PromptHelm
+  commits only Git-observed changed paths from a completed run, and only when
+  the run did not already create commits. Preexisting uncommitted changes are
+  preserved; history is never rewritten.
+
+## Live run and agent inspector
+
+The run view shows observed activity only; it never invents progress or hidden
+reasoning. The compact header shows the run ID, status, phase, elapsed time,
+last update, distinct agent counts (`live`, `waiting`, `done`, `failed`,
+`inactive`), approval waits, source, workspace, model, permissions, and
+auto-commit.
+
+The frames in this section are real offline-demo terminal renders (synthetic
+data), abbreviated to 80 columns where the terminal is wider, with the
+workspace path shortened to `~/projects/calculator`.
+
+At 80x24 the Agents tree, detail/evidence summary, and timeline are stacked:
+
+```text
+◆ PROMPTHELM │ run activity                                         offline demo
+────────────────────────────────────────────────────────────────────────────────
+✓ Run r-20261225-000310-c94076 DONE · phase completed · elapsed 0.9s
+updated 01:03:12
+live 0 · waiting 0 · done 3 · failed 1 · inactive 1 · approval waits 1
+offline demo (synthetic events)
+workspace ~/projects/calculator · model demo/synthetic …
+▸ All agents · observed tree (newest activity last)
+▸ Active agents · none live or waiting
+Background jobs (separate from active agents) · └─   ○ INACTIVE lint: go vet [bg
+Approval waits (separate from agents) · ✓ REPLIED reviewer · bash: go test ./...
+Inactive agents
+  ✓ DONE executor [executor:executor] (executor) · elapsed 0.9s · last: complet…
+└─   ✕ FAILED test-runner [child:demo-test-1] (subagent) · blocked: TestDivideB…
+└─   ✓ DONE reviewer [child:demo-review-1] (subagent) · elapsed 0.3s · last: co…
+└─   ✓ DONE verifier [child:demo-verify-1] (subagent) · elapsed 0.1s · last: co…
+Evidence · Active agents: 0 · background: 1 · inactive: 4
+Usage: in 2400 · out 700 · total 3900 · $0.0123 · source demo (synthetic)
+✕ go test ./... — reported fail
+✓ go test ./... — reported pass
+TIMELINE · ↓ 1 summary — pgdown · all agents · filter=all · 35 event(s)
+◆ ACTIVE     +0.1s demo: execute the approved brief
+◆ ✓ Run completed
+tab focus · esc · ↑↓ select/scroll · enter drill · f filter · / search …
+```
+
+Wider terminals (for example 120x40) use split panes: Agents and evidence on
+the left, focused agent detail and scoped timeline on the right.
+
+```text
+◆ PROMPTHELM │ run activity                                                                                 offline demo
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+✓ Run r-20261225-000310-c94076 DONE · phase completed · elapsed 0.9s · updated 01:03:12
+live 0 · waiting 0 · done 3 · failed 1 · inactive 1 · approval waits 1 · offline demo (synthetic events)
+workspace ~/projects/calculator · model demo/synthetic · permissions standard · auto-commit off
+▸ AGENTS · observed                                  │ ALL AGENTS · parent + child activity
+▸ All agents · observed tree (newest activity last)  │ Observed active: 0 · root: executor
+▸ Active agents · none live or waiting               │ TIMELINE · all agents · filter=all · 35 event(s)
+Background jobs (separate from active agents) · └─   │ ◆ ACTIVE     +0.1s demo: execute the approved brief
+Approval waits (separate from agents) · ✓ REPLIED re │ ◆ ACTIVE     +0.1s step 1 started (demo)
+Inactive agents                                      │ ○ TEXT       +0.1s Demo: reading calc.go and delegating tests plu
+  ✓ DONE executor [executor:executor] (executor) · … │ ✓ TOOL       +0.2s read · calc.go → package calc (demo)
+└─   ✕ FAILED test-runner [child:demo-test-1] (suba… │ ✓ TOOL       +0.2s task · delegate to test-runner: write and run
+└─   ✓ DONE reviewer [child:demo-review-1] (subagen… │ ◆ ACTIVE     +0.2s test-runner Write and run edge-case tests for
+└─   ✓ DONE verifier [child:demo-verify-1] (subagen… │ ✓ TOOL       +0.2s task · delegate to reviewer: review division-b
+                                                     │ ◆ ACTIVE     +0.2s reviewer Review division-by-zero handling and
+Evidence · Active agents: 0 · background: 1 · inacti │ ◆ ACTIVE     +0.2s lint: go vet background job waiting: go vet ./
+Usage: in 2400 · out 700 · total 3900 · $0.0123 · so │ ▲ WAIT       +0.2s lint: go vet waiting for lint: go vet (demo)
+✕ go test ./... — reported fail                      │ ▲ PERM       +0.3s reviewer bash: go test ./... (synthetic approv
+✓ go test ./... — reported pass                      │ ○ TEXT       +0.3s test-runner Demo: writing TestDivideByZero and
+○ FILE calc.go (reported, not Git-verified)          │ ○ INFO       +0.3s test-runner bash · go test ./... (demo attempt
+                                                     │ ✓ PERM       +0.5s reviewer approved by demo simulator
+                                                     │ ✕ ERROR      +0.5s test-runner bash · go test ./... → FAIL: TestD
+                                                     │ ✕ TEST FAIL  +0.5s test-runner go test ./... — reported fail (syn
+                                                     │ ✕ FAILED     +0.5s test-runner TestDivideByZero failed on first r
+                                                     │ ○ TEXT       +0.6s Demo: first test run failed for divisor 0; add
+                                                     │ ✓ TOOL       +0.6s edit · calc.go → added divide-by-zero guard (d
+                                                     │ ○ FILE       +0.6s reported file change: calc.go (demo, not Git-v
+                                                     │ ▲ RETRY      +0.6s retry after fixing divide-by-zero (demo)
+                                                     │ ✓ TOOL       +0.6s task · delegate to verifier: rerun tests after
+                                                     │ ◆ ACTIVE     +0.6s verifier Re-run calculator tests and lint afte
+                                                     │ ✓ TOOL       +0.6s reviewer review · calc.go → division guard mat
+                                                     │ ✓ DONE       +0.6s reviewer Review approved: error contract is ex
+                                                     │ ✓ TOOL       +0.7s verifier bash · go test ./... → PASS (demo rec
+                                                     │ ✓ TEST PASS  +0.7s verifier go test ./... — reported pass (synthe
+                                                     │ ✓ DONE       +0.7s verifier Re-ran tests after guard
+                                                     │ ✓ TOOL       +0.7s lint: go vet bash · go vet ./... → PASS (demo)
+                                                     │ ○ INACTIVE   +0.7s lint: go vet background job finished (demo)
+◆ ✓ Run completed
+tab focus · esc · ↑↓ select/scroll · enter drill · f filter · / search · x failure · d diff · r runs
+```
+
+What you can inspect:
+
+- **Agents tree:** parent/child delegation with stable IDs, role, current task,
+  last meaningful action, elapsed time, blockers, and status. Missing parents,
+  duplicate/out-of-order/late events, cycles, and unknown values are tolerated
+  and shown as unknown or promoted rows instead of disappearing.
+- **Separate sections:** active agents, background jobs, approval waits, and
+  inactive/finished agents are shown separately (so a waiting approval or
+  background job is not confused with a failed agent).
+- **Drill-down:** press `enter` on an agent to see its scoped detail, parent
+  path, task, last action, blocker, tool/retry/attempt metrics, session ID, and
+  filtered events.
+
+```text
+◆ PROMPTHELM │ agents                                               offline demo
+────────────────────────────────────────────────────────────────────────────────
+Observed agents · drill-down
+  INACTIVE lint: go vet · background (0.4s) · last activity 01:03:12
+  DONE executor · executor (0.9s) · last activity 01:03:12
+▸ FAILED test-runner · subagent (0.2s) · last activity 01:03:11
+  DONE reviewer · subagent (0.3s) · last activity 01:03:11
+
+test-runner (subagent)
+ID child:demo-test-1  ✕ FAILED
+Task Write and run edge-case tests for safe division
+Path executor [executor:executor] → test-runner [child:demo-test-1]
+Elapsed 0.2s · last activity 01:03:11
+Last action failed: TestDivideByZero failed on first run (demo)
+▲ Blocked TestDivideByZero failed on first run (demo)
+Tools 1 (last bash) · retries 0 · attempts 0
+✕ TestDivideByZero failed on first run (demo)
+Events · filter=all · 6
+◆ ACTIVE     +0.2s Write and run edge-case tests for safe division
+○ TEXT       +0.3s Demo: writing TestDivideByZero and running the package …
+○ INFO       +0.3s bash · go test ./... (demo attempt 1)
+✕ ERROR      +0.5s bash · go test ./... → FAIL: TestDivideByZero (demo)
+◆ ✓ Run completed
+↑↓ agent · esc back · f filter · / search · x failure · pgup/pgdn scroll
+```
+
+Evidence labels:
+
+- **Reported** — test results reported by the OpenCode/demo executor. They are
+  not re-run by PromptHelm unless the executor reports them.
+- **Git-verified** — changed files and commits observed with Git against the
+  pre-run snapshot (for real runs; demo changes are synthetic).
+- **Usage/cost** — shown only when the provider supplies it; otherwise
+  `unknown`.
+- **No synthetic reasoning/progress** — PromptHelm does not invent completion
+  or hidden reasoning. Provider text is sanitized and truncated to fit the
+  frame.
+
+While a run is active, `esc` detaches to Home without stopping it (Home shows
+an active-run notice and `/run returns`). `/run` brings you back to it, while
+`/runs` opens the saved-runs browser. `ctrl+c` cancels the active planning or
+run even from another screen.
+
+## Shortcuts
+
+The default palette key is `ctrl+k` and the default help key is `?` (both are
+remappable in settings). `?` opens help directly when the Home composer is empty
+or still holds the untouched demo prefill; otherwise it types into the composer.
+
+### Global and Home composer
+
+| Key | Action |
+|---|---|
+| `enter` | Submit task / run slash command / send answer |
+| `ctrl+j`, `alt+enter` | Insert a newline in the composer (paste may contain newlines) |
+| `ctrl+k` | Open the searchable command palette |
+| `ctrl+o` | Open the context picker |
+| `?` | Help (when Home composer is empty or demo prefill is untouched) |
+| `/` | At the Home composer: start a slash command; outside text screens: open palette (run activity and agent drill-down use `/` for event search) |
+| `esc` | Clear composer / dismiss error / cancel current screen and restore the task where applicable |
+| `ctrl+c` | Cancel active planning or active run (stops the process group); quit when nothing is running |
+| `home`, `end` | Jump to start/end in lists and scrollable views |
+| `pgup`, `pgdown`, `space` | Page up/down in scrollable views |
+
+### Onboarding and `/connect`
+
+| Key | Action |
+|---|---|
+| `↑`, `↓`, `j`, `k` | Select a planner |
+| `home`, `end` | First/last planner |
+| `enter` | Use selected planner and continue |
+| `l` | Run the official interactive login for the selected planner |
+| `r` | Probe / re-probe planners and OpenCode |
+| `t` | Review repository trust (when untrusted repo settings exist) |
+| `?` | Help |
+| `esc` | Back from `/connect` to Home |
+| `q` | Quit |
+
+### Planning, questions, brief, and approval
+
+| Screen | Keys |
+|---|---|
+| Clarifying questions | `enter` send answer · `ctrl+j` / `alt+enter` newline · `esc` cancel (restores task) · `ctrl+c` cancel |
+| Planning in progress | `esc` or `ctrl+c` cancel planning and restore task to composer |
+| Brief review | `↑↓` / `j` / `k`, `home` / `end`, `pgup` / `pgdown` select field · `e` or `enter` edit · `a` approve · `r` revise · `d` diff · `c` copy · `s` save · `p` payload · `esc` cancel |
+| Brief field editor | `enter` save · `ctrl+j` / `alt+enter` newline · `esc` cancel |
+| Revise brief | `enter` request revision · `ctrl+j` / `alt+enter` newline · `esc` back |
+| Approval | `enter` or `a` approve & run · `↑↓` / `j` / `k`, `pgup` / `pgdown`, `space` scroll · `m` model · `g` agent · `w` working directory · `b` or `esc` brief · `p` payload |
+| Working directory editor | `enter` confirm · `esc` cancel |
+| Diff or payload preview | `↑↓` / `j` / `k` scroll · `pgup` / `pgdown` / `space` page · `g` top · `G` bottom · `esc` / `q` / `enter` back |
+
+### Context picker, model picker, and agent picker
+
+| Screen | Keys |
+|---|---|
+| Context picker | Type to filter · `↑↓`, `pgup` / `pgdown`, `home` / `end` move · `space` toggle file · `ctrl+a` select all · `ctrl+x` clear all · `ctrl+p` preview selected files · `enter` confirm · `esc` cancel |
+| Model picker | Type to filter · `↑↓` or `ctrl+p` / `ctrl+n`, `home` / `end`, `pgup` / `pgdown` move · `enter` choose · `ctrl+r` refresh discovery · `ctrl+f` toggle favorite · `ctrl+t` favorites only · `ctrl+u` clear filter · `esc` back |
+| Agent picker | Type to filter · `↑↓` or `ctrl+p` / `ctrl+n`, `home` / `end`, `pgup` / `pgdown` move · `enter` choose · `ctrl+r` refresh discovery · `ctrl+u` clear filter · `esc` back |
+
+### Run activity and agent drill-down
+
+| Screen | Keys |
+|---|---|
+| Run activity | `tab` / `shift+tab` / `a` switch focus (Agents ↔ timeline) · `↑↓` / `j` / `k` select agent or scroll · `pgup` / `pgdown` / `space` page · `home` / `end` top/end of the focused pane · `enter` open agent drill-down · `f` cycle filter (`all`, `tools`, `errors`, `text`, `tests`) · `/` search observed events · `x` jump to failure · `d` Git diff · `r` saved runs · `p` payload · `esc` detach/back · `ctrl+c` cancel active run |
+| Agent drill-down | `↑↓` / `j` / `k`, `home` / `end` select agent · `f` cycle filter · `/` search agent events · `x` jump to failure · `pgup` / `pgdown` / `space` scroll · `esc` or `q` back to run |
+| Run search | Type query · `enter` apply · `ctrl+u` clear · `ctrl+w` delete previous word · `esc` cancel |
+| Saved runs browser | `↑↓` / `j` / `k`, `home` / `end`, `pgup` / `pgdown` move · `enter` view run · `r` prepare resume/retry · `d` Git diff · `R` refresh · `esc` back |
+| Help | `↑↓` / `j` / `k`, `pgup` / `pgdown` / `space`, `home` / `end` scroll · `esc` / `enter` / `q` / `?` close |
+
+### Command palette, settings, and trust
+
+| Screen | Keys |
+|---|---|
+| Command palette | Type to filter · `↑↓` or `ctrl+p` / `ctrl+n`, `home` / `end`, `pgup` / `pgdown` move · `enter` run · `ctrl+u` clear filter · `esc` close |
+| Settings | `↑↓` / `j` / `k`, `home` / `end`, `pgup` / `pgdown` move · `enter` or `space` edit/toggle · `p` toggle Global/Repository scope · `u` clear a repository override (Repository scope) · `t` trust repository · `esc` or `q` back |
+| Setting editor | `enter` save · `esc` cancel |
+| Trust repository | `y` / `Y` / `enter` trust · `n` / `N` / `u` untrust · `esc` cancel |
+
+## Slash commands
+
+Type these at the Home composer (or find them in the `ctrl+k` palette).
+`/help` lists them in the TUI as well.
+
+| Command | What it does |
+|---|---|
+| `/help` | Show commands, keys, status symbols, and evidence notes |
+| `/home` | Return to the task composer |
+| `/run` | Return to the active or current run view |
+| `/connect` | Planner status, login, and OpenCode check |
+| `/context` | Choose project files to copy into the planner directory |
+| `/preview` | Show the exact planner payload |
+| `/brief` | Open the editable brief |
+| `/revise` | Ask the planner to revise the brief |
+| `/approve` | Review the exact prompt, model, and working directory |
+| `/model` | Discover and choose the destination OpenCode model |
+| `/agents` | Pick the executor agent, or open agent drill-down from a run |
+| `/runs` | Browse saved runs and resume safely |
+| `/diff` | Show the observed Git working-tree diff |
+| `/settings` | Edit settings (global or repository scope) |
+| `/trust` | Trust or untrust this repository's settings |
+| `/stop` | Cancel the active planning or execution |
+| `/resume` | Open saved runs to resume/retry a session |
+| `/copy` | Copy the current brief prompt to the clipboard |
+| `/save` | Save the current brief into PromptHelm data |
+| `/clear` | Clear the current planning state |
+| `/demo` | Start the offline guided demo |
+| `/palette` | Open the searchable command palette |
+| `/quit` | Quit PromptHelm |
+
+## Settings and repository overrides
+
+Open `/settings` in the TUI, or use the CLI:
+
+```sh
+prompthelm settings path
+prompthelm settings list
+prompthelm settings list --json
+prompthelm settings get permissions
+prompthelm settings set permissions auto
+prompthelm settings set executor_model "openrouter/anthropic/claude-sonnet-4#high"
+prompthelm settings get executor_model
+prompthelm settings trust --dir .
+prompthelm settings set executor_agent "build" --project --dir .
+prompthelm settings get executor_agent --project --dir .
+prompthelm settings untrust --dir .
+```
+
+Global settings are stored in `~/.config/prompthelm/config.json` (or
+`$PROMPTHELM_CONFIG_DIR/config.json`). Configuration flags and environment:
+
+- `PROMPTHELM_CONFIG_DIR` / `PROMPTHELM_DATA_DIR` override the config and data
+  directories respectively.
+- `XDG_CONFIG_HOME` / `XDG_DATA_HOME` are used when the `PROMPTHELM_*`
+  variables are unset.
+- `--dir DIR` chooses the workspace for a command or UI launch.
+- `--screen settings|connect|runs|help` opens the TUI directly on that screen.
+- `--no-color` disables TUI colors; theme `mono` is the persistent equivalent.
+- `PROMPTHELM_DARK_BACKGROUND=1` (dark) or `0` (light) pins adaptive color
+  selection when terminal background detection is ambiguous.
+
+Global settings and defaults:
+
+| Key | Default | Purpose |
 |---|---|---|
-| Codex CLI (`codex`) | Read-only planning adapter | not needed |
-| Claude Code (`claude`) | Read-only planning adapter | not needed |
-| OpenCode CLI (`opencode`) | Executes the approved brief | not needed (synthetic demo) |
+| `planner` | `""` (auto → demo) | Planner adapter (`codex`, `claude`, `demo`, or empty); first launch shows the planner picker |
+| `planner_model` | `""` | Optional model passed to the planner CLI; empty uses its default |
+| `executor_model` | `""` | OpenCode destination model (`provider/model`, multi-slash and `#variant` preserved) |
+| `executor_agent` | `""` | OpenCode agent name; empty uses its default primary agent |
+| `permissions` | `standard` | `standard` omits `--auto`; `auto` passes `--auto` when advertised |
+| `workspace` | `""` (launch cwd) | Default workspace directory |
+| `auto_commit` | `false` | Commit only Git-observed changed paths from completed runs |
+| `concurrency` | `0` (OpenCode default, range 0..16) | Maximum concurrent OpenCode work |
+| `log_level` | `info` | `debug`, `info`, `warn`, or `error` |
+| `theme` | `harbor` | `harbor`, `contrast`, or `mono` (no color) |
+| `compact` | `false` | Reduce spacing in dense views |
+| `transcripts` | `false` | Opt-in redacted local transcript persistence |
+| `telemetry` | `false` (reserved) | No telemetry is sent |
+| `key_palette` | `ctrl+k` | Palette binding (for example `ctrl+k` or `alt+p`) |
+| `key_help` | `?` | Help binding; must differ from `key_palette` |
+| `retention_max_runs` | `50` | Keep the newest N run journals (1..10000) |
+| `retention_max_events` | `2000` | Events stored per run journal (50..200000) |
+| `retention_max_disk_mb` | `8` | Run-journal disk budget in MB (1..1024) |
+| `favorites` | empty | Comma-separated favorite model IDs shown with `★` |
 
-Only **one** planner is required. Existing login/auth is reused as-is; PromptHelm
-never asks for credentials. Interactive login is only launched when you
-explicitly request it (`prompthelm connect <planner> --login` or `l` in the TUI).
+Repository overrides live in `.prompthelm/config.json` and **only apply after
+you trust the repository**:
+
+- In the TUI, open `/settings`, press `p` for Repository scope, press `t` to
+  trust first if the repository is untrusted, then edit a value. Press `u` on a
+  repository-scoped row to clear that override and inherit the global value.
+- From the CLI, run `prompthelm settings trust --dir DIR` (it previews the
+  requested overrides) and then
+  `prompthelm settings set KEY VALUE --project --dir DIR`.
+- Overridable keys: `planner`, `executor_model`, `executor_agent`,
+  `permissions`, `auto_commit`, `concurrency`.
+- Untrusted repository settings are never applied; `prompthelm settings trust`
+  also re-reads and validates the file before recording trust. `untrust` removes
+  trust, and deleting `.prompthelm/config.json` removes the overrides.
+
+## Stop, resume, and recovery
+
+- **Stop planning:** `esc` or `ctrl+c` during planning/questions/brief cancels
+  and restores your task to the composer. `/stop` also cancels active work.
+- **Stop an active run:** `ctrl+c` cancels the active run and signals its
+  process group. The run ends as cancelled and keeps its observed timeline and
+  session ID when one was recorded.
+- **Detach without stopping:** `esc` in the run view returns to Home while the
+  run continues in the background. Home shows the active run and `/run` returns
+  to it. `/runs` can also view it.
+- **Resume from saved runs:** open `/runs` (or run `prompthelm runs list`),
+  select a run, and press `r`. PromptHelm prepares a resume approval:
+  - If the run recorded an OpenCode session ID, approval uses a continuation
+    prompt and resumes that session with `--session ID`; completed mutations are
+    not replayed.
+  - If no session ID was recorded (for example a cancelled or planner-only
+    run), the prompt is a fresh continuation/retry and the UI says so.
+  - Review the prompt and press `enter` to approve. The new run is linked as a
+    resume/retry of the earlier one.
+- **Stale running journals:** if a saved run still says running but no live
+  process is attached (for example after the terminal was killed), the runs
+  browser shows a hint after two minutes; treat it as interrupted and press `r`
+  to resume/retry.
+- **Recovery hints:**
+  - Missing planner or OpenCode: run `prompthelm doctor` or
+    `prompthelm connect`; install the CLI and ensure it is on `PATH`, then
+    press `r` in `/connect` (or `ctrl+r` in model/agent pickers).
+  - Planner not authenticated: run the official login (`codex login`,
+    `claude auth login`) or press `l` in `/connect`; verify with
+    `prompthelm connect <planner>`.
+  - Empty model picker: configure a provider with `opencode auth login`, check
+    `opencode models` / `opencode debug agents`, then press `ctrl+r` in the
+    picker.
+  - Permission auto-rejected during execution: switch `permissions` to `auto`
+    in `/settings` or with `prompthelm settings set permissions auto`, then
+    re-approve. Re-approval is required because settings changed.
+  - Invalid settings: `prompthelm doctor` exits non-zero and prints the
+    validation error; fix the value with `prompthelm settings set ...` or edit
+    the file reported by `prompthelm settings path`.
+  - Errors in the TUI stay visible until the next status/action or until
+    dismissed with `esc` when the composer is empty.
+  - Copy to clipboard failed: install `pbcopy` (macOS), `wl-copy`, `xclip`, or
+    `xsel`; the brief remains available and can be saved with `s`.
+
+Inspect saved runs without the TUI:
 
 ```sh
-prompthelm doctor            # probe planners, OpenCode, Git, settings
-prompthelm doctor --json     # machine-readable report
-prompthelm demo              # print the offline guided demo script
-prompthelm --demo            # launch the guided demo in the TUI (no network/CLI)
+prompthelm runs list
+prompthelm runs list --json
+prompthelm runs show RUN_ID
+prompthelm runs show RUN_ID --json
 ```
 
-## Quick start
-
-```sh
-prompthelm                   # in the repository you want to work on
-prompthelm --dir ../project  # or choose a working directory
-```
-
-1. Describe the task at the prompt (multiline paste and `ctrl+j` newline work).
-2. Answer the planner's clarifying questions if it asks any.
-3. Review and edit the brief: title, objective, scope, constraints, ordered
-   steps, acceptance criteria, tests, commit policy, assumptions. You can revise
-   it with the planner, view a diff, copy it, save it, or cancel.
-4. Press `a` to review approval: the exact prompt, destination model, agent,
-   working directory, permissions, auto-commit, and selected context.
-5. Press `enter` to run. Any change after opening approval (model, agent,
-   working directory, settings, repository trust, planner, context) invalidates
-   approval and asks you to reconfirm.
-6. Watch the run: parent/child agents, background jobs, inactive agents, tool
-   summaries, retries, failures, reported test results, Git-verified file
-   changes and commits, optional provider-supplied usage/cost.
-
-### Terminal keys
-
-- `ctrl+k` — searchable command palette (also `/` outside a text editor)
-- `ctrl+o` — context picker: choose files copied into the planner's isolated dir
-- `tab` — switch activity panes; `↑↓` select/scroll; `enter` open agent drill-down
-- `f` — cycle timeline event filter; `d` — observed Git diff; `r` — saved runs
-- `ctrl+c` — cancel active planning/run (stops the process group) or quit
-- `esc` — back/cancel without losing the task; `?` — help
-
-Slash commands: `/help /connect /model /settings /agents /runs /diff /stop /resume`
-plus `/context /preview /brief /revise /approve /trust /copy /save /clear /palette /demo /quit`.
-
-### Noninteractive CLI
+## Noninteractive CLI reference
 
 ```sh
 prompthelm version
 prompthelm help
 prompthelm doctor [--json] [--dir DIR]
 prompthelm demo [--interactive] [--dir DIR]
-prompthelm settings list|get|set|path|trust|untrust
+prompthelm settings list|get|set|path|trust|untrust [--dir DIR] [--json|--project]
 prompthelm runs list|show ID [--json]
-prompthelm models [--json] [filter]     # discovers OpenCode models at runtime
-prompthelm agents [--json]              # discovers OpenCode agents at runtime
+prompthelm models [--json] [filter]
+prompthelm agents [--json]
 prompthelm connect [codex|claude|demo] [--login]
+prompthelm ui [--dir DIR] [--demo] [--no-color] [--screen settings|connect|runs|help]
 ```
 
-All settings are editable from the CLI, for example:
+`prompthelm` with no command launches the TUI. A leading flag such as
+`prompthelm --demo` or `prompthelm --dir ../project` also launches the TUI.
+`prompthelm demo --interactive` launches the TUI in demo mode.
+
+## Troubleshooting
+
+### `prompthelm: command not found`
+
+`go install ./cmd/prompthelm` installs outside the repository into the Go
+binary directory, which may not be on your `PATH`:
 
 ```sh
-prompthelm settings set executor_model "openrouter/anthropic/claude-sonnet-4#high"
-prompthelm settings set permissions auto
-prompthelm settings set auto_commit true
-prompthelm settings get permissions
+go env GOBIN    # if non-empty, the binary is here
+go env GOPATH   # otherwise it is in $GOPATH/bin
+export PATH="$(go env GOPATH)/bin:$PATH"
+hash -r
+which prompthelm
+prompthelm version
 ```
 
-Model IDs containing multiple slashes (`provider/team/model`) and an optional
-`#variant` suffix are preserved verbatim.
+Add the `export PATH=...` line to your shell profile (for example `~/.zshrc`
+for zsh, or `~/.bashrc` / `~/.profile` for bash) so new terminals find it. If
+`GOBIN` is set, use `export PATH="$(go env GOBIN):$PATH"` instead. As a quick
+fallback without changing `PATH`:
 
-## Settings and safety
+```sh
+"$(go env GOPATH)/bin/prompthelm" version
+# or, for the local build:
+./bin/prompthelm version
+```
 
-- Global config: `~/.config/prompthelm/config.json` (mode `0600`, directory
-  `0700`, written atomically). Override with `PROMPTHELM_CONFIG_DIR`,
-  `PROMPTHELM_DATA_DIR`, `XDG_CONFIG_HOME`, or `XDG_DATA_HOME`.
-- Repository overrides live in `.prompthelm/config.json` and **only apply after
-  you trust the repository** (`/trust` in the TUI or `prompthelm settings trust`).
-- Data (run journals, saved briefs, optional transcripts) lives in
-  `~/.local/share/prompthelm`. Journals are bounded and old runs are pruned.
-- OpenCode permissions default to `standard`, which does **not** pass `--auto`.
-  Non-interactive permission asks are auto-rejected with a visible recovery
-  hint to switch to `permissions=auto` in `/settings`. PromptHelm never silently
-  enables unrestricted permissions.
-- Auto-commit is **off by default**. When enabled (globally or per trusted repo),
-  only Git-observed changed paths from a completed run are committed; pre-existing
-  changes are preserved and history is never rewritten.
-- Planning runs read-only/tool-restricted in a clean temporary directory that
-  contains only the context files you selected.
-- Provider text is sanitized for terminal escapes and common secret shapes are
-  redacted. No telemetry is sent; transcripts are opt-in.
+### First launch, terminal rendering, and colors
 
-## Evidence model
+- **Windows/terminal size:** the layout is designed for 80x24 and wider and is
+  tested at 64x20, 80x24, and 120x40. Resize the terminal if content is clipped;
+  lists and scrollable views support `pgup` / `pgdown` / `home` / `end`.
+- **No color / accessibility:** run `prompthelm --no-color` or set
+  `prompthelm settings set theme mono`. Every status glyph (`✓ ◆ ▲ ✕ ○ ★`) is
+  paired with a text label.
+- **Adaptive colors look wrong on a light/dark terminal:** set
+  `PROMPTHELM_DARK_BACKGROUND=1` for a dark background or `0` for a light one,
+  or use `theme mono`.
+- **Old terminal title/background query:** PromptHelm pins Bubble Tea's
+  background detection without sending a blocking OSC 11 query, so startup
+  works in plain PTYs and CI. If your terminal is unusual, the environment
+  override above avoids detection entirely.
+- **Unicode/emoji or wide characters:** frame widths use display-cell width
+  measurement; if a line looks too wide, resize or use the `mono` theme and
+  report the text.
 
-- Test results coming from the executor are labelled **reported**.
-- Commits and working-tree changes are observed with Git and labelled
-  **Git-verified** (the offline demo is explicitly synthetic).
-- Usage/cost are shown only when supplied by the provider; otherwise they read
-  **unknown**.
-- No synthetic progress, completion, or reasoning text is generated.
+### Planners and OpenCode are not detected
+
+```sh
+prompthelm doctor
+prompthelm connect codex
+prompthelm connect claude
+prompthelm connect demo
+prompthelm models
+prompthelm agents
+```
+
+Check that the CLI is on the same `PATH` as PromptHelm (`which codex`,
+`which claude`, `which opencode`). In `/connect`, press `r` to re-probe. Missing
+CLIs do not prevent the offline demo or `prompthelm doctor --json` from
+working; install the missing CLI and follow its setup hint.
+
+### Execution issues
+
+- **"Choose a destination model first":** open `/model` or run
+  `prompthelm models` and select a model before approving a real run.
+- **Run ends `incomplete`:** OpenCode exited 0 without a completion event. Check
+  the timeline/error text, verify the model/provider, and retry from `/runs`
+  with `r`.
+- **Permission requests are auto-rejected (`standard`):** expect a visible event
+  and hint; switch `permissions` to `auto` and re-approve.
+- **Repository overrides ignored:** trust the repository with `t` in `/trust`
+  or `/settings` or run `prompthelm settings trust --dir .`.
+- **Context file rejected:** selected context must stay inside the workspace
+  (no symlink escape), be a regular file, at most 24 files and 128 KiB total,
+  and each file at most 128 KiB.
+- **Auto-commit did not include a pre-existing dirty file:** by design only
+  changed paths from the completed run are committed; pre-existing changes are
+  preserved for your review.
+
+### Verify your installation
+
+```sh
+gofmt -l internal cmd
+go vet ./...
+go test ./... -count=1
+go test -race ./... -count=1
+go test ./cmd/prompthelm -run TestPTY -count=1 -v
+scripts/release-check.sh
+```
+
+The PTY tests cover 64x20, 80x24, and 120x40 startup, resize, help, and terminal
+restore. Provider contract tests use fake `codex`, `claude`, and `opencode`
+scripts with temporary workspaces; live provider accounts and paid model calls
+are not required and are not exercised by the automated suite.
+
+## Uninstall
+
+Locate paths, then remove only what you want to discard:
+
+```sh
+prompthelm settings path        # shows config and data paths
+rm -f "$(go env GOPATH)/bin/prompthelm"
+# If GOBIN is set: rm -f "$(go env GOBIN)/prompthelm"
+# If you built locally: rm -f ./bin/prompthelm
+rm -rf ~/.config/prompthelm ~/.local/share/prompthelm
+rm -rf /path/to/your/repo/.prompthelm
+```
+
+Removing `~/.config/prompthelm` discards global settings, key bindings, trusted
+repository list, and favorites. Removing `~/.local/share/prompthelm` discards
+saved runs, briefs, journals, and optional transcripts. If you used
+`PROMPTHELM_CONFIG_DIR`, `PROMPTHELM_DATA_DIR`,
+`XDG_CONFIG_HOME`, or `XDG_DATA_HOME`, remove the corresponding PromptHelm
+subdirectory instead. `.prompthelm/` is optional per-repository overrides;
+leave it if you want to keep them. PromptHelm does not uninstall Codex CLI,
+Claude Code, OpenCode, or their auth/config; remove those separately if desired.
 
 ## Documentation
 

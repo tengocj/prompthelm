@@ -1154,12 +1154,19 @@ func (m *Model) approvalPromptLines() []string {
 
 func (m *Model) metaWrapped(label, value, note string) []string {
 	width := max(8, m.w-2)
-	value = redact.SanitizeLine(value)
-	note = redact.SanitizeLine(note)
-	plain := label + value + note
+	label = strings.TrimSpace(redact.SanitizeLine(label))
+	value = strings.TrimSpace(redact.SanitizeLine(value))
+	note = strings.TrimSpace(redact.SanitizeLine(note))
+	parts := make([]string, 0, 3)
+	for _, part := range []string{label, value, note} {
+		if part != "" {
+			parts = append(parts, part)
+		}
+	}
+	plain := strings.Join(parts, " ")
 	var out []string
 	for i, line := range wrapPlain(plain, width) {
-		if i == 0 && strings.HasPrefix(line, label) {
+		if i == 0 && label != "" && strings.HasPrefix(line, label) {
 			out = append(out, m.st.Muted.Render(label)+m.st.Text.Render(strings.TrimPrefix(line, label)))
 		} else {
 			out = append(out, m.st.Text.Render(line))

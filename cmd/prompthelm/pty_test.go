@@ -82,13 +82,18 @@ func ptyBaseEnv(extra []string) []string {
 
 func startPTYSessionEnv(t *testing.T, cols, rows uint16, extraEnv []string) *ptySession {
 	t.Helper()
+	return startPTYSessionArgs(t, cols, rows, []string{"--demo"}, extraEnv)
+}
+
+func startPTYSessionArgs(t *testing.T, cols, rows uint16, args, extraEnv []string) *ptySession {
+	t.Helper()
 	bin := buildTestBinary(t)
 	ws := t.TempDir()
 	if err := os.WriteFile(filepath.Join(ws, "calc.go"), []byte("package calc\n\nfunc Add(a, b int) int { return a + b }\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	root := t.TempDir()
-	cmd := exec.Command(bin, "--demo", "--dir", ws)
+	cmd := exec.Command(bin, append(append([]string{}, args...), "--dir", ws)...)
 	env := []string{
 		"PROMPTHELM_CONFIG_DIR=" + filepath.Join(root, "cfg"),
 		"PROMPTHELM_DATA_DIR=" + filepath.Join(root, "data"),
@@ -289,6 +294,38 @@ func TestPTYStartupWithoutTerminalResponse(t *testing.T) {
 	s.send("\x03")
 	if code := s.waitExit(3 * time.Second); code != 0 {
 		t.Fatalf("exit code=%d", code)
+	}
+}
+
+func TestPTYDocumentedLaunchFlags(t *testing.T) {
+	if testing.Short() {
+		t.Skip("pty integration test")
+	}
+	cases := []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{"screen-help", []string{"--screen", "help", "--no-color"}, []string{"PromptHelm help"}},
+		{"screen-settings", []string{"--screen", "settings", "--no-color"}, []string{"Settings"}},
+		{"screen-connect", []string{"--screen", "connect", "--no-color"}, []string{"Connect a planner"}},
+		{"demo-interactive", []string{"demo", "--interactive"}, []string{"What should we build?", "Offline guided demo"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := startPTYSessionArgs(t, 80, 24, tc.args, nil)
+			for _, want := range tc.want {
+				s.waitFor(want, 5*time.Second)
+			}
+			s.send("\x03")
+			if code := s.waitExit(3 * time.Second); code != 0 {
+				t.Fatalf("exit code=%d", code)
+			}
+			out := s.output()
+			if !strings.Contains(out, "\x1b[?1049h") || !strings.Contains(out, "\x1b[?1049l") || !strings.Contains(out, "\x1b[?25h") {
+				t.Fatalf("terminal restore sequences missing for %v; tail:\n%s", tc.args, s.tail(1200))
+			}
+		})
 	}
 }
 

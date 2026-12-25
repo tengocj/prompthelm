@@ -77,10 +77,12 @@ func writeHelp(w io.Writer) {
 	fmt.Fprintf(w, `PromptHelm %s — turn a conversation into a reviewed coding brief and run it with OpenCode.
 
 USAGE
-  prompthelm [ui] [--dir DIR] [--demo]   Interactive terminal workspace
-  prompthelm demo [--interactive]        Offline guided demo (synthetic, no network/CLI)
+  prompthelm [ui] [--dir DIR] [--demo] [--no-color] [--screen NAME]
+                                         Interactive terminal workspace
+  prompthelm demo [--interactive] [--dir DIR]
+                                         Offline guided demo (synthetic, no network/CLI)
   prompthelm doctor [--json] [--dir DIR] Probe planners, OpenCode, Git, and config
-  prompthelm settings <list|get|set|path|trust|untrust>
+  prompthelm settings <list|get|set|path|trust|untrust> [--dir DIR] [--json|--project]
   prompthelm runs <list|show ID> [--json]
   prompthelm models [--json] [filter]    Discover OpenCode models
   prompthelm agents [--json]             Discover OpenCode agents
@@ -100,12 +102,19 @@ EXECUTOR
 
 FLAGS / ENVIRONMENT
   --dir DIR                 Working directory (default: settings workspace or cwd)
+  --demo                    Guided offline demo (synthetic, no network/CLI)
+  --no-color                Disable color output in the TUI
+  --screen NAME             Initial TUI screen: settings, connect, runs, or help
   PROMPTHELM_CONFIG_DIR     Override config directory (default ~/.config/prompthelm)
   PROMPTHELM_DATA_DIR       Override data directory (default ~/.local/share/prompthelm)
+  XDG_CONFIG_HOME / XDG_DATA_HOME
+                            Fallback config/data roots when PROMPTHELM_* is unset
+  PROMPTHELM_DARK_BACKGROUND
+                            Set 1 (dark) or 0 (light) to pin adaptive colors
 
 TUI COMMANDS
-  /help /connect /model /settings /agents /runs /diff /stop /resume /context /preview
-  /brief /revise /approve /trust /copy /save /clear /palette /demo /quit
+  /help /home /run /connect /model /settings /agents /runs /diff /stop /resume
+  /context /preview /brief /revise /approve /trust /copy /save /clear /demo /palette /quit
   ctrl+k opens the searchable command palette; ctrl+c cancels active planning/execution.
 
 No telemetry is sent. Transcripts are opt-in. Docs: README.md and docs/.
