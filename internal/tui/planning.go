@@ -503,7 +503,7 @@ func (m *Model) updateThinking(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m *Model) viewThinking() string {
 	spinner := []string{"◐", "◓", "◑", "◒"}
 	frame := spinner[m.spinnerFrame%len(spinner)]
-	elapsed := m.now().Sub(m.planElapsed).Round(100 * time.Millisecond)
+	elapsed := elapsedClock(m.now().Sub(m.planElapsed))
 	body := []string{
 		m.st.Title.Render(frame + " Planning with " + m.planner + "…"),
 		"",

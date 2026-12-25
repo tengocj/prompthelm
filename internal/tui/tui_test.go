@@ -1164,7 +1164,7 @@ func TestAgentsViewTreeCountsSectionsAndDetail(t *testing.T) {
 	}
 	view := plainView(m)
 	for _, want := range []string{
-		"Run run-agents", "phase completed", "elapsed 20.0s", "updated ",
+		"Run run-agents", "phase completed", "elapsed 00:00:20", "updated ",
 		"workspace /tmp/agent-farm-demo", "model offline/demo",
 		"live 1 · waiting 1 · done 2 · failed 1 · approval waits 1 open",
 		"Active agents · parent/child tree",
@@ -1333,4 +1333,23 @@ func TestAgentsViewSearchFilterJumpAndEmptyStates(t *testing.T) {
 		t.Errorf("unknown agent view:\n%s", uv)
 	}
 	assertFrameBounds(t, m)
+}
+
+func TestPlanningClockKeepsFollowingTextAligned(t *testing.T) {
+	m, _ := newTestModel(t, true)
+	m.w, m.h = 80, 24
+	m.planElapsed = time.Unix(100, 0)
+	for d, want := range map[time.Duration]string{
+		-time.Second:            "00:00:00",
+		9900 * time.Millisecond: "00:00:09",
+		10 * time.Second:        "00:00:10",
+		time.Minute:             "00:01:00",
+		time.Hour:               "01:00:00",
+		25 * time.Hour:          "25:00:00",
+	} {
+		m.opt.Now = func() time.Time { return m.planElapsed.Add(d) }
+		if view := m.viewThinking(); !strings.Contains(view, "Elapsed "+want+" · read-only") {
+			t.Fatalf("clock at %s: %s", d, view)
+		}
+	}
 }

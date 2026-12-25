@@ -282,7 +282,8 @@ type codexSnapshot struct {
 }
 
 type codexStream struct {
-	mu sync.Mutex
+	mu                    sync.Mutex
+	multiAgentNoticeShown bool
 
 	req        Request
 	seq        int
@@ -333,9 +334,7 @@ func (s *codexStream) applyLocked(ev *codexEvent) []event.Event {
 			return nil
 		}
 		if ev.Item.Type == "error" {
-			msg := codexItemError(ev.Item)
-			s.lastError = msg
-			return []event.Event{{Type: event.Error, Name: "error", Text: msg, Status: "failed"}}
+			return s.diagnosticLocked(codexItemError(ev.Item))
 		}
 		if isCodexToolItem(ev.Item.Type) {
 			return []event.Event{codexToolEvent(event.ToolStarted, ev.Item)}
@@ -371,9 +370,7 @@ func (s *codexStream) applyLocked(ev *codexEvent) []event.Event {
 			text := codexTodoText(ev.Item)
 			return []event.Event{{Type: event.Info, Name: "todo_list", Text: text, Status: "completed"}}
 		case "error":
-			msg := codexItemError(ev.Item)
-			s.lastError = msg
-			return []event.Event{{Type: event.Error, Name: "error", Text: msg, Status: "failed"}}
+			return s.diagnosticLocked(codexItemError(ev.Item))
 		}
 	case "turn.completed":
 		if ev.Usage != nil {
@@ -398,10 +395,23 @@ func (s *codexStream) applyLocked(ev *codexEvent) []event.Event {
 		if msg == "" {
 			msg = "codex reported an error"
 		}
-		s.lastError = msg
-		return []event.Event{{Type: event.Error, Name: "error", Text: msg, Status: "failed"}}
+		return s.diagnosticLocked(msg)
 	}
 	return nil
+}
+
+// Codex can send this configuration notice as both an item and a stream error.
+// Keep terminal turn failures and process exit errors on their own failure paths.
+func (s *codexStream) diagnosticLocked(msg string) []event.Event {
+	if strings.HasPrefix(msg, "`[features].multi_agent` is deprecated.") {
+		if s.multiAgentNoticeShown {
+			return nil
+		}
+		s.multiAgentNoticeShown = true
+		return []event.Event{{Type: event.Info, Name: "deprecation", Text: "Codex setting [features].multi_agent is deprecated."}}
+	}
+	s.lastError = msg
+	return []event.Event{{Type: event.Error, Name: "error", Text: msg, Status: "failed"}}
 }
 
 func (s *codexStream) dispatch(ev event.Event) {

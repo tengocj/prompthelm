@@ -652,3 +652,23 @@ func TestCodexStreamNormalization(t *testing.T) {
 		t.Errorf("lastError = %q, want plain failure", got)
 	}
 }
+
+func TestCodexMultiAgentNotice(t *testing.T) {
+	var events []event.Event
+	stream := &codexStream{req: Request{OnEvent: func(e event.Event) {
+		events = append(events, e)
+	}}}
+	const notice = "`[features].multi_agent` is deprecated. It still controls the V1 fallback."
+	stream.handleLine(`{"type":"item.started","item":{"type":"error","message":"` + notice + `"}}`)
+	stream.handleLine(`{"type":"item.completed","item":{"type":"error","message":"` + notice + `"}}`)
+	stream.handleLine(`{"type":"error","message":"` + notice + `"}`)
+	if len(events) != 1 || events[0].Type != event.Info || stream.snapshot().lastError != "" {
+		t.Fatalf("unexpected deprecation handling: %+v", events)
+	}
+	stream.handleLine(`{"type":"error","message":"connection failed"}`)
+	stream.handleLine(`{"type":"turn.failed","message":"` + notice + `"}`)
+	if len(events) != 3 || events[1].Type != event.Error || events[2].Type != event.Error ||
+		stream.snapshot().lastError != "connection failed" || stream.snapshot().turnFailed != notice {
+		t.Fatalf("lost failure: %+v", events)
+	}
+}

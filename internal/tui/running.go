@@ -20,6 +20,14 @@ import (
 	"github.com/prompthelm/prompthelm/internal/state"
 )
 
+func elapsedClock(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	seconds := int64(d / time.Second)
+	return fmt.Sprintf("%02d:%02d:%02d", seconds/3600, seconds/60%60, seconds%60)
+}
+
 func shortDur(d time.Duration) string {
 	if d < 0 {
 		d = 0
@@ -551,7 +559,7 @@ func (m *Model) agentIndent(depth int) string {
 }
 
 func (m *Model) agentElapsedLabel(a *state.Agent) string {
-	return shortDur(m.agentElapsed(a))
+	return elapsedClock(m.agentElapsed(a))
 }
 
 // agentRowLine renders one agent in the observed tree as a single compact
@@ -1011,7 +1019,7 @@ func (m *Model) agentDetailLines(a *state.Agent, width int) []string {
 	if path := m.agentPath(a); path != "" {
 		out = append(out, clipANSI(m.st.Muted.Render("Path ")+m.st.Text.Render(clipPlain(path, max(8, width-6))), width))
 	}
-	detail := fmt.Sprintf("Elapsed %s · %s", shortDur(m.agentElapsed(a)), lastActivity(a))
+	detail := fmt.Sprintf("Elapsed %s · %s", elapsedClock(m.agentElapsed(a)), lastActivity(a))
 	out = append(out, clipANSI(m.st.Muted.Render(detail), width))
 	if a.LastAction != "" {
 		out = append(out, clipANSI(m.st.Muted.Render("Last action ")+m.st.Text.Render(clipPlain(redact.SanitizeLine(a.LastAction), max(8, width-13))), width))
@@ -1079,7 +1087,7 @@ func (m *Model) viewRunning() string {
 	}
 	g, st := m.st.Symbol(mapRunStatus(status))
 	label := m.st.StatusLabel(mapRunStatus(status))
-	elapsed := shortDur(m.runElapsed(run))
+	elapsed := elapsedClock(m.runElapsed(run))
 	phase := m.runPhase(run)
 	updated := "unknown"
 	if !run.UpdatedAt.IsZero() {
@@ -2241,7 +2249,7 @@ func (m *Model) agentDrillDetailLines(a *state.Agent, width int, compact bool) [
 		}
 		out = append(out, clipANSI(m.st.Muted.Render("Parent ")+m.st.Text.Render(clipPlain(parent, max(8, width-8))), width))
 	}
-	out = append(out, clipANSI(m.st.Muted.Render(fmt.Sprintf("Elapsed %s · %s", shortDur(m.agentElapsed(a)), lastActivity(a))), width))
+	out = append(out, clipANSI(m.st.Muted.Render(fmt.Sprintf("Elapsed %s · %s", elapsedClock(m.agentElapsed(a)), lastActivity(a))), width))
 	if a.LastAction != "" {
 		out = append(out, clipANSI(m.st.Muted.Render("Last action ")+m.st.Text.Render(clipPlain(redact.SanitizeLine(a.LastAction), max(8, width-13))), width))
 	}
@@ -2306,7 +2314,7 @@ func (m *Model) viewAgentDrill() string {
 		if role == "" {
 			role = "agent"
 		}
-		line := fmt.Sprintf("%s%s %s · %s (%s) · %s", sel, m.st.StatusLabel(status), clipPlain(redact.SanitizeLine(a.Name), 18), role, shortDur(m.agentElapsed(a)), lastActivity(a))
+		line := fmt.Sprintf("%s%s %s · %s (%s) · %s", sel, m.st.StatusLabel(status), clipPlain(redact.SanitizeLine(a.Name), 18), role, elapsedClock(m.agentElapsed(a)), lastActivity(a))
 		if i == m.drillAgentIdx {
 			body = append(body, m.st.Selected.Render(clipPlain(line, max(10, m.w))))
 		} else {
