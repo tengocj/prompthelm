@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prompthelm/prompthelm/internal/brief"
 	"github.com/prompthelm/prompthelm/internal/event"
 )
 
@@ -297,4 +298,62 @@ func TestFinishPreservesFailureAndCancelsLiveChildren(t *testing.T) {
 	if r.BlockerFor("wait") != "" {
 		t.Fatalf("wait blocker not cleared: %q", r.BlockerFor("wait"))
 	}
+}
+
+func TestStepsUsageAndBuildSummaryEvidence(t *testing.T) {
+	now := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+	r := NewRun("run-summary", now)
+	r.Status = StatusRunning
+	r.Brief = &brief.Brief{Title: "Do work", Objective: "Do work"}
+	if !r.Append(event.Event{Type: event.StepStarted, Time: now, AgentID: "root", Name: "implement", Status: "started", Data: map[string]any{"index": 1}}, 100) {
+		t.Fatal("step start rejected")
+	}
+	usage := event.Usage{InputTokens: event.Int64(12), OutputTokens: event.Int64(4), CacheReadTokens: event.Int64(3), CostUSD: event.Float64(0.01), Source: "provider"}
+	if !r.Append(event.Event{Type: event.StepCompleted, Time: now.Add(time.Second), AgentID: "root", Name: "implement", Status: "completed", Usage: &usage, Data: map[string]any{"index": 1}}, 100) {
+		t.Fatal("step complete rejected")
+	}
+	r.Append(event.Event{Type: event.StepStarted, Time: now.Add(2 * time.Second), AgentID: "root", Name: "verify", Status: "started", Data: map[string]any{"index": 2}}, 100)
+	r.Append(event.Event{Type: event.TestResult, Time: now.Add(2 * time.Second), AgentID: "root", Name: "go test", Status: "reported pass"}, 100)
+	r.Append(event.Event{Type: event.TestResult, Time: now.Add(2 * time.Second), AgentID: "root", Name: "go test edge", Status: "reported fail"}, 100)
+	if len(r.Steps) != 2 || r.Steps[0].Status != "completed" || r.Steps[1].Status != "started" {
+		t.Fatalf("steps wrong: %+v", r.Steps)
+	}
+	if cur := r.CurrentStep(); cur == nil || cur.Index != 2 || cur.Label != "verify" {
+		t.Fatalf("current step: %+v", cur)
+	}
+	if r.Usage.InputTokens == nil || *r.Usage.InputTokens != 12 || r.Usage.CacheReadTokens == nil || *r.Usage.CacheReadTokens != 3 {
+		t.Fatalf("step usage not merged: %+v", r.Usage)
+	}
+	r.ChangedFiles = []FileChange{{Path: "done.txt", Status: "M", Verified: true, Committed: true}, {Path: "open.txt", Status: "M", Verified: true}}
+	r.AddCommit(Commit{Hash: "abc1234", Subject: "prompthelm: step 1: implement — Do work", Source: "git", Trigger: "auto-step", Step: 1})
+	r.AddCommit(Commit{Hash: "abc1234", Subject: "duplicate", Source: "git"})
+	if len(r.Commits) != 1 {
+		t.Fatalf("commit dedup failed: %+v", r.Commits)
+	}
+	r.Finish(StatusCompleted, now.Add(3*time.Second), "")
+	s := r.BuildSummary(now.Add(3 * time.Second))
+	if s.Status != string(StatusCompleted) || s.TestsReported != 2 || s.TestsPassed != 1 || s.TestsFailed != 1 {
+		t.Fatalf("summary counters: %+v", s)
+	}
+	if !containsString(s.Completed, "step completed: implement") {
+		t.Fatalf("completed missing step: %+v", s.Completed)
+	}
+	if !containsString(s.Remaining, "step not observed complete: verify") || !containsString(s.Remaining, "reported test failing: go test edge") {
+		t.Fatalf("remaining missing evidence: %+v", s.Remaining)
+	}
+	if len(s.Commits) != 1 || len(s.Uncommitted) != 1 || s.Uncommitted[0] != "open.txt" {
+		t.Fatalf("git evidence summary: commits=%+v uncommitted=%+v", s.Commits, s.Uncommitted)
+	}
+	if s.ChangedFiles != 2 || len(s.Evidence) == 0 || s.GeneratedAt.IsZero() {
+		t.Fatalf("summary metadata: %+v", s)
+	}
+}
+
+func containsString(list []string, want string) bool {
+	for _, item := range list {
+		if item == want {
+			return true
+		}
+	}
+	return false
 }

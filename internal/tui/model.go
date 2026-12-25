@@ -221,6 +221,17 @@ type Model struct {
 	agentPickIdx   int
 	pickerReturn   Mode
 
+	// setup mode (hands-free auto-plan + auto-approve + execute)
+	handsFreeOverride int // 0 follow settings, 1 on for this session, -1 off
+	handsFreeRounds   int
+	autoAnswers       []string
+
+	// agent tree collapse + click zones
+	agentCollapsed map[string]bool
+	agentZones     []clickZone
+	lastClickY     int
+	lastClickRow   int
+
 	// runs / diff / help
 	runs          []*state.Run
 	runIdx        int
@@ -243,13 +254,16 @@ type Model struct {
 	connectIdx int
 
 	// settings
-	setScope    string // "global" or "repo"
-	setIdx      int
-	setEditKey  string
-	setEditBuf  string
-	setProject  settings.Project
-	setHasProj  bool
-	settingsVer int
+	setScope      string // "global" or "repo"
+	setIdx        int
+	setEditKey    string
+	setEditBuf    string
+	setProject    settings.Project
+	setHasProj    bool
+	settingsVer   int
+	settingsZones []clickZone
+
+	runsZones []clickZone
 
 	// trust
 	trustReturn Mode
@@ -1027,6 +1041,13 @@ func (m *Model) updateOnboarding(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.mode = ModeHelp
 		m.returnMod = ModeOnboarding
 		m.helpScroll = 0
+	case "m":
+		m.openModelPicker(ModeOnboarding)
+		return m, m.discoverModelsCmd()
+	case "s":
+		m.openSettings(ModeOnboarding)
+	case "h":
+		return m, m.setStatus(m.toggleHandsFree())
 	case "q":
 		return m, tea.Quit
 	}
@@ -1230,6 +1251,12 @@ func (m *Model) viewOnboarding() string {
 	body = append(body, "")
 	ocGlyph, _, ocLine := m.openCodeSummary()
 	body = append(body, m.st.Muted.Render("Executor   ")+m.st.Text.Render("OpenCode")+m.st.Subtle.Render(" · "+clipPlain(ocGlyph+" "+ocLine, max(10, m.w-24))))
+	model := m.model
+	if model == "" {
+		model = "(choose with m)"
+	}
+	body = append(body, m.st.Muted.Render("Setup      ")+m.st.Text.Render(clipPlain("model "+model+" · agent "+orDash(m.agent), max(10, m.w-11)))+m.st.Subtle.Render(" · "+m.svc.Settings.Permissions+" permissions · auto-commit "+onOff(m.svc.Settings.AutoCommit)))
+	body = append(body, m.st.Muted.Render("Policy     ")+m.st.Text.Render(gitPolicyLabel(m.svc.Settings))+m.st.Subtle.Render(" · setup mode "+m.handsFreeSummary()))
 	body = append(body, m.st.Muted.Render("Your workspace: ")+clipPlain(m.workspace, max(10, m.w-16)))
 	if m.probeErr != nil {
 		body = append(body, m.st.Warning.Render("▲ Probe: "+clipPlain(redact.SanitizeLine(m.probeErr.Error()), max(10, m.w-10))))
@@ -1237,7 +1264,7 @@ func (m *Model) viewOnboarding() string {
 	if m.svc.ProjectOK && !m.svc.Trusted {
 		body = append(body, m.st.Warning.Render("▲ Repository settings detected — press t to review trust before they apply."))
 	}
-	hints := "↑↓ select · enter continue · l login · r probe · t trust · ? help · q quit"
+	hints := "↑↓ select · enter continue · m model · s settings · h hands-free · l login · r probe · t trust · ? help · q quit"
 	return m.frame(body, hints)
 }
 

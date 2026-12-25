@@ -3,6 +3,7 @@
 package state
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -104,7 +105,40 @@ type Commit struct {
 	Hash    string    `json:"hash"`
 	Subject string    `json:"subject"`
 	Time    time.Time `json:"time,omitempty"`
-	Source  string    `json:"source"` // git
+	Source  string    `json:"source"`            // git, executor, auto
+	Trigger string    `json:"trigger,omitempty"` // executor, auto-end, auto-step
+	Step    int       `json:"step,omitempty"`
+}
+
+// StepBoundary records one observed step start/completion and the Git evidence
+// collected at that boundary. It never claims progress that was not observed.
+type StepBoundary struct {
+	Index        int          `json:"index"`
+	Label        string       `json:"label,omitempty"`
+	Status       string       `json:"status"` // started, completed
+	StartedAt    time.Time    `json:"started_at,omitempty"`
+	CompletedAt  time.Time    `json:"completed_at,omitempty"`
+	ChangedFiles []FileChange `json:"changed_files,omitempty"`
+	Commits      []Commit     `json:"commits,omitempty"`
+	Commit       string       `json:"commit,omitempty"` // auto-commit created here
+	Source       string       `json:"source,omitempty"`
+}
+
+// RunSummary is the persisted end-of-run digest and action menu evidence.
+type RunSummary struct {
+	Status        string    `json:"status"`
+	Headline      string    `json:"headline"`
+	GeneratedAt   time.Time `json:"generated_at"`
+	Completed     []string  `json:"completed,omitempty"`
+	Remaining     []string  `json:"remaining,omitempty"`
+	Evidence      []string  `json:"evidence,omitempty"`
+	Commits       []string  `json:"commits,omitempty"`
+	Uncommitted   []string  `json:"uncommitted,omitempty"`
+	ChangedFiles  int       `json:"changed_files,omitempty"`
+	FailedAgents  int       `json:"failed_agents,omitempty"`
+	TestsReported int       `json:"tests_reported,omitempty"`
+	TestsPassed   int       `json:"tests_passed,omitempty"`
+	TestsFailed   int       `json:"tests_failed,omitempty"`
 }
 
 // FileChange is a Git-verified working tree path status observed for the run.
@@ -113,6 +147,7 @@ type FileChange struct {
 	Status      string `json:"status"`
 	Verified    bool   `json:"verified"`
 	Preexisting bool   `json:"preexisting,omitempty"`
+	Committed   bool   `json:"committed,omitempty"`
 }
 
 // Run is the complete persisted state of one execution run.
@@ -135,7 +170,10 @@ type Run struct {
 	Permissions      string              `json:"permissions,omitempty"`
 	Concurrency      int                 `json:"concurrency,omitempty"`
 	AutoCommit       bool                `json:"auto_commit,omitempty"`
+	GitPolicy        string              `json:"git_policy,omitempty"`
 	AutoCommitted    bool                `json:"auto_committed,omitempty"`
+	HandsFree        bool                `json:"hands_free,omitempty"`
+	ApprovalHash     string              `json:"approval_hash,omitempty"`
 	Demo             bool                `json:"demo,omitempty"`
 	Task             string              `json:"task,omitempty"`
 	Brief            *brief.Brief        `json:"brief,omitempty"`
@@ -156,9 +194,13 @@ type Run struct {
 	Agents           map[string]*Agent   `json:"agents,omitempty"`
 	RootAgentID      string              `json:"root_agent_id,omitempty"`
 	Usage            event.Usage         `json:"usage,omitempty"`
+	SessionUsage     *event.Usage        `json:"session_usage,omitempty"`
+	SessionSource    string              `json:"session_source,omitempty"`
 	Tests            []TestResult        `json:"tests,omitempty"`
 	Commits          []Commit            `json:"commits,omitempty"`
 	ChangedFiles     []FileChange        `json:"changed_files,omitempty"`
+	Steps            []StepBoundary      `json:"steps,omitempty"`
+	Summary          *RunSummary         `json:"summary,omitempty"`
 	ApprovalWaits    []ApprovalWait      `json:"approval_waits,omitempty"`
 	PermissionDenied bool                `json:"permission_denied,omitempty"`
 	Incomplete       bool                `json:"incomplete,omitempty"`
@@ -543,7 +585,74 @@ func (r *Run) applySideEffects(e event.Event) {
 		if e.Usage != nil {
 			r.Usage.Merge(*e.Usage)
 		}
+	case event.StepStarted:
+		label := strings.TrimSpace(e.Name)
+		if label == "" || label == "step" {
+			label = strings.TrimSpace(e.Text)
+		}
+		idx := len(r.Steps) + 1
+		if n, ok := dataInt(e.Data, "index"); ok && n > 0 {
+			idx = n
+		}
+		var step *StepBoundary
+		for i := range r.Steps {
+			if r.Steps[i].Index == idx {
+				step = &r.Steps[i]
+				break
+			}
+		}
+		if step == nil {
+			r.Steps = append(r.Steps, StepBoundary{Index: idx, Label: label, Status: "started", StartedAt: e.Time})
+		} else {
+			if step.StartedAt.IsZero() {
+				step.StartedAt = e.Time
+			}
+			if label != "" {
+				step.Label = label
+			}
+			if step.Status == "" {
+				step.Status = "started"
+			}
+		}
 	case event.StepCompleted:
+		label := strings.TrimSpace(e.Name)
+		if label == "" || label == "step" {
+			label = strings.TrimSpace(e.Text)
+		}
+		idx := 0
+		if n, ok := dataInt(e.Data, "index"); ok && n > 0 {
+			idx = n
+		}
+		var step *StepBoundary
+		if idx > 0 {
+			for i := range r.Steps {
+				if r.Steps[i].Index == idx {
+					step = &r.Steps[i]
+					break
+				}
+			}
+		}
+		if step == nil {
+			for i := len(r.Steps) - 1; i >= 0; i-- {
+				if r.Steps[i].Status != "completed" {
+					step = &r.Steps[i]
+					break
+				}
+			}
+		}
+		if step == nil {
+			idx = len(r.Steps) + 1
+			r.Steps = append(r.Steps, StepBoundary{Index: idx, Label: label, Status: "completed", StartedAt: e.Time})
+			step = &r.Steps[len(r.Steps)-1]
+		}
+		if idx > 0 {
+			step.Index = idx
+		}
+		if label != "" {
+			step.Label = label
+		}
+		step.Status = "completed"
+		step.CompletedAt = e.Time
 		if e.Usage != nil {
 			r.Usage.Merge(*e.Usage)
 		}
@@ -696,6 +805,150 @@ func sameCommitHash(a, b string) bool {
 		return strings.HasPrefix(a, b) || strings.HasPrefix(b, a)
 	}
 	return false
+}
+
+// CurrentStep returns the newest step boundary, or nil when no step was
+// observed yet.
+func (r *Run) CurrentStep() *StepBoundary {
+	if len(r.Steps) == 0 {
+		return nil
+	}
+	return &r.Steps[len(r.Steps)-1]
+}
+
+// BuildSummary computes the persisted end-of-run digest. It reports only
+// observed facts: reported tests stay labelled reported, Git commits/files are
+// labelled verified, and unresolved failures/steps stay in Remaining.
+func (r *Run) BuildSummary(now time.Time) *RunSummary {
+	s := &RunSummary{
+		Status:        string(r.Status),
+		GeneratedAt:   now,
+		ChangedFiles:  len(r.ChangedFiles),
+		TestsReported: len(r.Tests),
+	}
+	committed := map[string]bool{}
+	for _, c := range r.Commits {
+		label := strings.TrimSpace(c.Hash + " " + c.Subject)
+		if label != "" {
+			s.Commits = append(s.Commits, label)
+			committed[c.Hash] = true
+		}
+	}
+	for _, f := range r.ChangedFiles {
+		if f.Status != "cleaned" && !committedPath(f, r.Commits) {
+			s.Uncommitted = append(s.Uncommitted, f.Path)
+		}
+	}
+	for _, a := range r.AgentList() {
+		if a.Status == AgentFailed {
+			s.FailedAgents++
+		}
+	}
+	failedTests := map[string]bool{}
+	for _, t := range r.Tests {
+		status := strings.ToLower(t.Status)
+		if strings.Contains(status, "pass") {
+			s.TestsPassed++
+			delete(failedTests, t.Name)
+		} else if strings.Contains(status, "fail") {
+			s.TestsFailed++
+			failedTests[t.Name] = true
+		} else {
+			s.Remaining = append(s.Remaining, "test result reported without pass/fail: "+t.Name)
+		}
+	}
+	listedSteps := 0
+	for _, step := range r.Steps {
+		label := strings.TrimSpace(step.Label)
+		if label == "" {
+			label = fmt.Sprintf("step %d", step.Index)
+		}
+		if step.Status == "completed" {
+			s.Completed = append(s.Completed, "step completed: "+label)
+		} else {
+			s.Remaining = append(s.Remaining, "step not observed complete: "+label)
+		}
+		listedSteps++
+	}
+	if listedSteps == 0 {
+		if r.Status == StatusCompleted {
+			s.Completed = append(s.Completed, "run completed (no step boundaries reported)")
+		}
+	}
+	for _, name := range sortedKeys(failedTests) {
+		s.Remaining = append(s.Remaining, "reported test failing: "+name)
+	}
+	if s.FailedAgents > 0 {
+		for _, a := range r.AgentList() {
+			if a.Status == AgentFailed {
+				msg := a.Name + " failed"
+				if a.Error != "" {
+					msg += ": " + a.Error
+				}
+				s.Remaining = append(s.Remaining, msg)
+			}
+		}
+	}
+	if r.Status != StatusCompleted && r.Status != "" {
+		s.Remaining = append(s.Remaining, "run status: "+string(r.Status))
+		if r.Error != "" {
+			s.Remaining = append(s.Remaining, "error: "+r.Error)
+		}
+	}
+	if len(s.Commits) > 0 {
+		s.Completed = append(s.Completed, fmt.Sprintf("%d Git-verified commit(s)", len(s.Commits)))
+	}
+	if len(r.ChangedFiles) > 0 {
+		s.Completed = append(s.Completed, fmt.Sprintf("%d Git-verified changed path(s)", len(r.ChangedFiles)))
+	}
+	if len(r.Tests) > 0 {
+		s.Completed = append(s.Completed, fmt.Sprintf("%d reported test result(s)", len(r.Tests)))
+	}
+	if r.Usage.Known() {
+		s.Evidence = append(s.Evidence, "usage reported by "+orUnknown(r.Usage.Source))
+	}
+	if r.Demo {
+		s.Evidence = append(s.Evidence, "offline demo evidence is synthetic; Git verification skipped")
+	} else {
+		s.Evidence = append(s.Evidence, "commits and changed files are Git-verified; tests are reported")
+	}
+	if r.PermissionDenied {
+		s.Remaining = append(s.Remaining, "permission requests were auto-rejected")
+	}
+	if r.Status == StatusCompleted && len(s.Remaining) == 0 {
+		s.Headline = "Run completed with no observed failures"
+	} else if r.Status == StatusCompleted {
+		s.Headline = fmt.Sprintf("Run completed with %d remaining item(s)", len(s.Remaining))
+	} else {
+		msg := "Run " + string(r.Status)
+		if r.Error != "" {
+			msg += ": " + r.Error
+		}
+		s.Headline = msg
+	}
+	return s
+}
+
+func committedPath(f FileChange, commits []Commit) bool {
+	// Changed files stay visible as evidence even after an auto-commit; the
+	// Committed flag records that PromptHelm committed this path.
+	return f.Committed || f.Status == "committed"
+}
+
+func orUnknown(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "provider (source unknown)"
+	}
+	return s
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // AgentList returns agents in stable order (started time, then ID).

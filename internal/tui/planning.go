@@ -139,6 +139,8 @@ func (m *Model) startTask(task string) {
 	m.pendingResume = nil
 	m.plannerUsage = nil
 	m.planEvents = nil
+	m.handsFreeRounds = 0
+	m.autoAnswers = nil
 	run := m.svc.NewRun(m.now(), m.isDemoPlanner(), task)
 	run.Planner = m.planner
 	run.ExecutorModel = m.model
@@ -195,7 +197,13 @@ func (m *Model) viewHome() string {
 	body = append(body, m.st.Muted.Render("Executor   ")+m.st.Text.Render("OpenCode")+m.st.Muted.Render(" · model ")+m.st.Text.Render(model))
 	ctx := fmt.Sprintf("%d file(s) · %s", len(m.selected), humanSize(m.selectedBytes()))
 	body = append(body, m.st.Muted.Render("Context    ")+m.st.Text.Render(ctx)+m.st.Subtle.Render(" · /context to pick files copied into the isolated planner dir"))
-	body = append(body, m.st.Muted.Render("Policy     ")+m.st.Text.Render(m.svc.Settings.Permissions)+m.st.Subtle.Render(" permissions · auto-commit ")+m.st.Text.Render(onOff(m.svc.Settings.AutoCommit)))
+	agent := m.agent
+	if agent == "" {
+		agent = "(default)"
+	}
+	body = append(body, m.st.Muted.Render("Agent      ")+m.st.Text.Render(agent)+m.st.Subtle.Render(" · /agents to choose"))
+	body = append(body, m.st.Muted.Render("Policy     ")+m.st.Text.Render(m.svc.Settings.Permissions)+m.st.Subtle.Render(" permissions · auto-commit ")+m.st.Text.Render(onOff(m.svc.Settings.AutoCommit))+m.st.Subtle.Render(" · commit policy ")+m.st.Text.Render(gitPolicyLabel(m.svc.Settings)))
+	body = append(body, m.st.Muted.Render("Setup mode ")+m.st.Text.Render(m.handsFreeSummary())+m.st.Subtle.Render(" · /hands-free toggles session · /model /settings adjust"))
 	if len(m.transcript) > 0 {
 		if m.brief != nil {
 			body = append(body, m.st.Muted.Render("Conversation ")+m.st.Text.Render(fmt.Sprintf("%d turn(s) · /brief reopens the ready brief", len(m.transcript))))
@@ -317,6 +325,24 @@ func (m *Model) handlePlanDone(msg planDoneMsg) tea.Cmd {
 		m.questions = reply.Questions
 		m.questionsMsg = redact.Clean(reply.Message)
 		m.transcript = append(m.transcript, planner.Turn{Role: "planner", Text: strings.Join(reply.Questions, "\n")})
+		if m.handsFreeEnabled() && m.handsFreeRounds < 3 {
+			// Hands-free setup resolves clarifications with explicit assumptions
+			// instead of blocking. Assumptions stay visible in the transcript and
+			// are carried into the brief by the planner's follow-up turn.
+			m.handsFreeRounds++
+			assumption := m.handsFreeAssumption(reply.Questions)
+			m.autoAnswers = append(m.autoAnswers, assumption)
+			m.transcript = append(m.transcript, planner.Turn{Role: "user", Text: assumption})
+			if m.run != nil {
+				m.run.Planner = m.planner
+				m.run.HandsFree = true
+				m.run.Append(event.Event{Type: event.Info, Source: "prompthelm", Name: "hands-free", Status: "assumption", Text: "hands-free setup assumed: " + assumption}, m.svc.Settings.Retention.MaxEvents)
+				m.saveRunQuiet()
+			}
+			m.mode = ModeThinking
+			m.planElapsed = m.now()
+			return m.startPlanning(false, m.task)
+		}
 		m.answer.Reset()
 		m.layoutComposers()
 		m.answer.Focus(true)
@@ -363,6 +389,16 @@ func (m *Model) handlePlanDone(msg planDoneMsg) tea.Cmd {
 		m.saveRunQuiet()
 		m.mode = ModeBrief
 		m.errMsg = ""
+		if m.handsFreeEnabled() {
+			cp := m.brief.Clone()
+			cp.Normalize()
+			if err := cp.Validate(); err == nil && (m.isDemoExecution() || m.model != "") {
+				m.brief = &cp
+				m.enterApproval()
+				m.tickSeq++
+				return tea.Batch(m.setStatus("Hands-free setup — brief auto-approved; running"), m.startRun(m.tickSeq))
+			}
+		}
 		return m.setStatus(fmt.Sprintf("Brief ready (v%d) — review, edit, or approve", m.briefVersion))
 	}
 	m.mode = ModeHome
@@ -549,6 +585,8 @@ func (m *Model) updateBrief(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.saveBrief()
 	case "p":
 		return m.openPreview(ModeBrief)
+	case "h":
+		return m, m.setStatus(m.toggleHandsFree())
 	case "esc":
 		m.brief = nil
 		m.mode = ModeHome
@@ -1711,16 +1749,10 @@ func (m *Model) executeCommandFrom(id string, ret Mode) (tea.Model, tea.Cmd) {
 			text, err := git.WorkingDiff(ctx, dir, 256*1024)
 			return diffDoneMsg{text: text, err: err}
 		}
+	case "hands-free", "handsfree", "setup":
+		return m, m.setStatus(m.toggleHandsFree())
 	case "settings":
-		m.settingsReturn = ret
-		m.mode = ModeSettings
-		m.setIdx = 0
-		m.setScope = "global"
-		m.setProject, m.setHasProj, _ = settings.LoadProject(m.workspace)
-		if m.setProject.Version == 0 {
-			m.setProject.Version = 1
-		}
-		m.errMsg = ""
+		m.openSettings(ret)
 	case "trust":
 		return m.openTrust(ret)
 	case "stop":
@@ -1778,6 +1810,20 @@ func (m *Model) executeCommandFrom(id string, ret Mode) (tea.Model, tea.Cmd) {
 		return m, m.setError("Unknown command /" + id + " — try /help or ctrl+k palette")
 	}
 	return m, nil
+}
+
+// openSettings opens the settings workspace from any screen, preserving the
+// return destination and reloading repository overrides.
+func (m *Model) openSettings(ret Mode) {
+	m.settingsReturn = ret
+	m.mode = ModeSettings
+	m.setIdx = 0
+	m.setScope = "global"
+	m.setProject, m.setHasProj, _ = settings.LoadProject(m.workspace)
+	if m.setProject.Version == 0 {
+		m.setProject.Version = 1
+	}
+	m.errMsg = ""
 }
 
 func (m *Model) executeCommand(id string, arg string) (tea.Model, tea.Cmd) {

@@ -31,6 +31,8 @@ func globalSettingDefs() []settingDef {
 		{Key: "retention_max_events", Label: "Retention: max events", Kind: "int", Hint: "Per-run event history bound stored in journals."},
 		{Key: "retention_max_disk_mb", Label: "Retention: max disk MB", Kind: "int", Hint: "Total run-journal disk budget."},
 		{Key: "favorites", Label: "Favorite models", Kind: "text", Hint: "Comma-separated model IDs marked with ★ in the model picker."},
+		{Key: "git_policy", Label: "Git commit policy", Kind: "cycle", Cycle: settings.GitPolicies(), Hint: "off keeps changes uncommitted; end commits changed paths after a completed run; step commits at observed step boundaries."},
+		{Key: "hands_free", Label: "Setup mode (hands-free)", Kind: "bool", Hint: "Opt-in: auto-plan, auto-resolve questions with assumptions, auto-approve, and execute. Toggle per session with /hands-free or h on approval."},
 	}
 }
 
@@ -42,6 +44,8 @@ func repoSettingDefs() []settingDef {
 		{Key: "permissions", Label: "Permissions", Kind: "cycle", Cycle: []string{settings.PermissionsStandard, settings.PermissionsAuto}, Hint: "Repository override for permissions."},
 		{Key: "auto_commit", Label: "Auto-commit", Kind: "bool", Hint: "Repository override; off unless enabled here or globally."},
 		{Key: "concurrency", Label: "Concurrency", Kind: "int", Hint: "Repository override for concurrency."},
+		{Key: "git_policy", Label: "Git commit policy", Kind: "cycle", Cycle: settings.GitPolicies(), Hint: "Repository override for the commit policy (off, end, or step)."},
+		{Key: "hands_free", Label: "Setup mode (hands-free)", Kind: "bool", Hint: "Repository override for hands-free setup mode."},
 	}
 }
 
@@ -116,6 +120,18 @@ func (m *Model) globalSettingValue(key string) (raw string, display string) {
 			display = "(none)"
 		}
 		return raw, display
+	case "git_policy":
+		p := g.GitPolicy
+		if p == "" {
+			if g.AutoCommit {
+				p = settings.GitPolicyEnd
+			} else {
+				p = settings.GitPolicyOff
+			}
+		}
+		return p, p
+	case "hands_free":
+		return strconv.FormatBool(g.HandsFree), onOff(g.HandsFree)
 	}
 	return "", ""
 }
@@ -154,6 +170,22 @@ func (m *Model) repoSettingValue(key string) (isOverride bool, display string) {
 			return true, strconv.Itoa(*p.Concurrency)
 		}
 		return false, fmt.Sprintf("(inherit: %d)", eff.Concurrency)
+	case "git_policy":
+		if p.GitPolicy != nil {
+			return true, *p.GitPolicy
+		}
+		if p.AutoCommit != nil {
+			if *p.AutoCommit {
+				return true, settings.GitPolicyEnd
+			}
+			return true, settings.GitPolicyOff
+		}
+		return false, "(inherit: " + effOr(eff.GitPolicy, settings.GitPolicyOff) + ")"
+	case "hands_free":
+		if p.HandsFree != nil {
+			return true, onOff(*p.HandsFree)
+		}
+		return false, "(inherit: " + onOff(eff.HandsFree) + ")"
 	}
 	return false, ""
 }
@@ -239,48 +271,62 @@ func (m *Model) updateSettings(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.setStatus("Cleared repository override for " + def.Label + " — inherits global")
 	case "enter", " ":
-		if m.setIdx >= len(defs) {
-			m.setIdx = len(defs) - 1
+		return m.activateSetting()
+	}
+	return m, nil
+}
+
+// activateSetting applies the selected settings row (cycle/bool toggle opens
+// picker/editor) and is shared by keyboard and mouse activation.
+func (m *Model) activateSetting() (tea.Model, tea.Cmd) {
+	defs := m.settingDefs()
+	if len(defs) == 0 {
+		return m, nil
+	}
+	if m.setIdx >= len(defs) {
+		m.setIdx = len(defs) - 1
+	}
+	if m.setIdx < 0 {
+		m.setIdx = 0
+	}
+	def := defs[m.setIdx]
+	if m.setScope == "repo" && !m.svc.Trusted {
+		return m, m.setError("Repository settings need trust — press t to trust this repository first")
+	}
+	switch def.Kind {
+	case "cycle":
+		cur := m.currentRawValue(def.Key)
+		next := nextInCycle(def.Cycle, cur)
+		if err := m.applySetting(def.Key, next); err != nil {
+			return m, m.setError(err.Error())
 		}
-		def := defs[m.setIdx]
-		if m.setScope == "repo" && !m.svc.Trusted {
-			return m, m.setError("Repository settings need trust — press t to trust this repository first")
+		return m, m.setStatus("Saved " + def.Label + " = " + m.settingValue(def.Key))
+	case "bool":
+		cur := m.currentRawValue(def.Key)
+		b, _ := strconv.ParseBool(cur)
+		if err := m.applySetting(def.Key, strconv.FormatBool(!b)); err != nil {
+			return m, m.setError(err.Error())
 		}
-		switch def.Kind {
-		case "cycle":
-			cur := m.currentRawValue(def.Key)
-			next := nextInCycle(def.Cycle, cur)
-			if err := m.applySetting(def.Key, next); err != nil {
-				return m, m.setError(err.Error())
-			}
-			return m, m.setStatus("Saved " + def.Label + " = " + m.settingValue(def.Key))
-		case "bool":
-			cur := m.currentRawValue(def.Key)
-			b, _ := strconv.ParseBool(cur)
-			if err := m.applySetting(def.Key, strconv.FormatBool(!b)); err != nil {
-				return m, m.setError(err.Error())
-			}
-			return m, m.setStatus("Saved " + def.Label + " = " + m.settingValue(def.Key))
-		case "model":
-			m.pickerReturn = ModeSettings
-			m.openModelPicker(ModeSettings)
-			return m, m.discoverModelsCmd()
-		case "agent":
-			m.pickerReturn = ModeSettings
-			m.openAgentPicker(ModeSettings)
-			return m, m.discoverAgentsCmd()
-		case "text", "int":
-			raw := m.currentRawValue(def.Key)
-			m.setEditKey = def.Key
-			m.setEditBuf = raw
-			m.editor.Reset()
-			m.editor.SetValue(raw)
-			m.editor.SetWidth(max(8, m.w-2))
-			m.editor.SetMaxLines(1)
-			m.editor.Focus(true)
-			m.mode = ModeSetEdit
-			m.errMsg = ""
-		}
+		return m, m.setStatus("Saved " + def.Label + " = " + m.settingValue(def.Key))
+	case "model":
+		m.pickerReturn = ModeSettings
+		m.openModelPicker(ModeSettings)
+		return m, m.discoverModelsCmd()
+	case "agent":
+		m.pickerReturn = ModeSettings
+		m.openAgentPicker(ModeSettings)
+		return m, m.discoverAgentsCmd()
+	case "text", "int":
+		raw := m.currentRawValue(def.Key)
+		m.setEditKey = def.Key
+		m.setEditBuf = raw
+		m.editor.Reset()
+		m.editor.SetValue(raw)
+		m.editor.SetWidth(max(8, m.w-2))
+		m.editor.SetMaxLines(1)
+		m.editor.Focus(true)
+		m.mode = ModeSetEdit
+		m.errMsg = ""
 	}
 	return m, nil
 }
@@ -323,6 +369,25 @@ func (m *Model) currentRawValue(key string) string {
 				return strconv.Itoa(*p.Concurrency)
 			}
 			return strconv.Itoa(m.svc.Settings.Concurrency)
+		case "git_policy":
+			if p.GitPolicy != nil {
+				return *p.GitPolicy
+			}
+			if p.AutoCommit != nil {
+				if *p.AutoCommit {
+					return settings.GitPolicyEnd
+				}
+				return settings.GitPolicyOff
+			}
+			if m.svc.Settings.GitPolicy != "" {
+				return m.svc.Settings.GitPolicy
+			}
+			return settings.GitPolicyOff
+		case "hands_free":
+			if p.HandsFree != nil {
+				return strconv.FormatBool(*p.HandsFree)
+			}
+			return strconv.FormatBool(m.svc.Settings.HandsFree)
 		}
 	}
 	raw, _ := m.globalSettingValue(key)
@@ -361,6 +426,23 @@ func (m *Model) applyGlobalSetting(key, value string) error {
 			return fmt.Errorf("auto_commit must be true or false")
 		}
 		cand.AutoCommit = b
+		if b {
+			cand.GitPolicy = settings.GitPolicyEnd
+		} else {
+			cand.GitPolicy = settings.GitPolicyOff
+		}
+	case "git_policy":
+		if !settings.ValidGitPolicy(value) {
+			return fmt.Errorf("git_policy must be off, end, or step")
+		}
+		cand.GitPolicy = value
+		cand.AutoCommit = value != settings.GitPolicyOff
+	case "hands_free":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("hands_free must be true or false")
+		}
+		cand.HandsFree = b
 	case "concurrency":
 		n, err := strconv.Atoi(value)
 		if err != nil {
@@ -449,6 +531,24 @@ func (m *Model) applyRepoSetting(key, value string) error {
 			return fmt.Errorf("auto_commit must be true or false")
 		}
 		cand.AutoCommit = &b
+		policy := settings.GitPolicyOff
+		if b {
+			policy = settings.GitPolicyEnd
+		}
+		cand.GitPolicy = &policy
+	case "git_policy":
+		if !settings.ValidGitPolicy(value) {
+			return fmt.Errorf("git_policy must be off, end, or step")
+		}
+		cand.GitPolicy = &s
+		b := value != settings.GitPolicyOff
+		cand.AutoCommit = &b
+	case "hands_free":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("hands_free must be true or false")
+		}
+		cand.HandsFree = &b
 	case "concurrency":
 		n, err := strconv.Atoi(value)
 		if err != nil {
@@ -494,6 +594,10 @@ func (m *Model) clearRepoOverride(key string) error {
 		cand.Permissions = nil
 	case "auto_commit":
 		cand.AutoCommit = nil
+	case "git_policy":
+		cand.GitPolicy = nil
+	case "hands_free":
+		cand.HandsFree = nil
 	case "concurrency":
 		cand.Concurrency = nil
 	default:
@@ -541,9 +645,14 @@ func (m *Model) syncActiveFromSettings(key string) {
 		if m.run != nil && !m.running {
 			m.run.Permissions = eff.Permissions
 		}
-	case "auto_commit":
+	case "auto_commit", "git_policy":
 		if m.run != nil && !m.running {
 			m.run.AutoCommit = eff.AutoCommit
+			m.run.GitPolicy = eff.GitPolicy
+		}
+	case "hands_free":
+		if m.run != nil && !m.running {
+			m.run.HandsFree = m.handsFreeEnabled()
 		}
 	case "theme":
 		m.st = m.stylesForTheme(eff.Display.Theme)
@@ -554,7 +663,7 @@ func (m *Model) syncActiveFromSettings(key string) {
 }
 
 func (m *Model) syncAllFromSettings() {
-	for _, key := range []string{"planner", "executor_model", "executor_agent", "permissions", "auto_commit", "theme"} {
+	for _, key := range []string{"planner", "executor_model", "executor_agent", "permissions", "auto_commit", "git_policy", "hands_free", "theme"} {
 		m.syncActiveFromSettings(key)
 	}
 }
@@ -633,6 +742,7 @@ func (m *Model) viewSettings() string {
 	if m.setIdx >= avail {
 		start = m.setIdx - avail + 1
 	}
+	m.settingsZones = nil
 	for i := start; i < len(defs) && i < start+avail; i++ {
 		d := defs[i]
 		val := m.settingValue(d.Key)
@@ -642,11 +752,13 @@ func (m *Model) viewSettings() string {
 		}
 		labelW := 26
 		line := sel + fmt.Sprintf("%-*s %s", labelW, d.Label, val)
+		rowY := 2 + len(body)
 		if i == m.setIdx {
 			body = append(body, clipANSI(m.st.Selected.Render(clipPlain(line, max(10, m.w))), m.w))
 		} else {
 			body = append(body, clipANSI(m.st.Muted.Render(sel+fmt.Sprintf("%-*s ", labelW, d.Label))+m.st.Text.Render(clipPlain(val, max(8, m.w-labelW-4))), m.w))
 		}
+		m.settingsZones = append(m.settingsZones, clickZone{Y0: rowY, Y1: rowY, X0: 0, X1: max(4, m.w), Kind: "setting", Index: i, ID: d.Key})
 	}
 	body = append(body, "")
 	if m.setIdx >= 0 && m.setIdx < len(defs) {

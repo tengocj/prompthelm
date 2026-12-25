@@ -97,7 +97,8 @@ PLANNERS (choose one; credentials are reused as-is)
 
 EXECUTOR
   OpenCode CLI (`+"`opencode run --format json`"+`). Models and agents are discovered at runtime.
-  Auto-commit is off by default; enable globally or per trusted repository (.prompthelm/config.json).
+  Git commit policy is off by default (observe only); set git_policy=end or step globally or per trusted
+  repository (.prompthelm/config.json). Setup mode is hands-free only when hands_free=true or /hands-free is used.
   Non-interactive OpenCode auto-rejects permission asks unless permissions=auto (--auto) is approved.
 
 FLAGS / ENVIRONMENT
@@ -377,6 +378,12 @@ func runSettings(args []string, stdout, stderr io.Writer) int {
 				if pr.AutoCommit != nil {
 					fmt.Fprintf(stdout, "  auto_commit = %v\n", *pr.AutoCommit)
 				}
+				if pr.GitPolicy != nil {
+					fmt.Fprintf(stdout, "  git_policy = %s\n", *pr.GitPolicy)
+				}
+				if pr.HandsFree != nil {
+					fmt.Fprintf(stdout, "  hands_free = %v\n", *pr.HandsFree)
+				}
 				if pr.Concurrency != nil {
 					fmt.Fprintf(stdout, "  concurrency = %d\n", *pr.Concurrency)
 				}
@@ -415,6 +422,8 @@ func printSettings(w io.Writer, s settings.Settings) {
 		{"permissions", s.Permissions},
 		{"workspace", orEmpty(s.Workspace)},
 		{"auto_commit", strconv.FormatBool(s.AutoCommit)},
+		{"git_policy", s.GitPolicy},
+		{"hands_free", strconv.FormatBool(s.HandsFree)},
 		{"concurrency", strconv.Itoa(s.Concurrency)},
 		{"log_level", s.LogLevel},
 		{"theme", s.Display.Theme},
@@ -456,6 +465,10 @@ func settingsValue(s settings.Settings, key string) (string, error) {
 		return s.Workspace, nil
 	case "auto_commit":
 		return strconv.FormatBool(s.AutoCommit), nil
+	case "git_policy":
+		return s.GitPolicy, nil
+	case "hands_free":
+		return strconv.FormatBool(s.HandsFree), nil
 	case "concurrency":
 		return strconv.Itoa(s.Concurrency), nil
 	case "log_level":
@@ -522,6 +535,23 @@ func setGlobalValue(s *settings.Settings, key, value string) error {
 			return err
 		}
 		s.AutoCommit = b
+		if b {
+			s.GitPolicy = settings.GitPolicyEnd
+		} else {
+			s.GitPolicy = settings.GitPolicyOff
+		}
+	case "git_policy":
+		if !settings.ValidGitPolicy(value) {
+			return errors.New("git_policy must be off, end, or step")
+		}
+		s.GitPolicy = value
+		s.AutoCommit = value != settings.GitPolicyOff
+	case "hands_free":
+		b, err := parseBool()
+		if err != nil {
+			return err
+		}
+		s.HandsFree = b
 	case "concurrency":
 		n, err := parseInt()
 		if err != nil {
@@ -612,13 +642,20 @@ func projectValue(svc *app.Service, key string) (string, error) {
 			return "", nil
 		}
 		return strconv.FormatBool(*p.AutoCommit), nil
+	case "git_policy":
+		return ptr(p.GitPolicy), nil
+	case "hands_free":
+		if p.HandsFree == nil {
+			return "", nil
+		}
+		return strconv.FormatBool(*p.HandsFree), nil
 	case "concurrency":
 		if p.Concurrency == nil {
 			return "", nil
 		}
 		return strconv.Itoa(*p.Concurrency), nil
 	}
-	return "", fmt.Errorf("unknown repository setting %q (planner, executor_model, executor_agent, permissions, auto_commit, concurrency)", key)
+	return "", fmt.Errorf("unknown repository setting %q (planner, executor_model, executor_agent, permissions, auto_commit, git_policy, hands_free, concurrency)", key)
 }
 
 func setProjectValue(svc *app.Service, ws, key, value string) error {
@@ -642,6 +679,24 @@ func setProjectValue(svc *app.Service, ws, key, value string) error {
 			return errors.New("auto_commit must be true or false")
 		}
 		p.AutoCommit = &b
+		policy := settings.GitPolicyOff
+		if b {
+			policy = settings.GitPolicyEnd
+		}
+		p.GitPolicy = &policy
+	case "git_policy":
+		if !settings.ValidGitPolicy(v) {
+			return errors.New("git_policy must be off, end, or step")
+		}
+		p.GitPolicy = &v
+		ac := v != settings.GitPolicyOff
+		p.AutoCommit = &ac
+	case "hands_free":
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return errors.New("hands_free must be true or false")
+		}
+		p.HandsFree = &b
 	case "concurrency":
 		n, err := strconv.Atoi(v)
 		if err != nil {

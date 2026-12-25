@@ -160,3 +160,73 @@ func TestValidateRejectsControlCharactersAndOptionPrefixes(t *testing.T) {
 		}
 	}
 }
+
+func boolPtr(v bool) *bool { return &v }
+
+func TestGitPolicyAndHandsFreeNormalizeAndProjectOverrides(t *testing.T) {
+	// Legacy auto_commit=true upgrades to end.
+	s := Settings{AutoCommit: true}
+	s.Normalize()
+	if s.GitPolicy != GitPolicyEnd || !s.AutoCommit {
+		t.Fatalf("legacy normalize: %+v", s)
+	}
+	for _, tc := range []struct {
+		policy string
+		auto   bool
+	}{
+		{GitPolicyOff, false},
+		{GitPolicyEnd, true},
+		{GitPolicyStep, true},
+	} {
+		s := Defaults()
+		s.GitPolicy = tc.policy
+		s.Normalize()
+		if s.AutoCommit != tc.auto {
+			t.Fatalf("policy %q auto=%v want %v", tc.policy, s.AutoCommit, tc.auto)
+		}
+		if err := s.Validate(); err != nil {
+			t.Fatalf("policy %q invalid: %v", tc.policy, err)
+		}
+	}
+	bad := Defaults()
+	bad.GitPolicy = "sometimes"
+	if err := bad.Validate(); err == nil {
+		t.Fatal("expected invalid git policy error")
+	}
+	if !ValidGitPolicy(GitPolicyOff) || !ValidGitPolicy(GitPolicyEnd) || !ValidGitPolicy(GitPolicyStep) || ValidGitPolicy("bad") {
+		t.Fatal("ValidGitPolicy mismatch")
+	}
+	if got := GitPolicies(); len(got) != 3 || got[0] != GitPolicyOff || got[2] != GitPolicyStep {
+		t.Fatalf("GitPolicies=%v", got)
+	}
+
+	// Repository overrides for git_policy and hands_free apply when trusted.
+	base := Defaults()
+	ws := t.TempDir()
+	policy := GitPolicyStep
+	hf := true
+	p := Project{Version: 1, GitPolicy: &policy, HandsFree: &hf}
+	merged, err := ApplyProject(base, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if merged.GitPolicy != GitPolicyStep || !merged.AutoCommit || !merged.HandsFree {
+		t.Fatalf("project override merge: %+v", merged)
+	}
+	if err := SaveProject(ws, base, p); err != nil {
+		t.Fatal(err)
+	}
+	loaded, exists, err := LoadProject(ws)
+	if err != nil || !exists || loaded.GitPolicy == nil || *loaded.GitPolicy != GitPolicyStep || loaded.HandsFree == nil || !*loaded.HandsFree {
+		t.Fatalf("project round trip: %+v exists=%v err=%v", loaded, exists, err)
+	}
+	// Legacy project auto_commit=false overrides an inherited end policy.
+	legacy := Project{Version: 1, AutoCommit: boolPtr(false)}
+	merged, err = ApplyProject(merged, legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if merged.GitPolicy != GitPolicyOff || merged.AutoCommit {
+		t.Fatalf("legacy project auto_commit override: %+v", merged)
+	}
+}

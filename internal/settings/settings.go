@@ -28,6 +28,14 @@ const (
 	PermissionsAuto     = "auto"
 )
 
+// Git commit policies. Off keeps changes in the working tree, end commits
+// once after a completed run, and step commits at observed step boundaries.
+const (
+	GitPolicyOff  = "off"
+	GitPolicyEnd  = "end"
+	GitPolicyStep = "step"
+)
+
 // Privacy controls local persistence and redaction. Telemetry is off by
 // default and reserved (no network telemetry is implemented).
 type Privacy struct {
@@ -64,6 +72,8 @@ type Settings struct {
 	Permissions   string          `json:"permissions"`
 	Workspace     string          `json:"workspace,omitempty"`
 	AutoCommit    bool            `json:"auto_commit"`
+	GitPolicy     string          `json:"git_policy,omitempty"`
+	HandsFree     bool            `json:"hands_free,omitempty"`
 	Concurrency   int             `json:"concurrency"`
 	LogLevel      string          `json:"log_level"`
 	Privacy       Privacy         `json:"privacy"`
@@ -82,6 +92,7 @@ func Defaults() Settings {
 		Planner:      "",
 		Permissions:  PermissionsStandard,
 		AutoCommit:   false,
+		GitPolicy:    GitPolicyOff,
 		Concurrency:  0,
 		LogLevel:     "info",
 		Privacy:      Privacy{Transcripts: false, Telemetry: false},
@@ -125,6 +136,11 @@ func (s Settings) Validate() error {
 	case PermissionsStandard, PermissionsAuto:
 	default:
 		return fmt.Errorf("permissions must be standard or auto (got %q)", s.Permissions)
+	}
+	switch s.GitPolicy {
+	case GitPolicyOff, GitPolicyEnd, GitPolicyStep:
+	default:
+		return fmt.Errorf("git_policy must be off, end, or step (got %q)", s.GitPolicy)
 	}
 	if s.Concurrency < 0 || s.Concurrency > 16 {
 		return fmt.Errorf("concurrency must be between 0 and 16 (got %d)", s.Concurrency)
@@ -209,6 +225,21 @@ func (s *Settings) Normalize() {
 	if s.Permissions == "" {
 		s.Permissions = d.Permissions
 	}
+	if s.GitPolicy == "" {
+		if s.AutoCommit {
+			s.GitPolicy = GitPolicyEnd
+		} else {
+			s.GitPolicy = GitPolicyOff
+		}
+	}
+	// Legacy/direct callers may only set auto_commit=true on a struct whose
+	// policy is still the default off: upgrade that to the end-of-run policy.
+	if s.GitPolicy == GitPolicyOff && s.AutoCommit {
+		s.GitPolicy = GitPolicyEnd
+	}
+	// Keep the legacy auto_commit boolean synchronized with the policy so old
+	// settings files, project overrides, and CLI callers stay compatible.
+	s.AutoCommit = s.GitPolicy != GitPolicyOff
 	if s.LogLevel == "" {
 		s.LogLevel = d.LogLevel
 	}
@@ -293,6 +324,8 @@ type Project struct {
 	ExecutorAgent *string `json:"executor_agent,omitempty"`
 	Permissions   *string `json:"permissions,omitempty"`
 	AutoCommit    *bool   `json:"auto_commit,omitempty"`
+	GitPolicy     *string `json:"git_policy,omitempty"`
+	HandsFree     *bool   `json:"hands_free,omitempty"`
 	Concurrency   *int    `json:"concurrency,omitempty"`
 }
 
@@ -330,10 +363,25 @@ func ApplyProject(base Settings, p Project) (Settings, error) {
 	}
 	if p.AutoCommit != nil {
 		out.AutoCommit = *p.AutoCommit
+		if p.GitPolicy == nil {
+			if *p.AutoCommit {
+				out.GitPolicy = GitPolicyEnd
+			} else {
+				out.GitPolicy = GitPolicyOff
+			}
+		}
+	}
+	if p.GitPolicy != nil {
+		out.GitPolicy = *p.GitPolicy
+		out.AutoCommit = *p.GitPolicy != GitPolicyOff
+	}
+	if p.HandsFree != nil {
+		out.HandsFree = *p.HandsFree
 	}
 	if p.Concurrency != nil {
 		out.Concurrency = *p.Concurrency
 	}
+	out.Normalize()
 	if err := out.Validate(); err != nil {
 		return base, fmt.Errorf("repository settings rejected: %w", err)
 	}
@@ -411,4 +459,17 @@ func (s Settings) TrustedList() []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// GitPolicies lists valid commit policies.
+func GitPolicies() []string { return []string{GitPolicyOff, GitPolicyEnd, GitPolicyStep} }
+
+// ValidGitPolicy reports whether policy is known.
+func ValidGitPolicy(policy string) bool {
+	for _, p := range GitPolicies() {
+		if p == policy {
+			return true
+		}
+	}
+	return false
 }
