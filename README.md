@@ -6,6 +6,15 @@ Claude Code (or use the built-in offline demo), edit the resulting brief,
 approve the exact prompt, destination model, and working directory, then watch
 the run as observed parent, child, and background activity.
 
+The run dashboard keeps the observed Now/Next state and blockers readable at a
+narrow terminal, opens a keyboard/mouse filter chooser instead of cycling
+filters, and labels proposed routing decisions separately from observed work.
+Auto agent routing chooses an OpenCode primary agent from freshly discovered
+runtime capabilities (or asks for fresh discovery/choice); a manual choice is
+preserved exactly. Planning shows a live observed lifecycle while waiting, and
+an optional durable FIFO follow-up queue can run a consented hands-free batch
+sequentially without launching extra work after failures, pauses, or restarts.
+
 It is a single Go binary with a restrained terminal interface that stays
 legible at 80x24 and uses split panes on wider terminals. It has no server and
 sends no telemetry. Existing CLI logins are reused as-is. Transcripts are
@@ -86,7 +95,9 @@ You can also launch it with `prompthelm --demo`. In the interactive demo:
 6. Inspect the result:
    - `tab` switches focus between the Agents tree and the timeline.
    - `↑` / `↓` select an agent; `enter` opens its drill-down.
-   - `f` cycles the timeline filter (`all`, `tools`, `errors`, `text`, `tests`).
+   - `f` opens the filter chooser (`all`, `tools`, `errors`, `text`, `tests`);
+     press a number or arrow then `enter`, or click a row. `esc` cancels;
+     choose `All events` (or `1`) to reset.
    - `/` searches observed events; `x` jumps to the failed agent/event.
    - `←` / `→` (or `h` / `l`) fold and expand an agent subtree; clicking a row
      selects it and double-clicking drills in. The mouse wheel scrolls lists and
@@ -166,6 +177,12 @@ Once a planner is selected, the Home composer opens. The normal flow is:
    paths. The planner never sees the rest of your working tree.
 3. **Answer clarifying questions** if the planner asks any. `enter` sends the
    answer; `esc` cancels and restores your task to the composer.
+   While the planner is working, the planning screen shows an observed
+   lifecycle: the exact planner profile (Codex sandbox, Claude read-only plan
+   mode, or the offline demo), stages reported by the adapter, tool/retry
+   counts, bounded warnings/stderr, and a silent-wait hint after several
+   seconds without output. Duplicate and late events are ignored; no invented
+   percentages are shown. `esc` cancels and keeps the draft in the composer.
 4. **Review the brief.** It contains title, objective, scope, out-of-scope,
    constraints, ordered steps, acceptance criteria, tests, commit policy,
    assumptions, risks/mitigations, and final-report expectations. You can edit a field (`e` or `enter`), ask the planner to
@@ -175,11 +192,12 @@ Once a planner is selected, the Home composer opens. The normal flow is:
    in the previous-brief comparison; a successful revision records an undo
    snapshot. `esc` cancels planning and restores the task.
 5. **Approve** with `a`. The approval screen shows the exact prompt, destination
-   model, agent, working directory, permissions, Git commit policy, setup mode,
-   planner, selected context, and a short binding hash. Press `enter` to run,
-   or `h` to toggle hands-free setup for this session (the screen then asks you
-   to reconfirm the changed configuration before approving). The same exact
-   prompt is used for approval, copy/save, and the executor input.
+   model, agent and resolved routing decision/rationale/evidence, working
+   directory, permissions, Git commit policy, setup mode, planner, selected
+   context, and a short binding hash. Press `enter` to run, or `h` to toggle
+   hands-free setup for this session (the screen then asks you to reconfirm the
+   changed configuration before approving). The same exact prompt is used for
+   approval, copy/save, and the executor input.
 6. **Watch and inspect the run.** See the
    [live run and agent inspector](#live-run-and-agent-inspector) below. Press
    `s` (or `/summary`) for the persisted end-of-run summary.
@@ -306,9 +324,11 @@ prompthelm settings set executor_model "openrouter/anthropic/claude-sonnet-4#hig
 prompthelm settings set executor_agent "build"
 ```
 
-Use `/agents` (or `g` on approval) to pick an OpenCode agent, or leave it empty
-to use OpenCode's default agent. Real execution requires a selected destination
-model; the offline demo uses the synthetic `demo/synthetic` model. Unknown or
+Use `/agents` (or `g` on approval) to pick an OpenCode agent, or explicitly
+select the manual default primary (no `--agent` override). Auto is the default
+policy and uses OpenCode capability discovery. Real execution requires a
+selected destination model; the offline demo uses the synthetic
+`demo/synthetic` model. Unknown or
 unavailable discovery data is shown as unavailable and can be refreshed with
 `ctrl+r` in the picker.
 
@@ -330,24 +350,34 @@ tools you configure:
   OpenCode, its configured provider, tools, and any delegated subagents may
   read files in the working directory and send data to their provider. In
   `standard` permission mode, non-interactive permission asks may be
-  auto-rejected. In `auto` mode, OpenCode's `--auto` flag is passed.
+  auto-rejected. In `auto` mode, OpenCode's `--auto` flag is passed. Agent
+  discovery calls `opencode debug agents` locally to read capability metadata
+  (IDs, mode, permissions); it never reads credential files. Auto routing
+  compares those capabilities with the approved brief/task intent and records
+  its rationale and proposed roles in the approval binding and run.
 - **PromptHelm's local data:**
   - Global config: `~/.config/prompthelm/config.json` (directory `0700`, file
     `0600`, written atomically). Override the config root with
     `PROMPTHELM_CONFIG_DIR` or `XDG_CONFIG_HOME` as described in
     [Settings and repository overrides](#settings-and-repository-overrides).
   - Data: `~/.local/share/prompthelm` contains bounded run journals
-    (`runs/<run-id>.json`), saved briefs (`briefs/<run-id>.md`), and optional
-    redacted transcripts (`transcripts/<run-id>.json`). Planner context staging
-    directories (`prompthelm-plan-*`) are temporary files under the system temp
-    directory. Override the data root with `PROMPTHELM_DATA_DIR`.
+    (`runs/<run-id>.json`), saved briefs (`briefs/<run-id>.md`), optional
+    redacted transcripts (`transcripts/<run-id>.json`), and the durable
+    per-workspace follow-up queue (`queues/<workspace-hash>.json` plus a
+    short-lived `.lock`). Queue requests, consent snapshots, authorization
+    hashes, attempts, outcomes (summary/tests/Git/tokens), and stale-notice
+    records are sanitized and bounded. Planner context staging directories
+    (`prompthelm-plan-*`) are temporary files under the system temp directory.
+    Override the data root with `PROMPTHELM_DATA_DIR`.
   - Repository overrides: `.prompthelm/config.json` in a workspace, applied
     only after you trust that repository.
-- **Redaction and sanitization:** provider text is sanitized for terminal
+- **Redaction and sanitization:** provider text, planner stderr/warnings,
+  queued requests, evidence, and summaries are sanitized for terminal
   escape/control sequences, and common secret shapes (bearer tokens, API-key
   prefixes, `password=...`, private-key blocks) are redacted before display
   and persistence. This is best-effort, not a guarantee against every secret;
-  avoid putting credentials in tasks or context.
+  avoid putting credentials in tasks or context. Planning lifecycle events stay
+  local and are bounded; only the planner CLI sends its own payload upstream.
 - **Transcripts:** off by default. When enabled with `transcripts=true`, a
   redacted local transcript is written for each run.
 - **Telemetry:** off by default; the `telemetry` setting is reserved and
@@ -357,15 +387,22 @@ tools you configure:
   reports the error with guidance.
 - **Git:** diffs, changed files, commits, and optional auto-commits are
   computed locally with Git. The commit policy is off by default.
+- **Keep-awake (optional, macOS):** toggling keep-awake owns one local
+  `caffeinate -i -w <prompthelm-pid>` process and stops it on toggle off, batch
+  completion, stop, or quit. It prevents idle sleep only while the terminal
+  stays open and PromptHelm runs; other platforms report that keep-awake is
+  unavailable and continue normally.
 
 ## Approval, permissions, setup mode, and Git commit policies
 
 The approval screen shows the exact prompt that will be sent to OpenCode as one
-argument (never through a shell), the destination model, agent, working
-directory, permissions, Git commit policy, setup mode, planner, context,
-and a short binding hash. The prompt, destination model, agent, working
-directory, permissions, Git policy, hands-free state, planner, planner model,
-selected context, and concurrency are all part of the approval fingerprint.
+argument (never through a shell), the destination model, agent and resolved
+routing rationale/evidence/proposed roles/parallel guidance, working directory,
+permissions, Git commit policy, setup mode, planner, context, and a short
+binding hash. The prompt, destination model, agent, routing policy/decision
+evidence, working directory, permissions, Git policy, hands-free state,
+planner, planner model, selected context, and concurrency are all part of the
+approval fingerprint.
 
 ```text
 ◆ PROMPTHELM │ approve                                              offline demo
@@ -373,7 +410,7 @@ selected context, and concurrency are all part of the approval fingerprint.
 Approve execution
 Destination model demo/synthetic (offline simulation — nothing is executed or
 written)
-Agent (default agent)
+Agent (default primary)
 Working directory ~/projects/calculator
 Permissions standard · OpenCode non-interactive auto-rejects permission asks
 Git policy off (off by default; observe only — leaves changes uncommitted)
@@ -402,7 +439,9 @@ From approval:
   immediately; the approval is marked changed and `enter` reconfirms/re-binds
   the binding hash).
 - `m` chooses the destination model, `g` chooses the executor agent, and `w`
-  edits the working directory. Changing any of them invalidates approval.
+  edits the working directory. The agent picker starts with `Auto (capability
+  routing)` and `(default primary)`, followed by discovered OpenCode agents.
+  Changing any of them invalidates approval.
 - `p` shows the exact planner payload; `b` or `esc` returns to the brief.
 - `↑` / `↓` (or `j` / `k`), `pgup` / `pgdown`, and `space` scroll the prompt.
 
@@ -437,6 +476,67 @@ points:
   hands-free continue starts the run once approval is bound.
 - The approval hash is still computed and persisted on the run with
   `HandsFree: true`, so provenance is never lost.
+
+### Auto agent routing
+
+`executor_agent` defaults to `auto`. With fresh `opencode debug agents` data,
+Auto routing deterministically picks a usable primary agent from discovered
+capabilities and the approved brief/task intent:
+
+- Read-only/review/research intent prefers a primary with read-only permissions
+  (for example a plan agent); implementation/testing/parallel intent prefers a
+  primary that allows edit/shell tools. If the matching kind is unavailable,
+  PromptHelm falls back explicitly with a visible `read_only_fallback` or
+  `build_fallback` reason.
+- Hidden/compaction agents and subagents are never forced as `--agent` primary
+  candidates. If only subagents exist, routing asks (`only_subagent_candidates`)
+  instead of silently choosing one.
+- Stale discovery (for example the OpenCode binary/version changed after
+  discovery) asks for fresh discovery before launch. A discovery failure or
+  missing OpenCode falls back to OpenCode's default primary with no `--agent`
+  flag and records `discovery_error` evidence. Both are visible in approval and
+  retention of the run's evidence.
+- A saved manual agent name is preserved exactly, even if it is missing or is a
+  subagent (`configured_agent_missing`/`configured_agent_subagent` warning).
+  An explicitly empty value means the manual OpenCode default primary (no
+  `--agent`). A legacy settings file that omits `executor_agent` loads as
+  `auto`.
+- Offline demo execution bypasses OpenCode routing with `demo_simulator`
+  evidence and no OpenCode call.
+
+The approval screen, Home Agent row, picker, and Queue consent all show the
+policy and resolved decision. Proposed roles from routing are labelled
+`[proposed, not observed]` and never appear as observed activity.
+
+### Follow-up queue and hands-free batches
+
+`/queue` opens a durable, per-workspace FIFO queue of follow-up requests stored
+atomically under `queues/` in PromptHelm data. It is independent of the active
+run and survives restarts:
+
+- Add a request with `a` while a run is active or idle; it is queued without
+  interrupting current work. Edit (`e`), reorder (`[`/`]`), pause/resume an item
+  (`p`), retry a failed/skipped item (`t`, bounded attempts), remove (`d`), or
+  cancel an item/batch (`c`/`C`). `x` clears a scope; `space` pauses/resumes the
+  queue; `s` stops after the current item; `r` reloads from disk.
+- Consent is explicit: `enter` opens a preview of the exact finite pending
+  batch and the execution scope (workspace, planner/executor model, agent
+  policy, permissions, Git policy, concurrency, selected context). Pressing
+  `enter` there authorizes and arms that exact batch. Later additions, edits,
+  reorders, or scope/settings changes invalidate authorization and require
+  re-authorization rather than silently expanding the batch.
+- After each successful run finalizes (including stream drain and Git
+  evidence), the next authorized item is claimed durably before side effects.
+  In hands-free mode it refines and executes sequentially. In manual mode each
+  refined brief pauses for approval, and each success proceeds only after that
+  approval. Failures, permission denials, cancellation, stale claims, branch
+  changes, duplicate finalizations, pauses, and restarts never launch extra
+  work: the queue pauses for review and records a notice/summary. Interrupted
+  running items are reconciled to paused/needs-review on startup and never
+  rerun automatically.
+- `K` toggles optional keep-awake from the queue or consent screen (see
+  Privacy). The terminal must stay open and awake; queue progress is persisted
+  so you can also reopen it after an interruption.
 
 ### Git commit policies
 
@@ -575,9 +675,23 @@ tab focus · esc · ↑↓ select/scroll · enter drill · f filter · / search 
 What you can inspect:
 
 - **Agents tree:** parent/child delegation with stable IDs, role, current task,
-  last meaningful action, elapsed time, blockers, and status. Missing parents,
-  duplicate/out-of-order/late events, cycles, and unknown values are tolerated
-  and shown as unknown or promoted rows instead of disappearing.
+  last meaningful action, elapsed time, blockers, and status. Nested parent
+  rows and selected-agent detail distinguish live descendants from spawned
+  descendants. Missing parents, duplicate/out-of-order/late events, cycles,
+  and unknown values are tolerated and shown as unknown or promoted rows instead
+  of disappearing.
+- **Dashboard summary:** the run header packs the run ID/status/phase/elapsed
+  and agent counts into bounded rows, then shows plain-language `Now:`, `Next:`,
+  and `blockers:` derived only from active/waiting/failed agents, open approval
+  waits, planned pending steps, and observed errors. Long Unicode IDs/workspaces
+  and wide rune paths are clipped by display width so labels stay visible at
+  64x20; all inspected sizes match color and mono themes.
+- **Filter chooser:** `f` (or the Filter action) opens a five-row chooser for
+  All/Tools/Errors/Text/Tests with the current choice marked. Use arrows or
+  `1`-`5` then `enter`, or click a row. `esc` cancels without changing the
+  filter; choosing All resets it. Applying a filter preserves the selected
+  agent, focus pane, and scroll position. Resizing closes the chooser and
+  rebuilds click zones so stale rows cannot be hit.
 - **Separate sections:** active agents, background jobs, approval waits, and
   inactive/finished agents are shown separately (so a waiting approval or
   background job is not confused with a failed agent).
@@ -705,7 +819,7 @@ or still holds the untouched demo prefill; otherwise it types into the composer.
 | Screen | Keys |
 |---|---|
 | Clarifying questions | `enter` send answer · `ctrl+j` / `alt+enter` newline · `esc` cancel (restores task) · `ctrl+c` cancel |
-| Planning in progress | `esc` or `ctrl+c` cancel planning and restore task to composer |
+| Planning in progress | `esc` or `ctrl+c` cancel planning and restore task to composer · observed lifecycle shows planner profile, stages, tool/retry counts, bounded warnings/stderr, silent-wait hint, and ignores duplicate/late events |
 | Brief review | `↑↓` / `j` / `k`, `home` / `end`, `pgup` / `pgdown` select field · `e` or `enter` edit · `u` undo · `a` approve · `h` toggle hands-free · `r` revise · `d` diff · `c` copy exact prompt · `s` save · `p` payload · `esc` cancel |
 | Brief field editor | `enter` save · `ctrl+j` / `alt+enter` newline · `esc` cancel |
 | Revise brief | `enter` request revision · `ctrl+j` / `alt+enter` newline · `esc` back |
@@ -725,12 +839,15 @@ or still holds the untouched demo prefill; otherwise it types into the composer.
 
 | Screen | Keys |
 |---|---|
-| Run activity | `tab` / `shift+tab` / `a` switch focus (Agents ↔ timeline) · `↑↓` / `j` / `k` select agent or scroll · `pgup` / `pgdown` / `space` page · `home` / `end` top/end of the focused pane · `enter` open agent drill-down · `←` / `→` or `h` / `l` fold/expand agent subtree · `f` cycle filter (`all`, `tools`, `errors`, `text`, `tests`) · `/` search observed events · `x` jump to failure · `s` summary · `u` steer · `d` Git diff · `r` saved runs · `p` payload · `esc` detach/back · `ctrl+c` cancel active run |
+| Run activity | `tab` / `shift+tab` / `a` switch focus (Agents ↔ timeline) · `↑↓` / `j` / `k` select agent or scroll · `pgup` / `pgdown` / `space` page · `home` / `end` top/end of the focused pane · `enter` open agent drill-down · `←` / `→` or `h` / `l` fold/expand agent subtree · `f` open filter chooser (arrows/`1`-`5` highlight · `enter` apply · `esc` cancel · `1`/All resets) · `/` search observed events · `x` jump to failure · `s` summary · `u` steer · `d` Git diff · `r` saved runs · `p` payload · `esc` detach/back · `ctrl+c` cancel active run |
 | Summary | `↑↓` / `j` / `k`, `pgup` / `pgdown` / `space`, `home` / `end` scroll · `enter` or `v` view run · `u` steer/follow-up · `d` Git diff · `r` saved runs · `n` new task · `c` copy summary · `esc` back |
 | Steer | Type follow-up (multi-line `ctrl+j`) · `enter` stop & wait for a live run (even with an empty draft), or prepare the continuation approval · `ctrl+p` inspect full approved prompt (read-only: typing never edits the draft; `↑↓` / `j` / `k` / `space` / `pgup` / `pgdown` / `home` / `end` scroll) · `↑↓` / `pgup` / `pgdown` / `home` / `end` / wheel scroll compose view · `esc` back (draft preserved for the same run) |
 | Sessions (`/sessions`) | `↑↓` / `j` / `k`, `home` / `end` select · `enter` attach session evidence to the current run · `r` refresh discovery · `esc` back |
 | Run logs (`/logs`) | `↑↓` / `j` / `k`, `pgup` / `pgdown` / `space`, `home` / `end` scroll · `esc` back |
-| Agent drill-down | `↑↓` / `j` / `k`, `home` / `end` select agent · `f` cycle filter · `/` search agent events · `x` jump to failure · `pgup` / `pgdown` / `space` scroll · `esc` or `q` back to run |
+| Agent drill-down | `↑↓` / `j` / `k`, `home` / `end` select agent · `f` open filter chooser (same rows/keys; preserves selected agent) · `/` search agent events · `x` jump to failure · `pgup` / `pgdown` / `space` scroll · `esc` or `q` back to run |
+| Queue (`/queue`) | `a` add request · `enter` review/authorize batch consent · `e` edit · `[` / `]` reorder · `p` pause/resume item · `t` retry · `d` remove · `c` cancel item · `C` cancel batch · `x` clear scope · `space` pause/resume queue · `s` stop after current · `K` keep-awake · `r` reload · `↑↓` / `home` / `end` / `pgup` / `pgdown` select · mouse rows/actions · `esc` back |
+| Queue consent | `enter` authorize and arm exact finite batch · `K` keep-awake · `↑↓` / `j` / `k`, `pgup` / `pgdown`, `home` / `end` scroll · `esc` back |
+| Queue clear scope | `↑↓` / `j` / `k` select · `enter` clear scope · `esc` cancel |
 | Run search | Type query · `enter` apply · `ctrl+u` clear · `ctrl+w` delete previous word · `esc` cancel |
 | Saved runs browser | `↑↓` / `j` / `k`, `home` / `end`, `pgup` / `pgdown` move · `enter` view run · `r` prepare resume/retry · `d` Git diff · `R` refresh · `esc` back |
 | Help | `↑↓` / `j` / `k`, `pgup` / `pgdown` / `space`, `home` / `end` scroll · `esc` / `enter` / `q` / `?` close |
@@ -770,6 +887,7 @@ Type these at the Home composer (or find them in the `ctrl+k` palette).
 | `/sessions` | Discover workspace-verified OpenCode sessions and attach session usage evidence |
 | `/logs` | Show the detailed sanitized run log separately from the overview |
 | `/steer` | Inspect the approved prompt and continue the current run with a follow-up/change of direction (`/followup` alias) |
+| `/queue` | Durable FIFO follow-up queue, hands-free batch consent, and keep-awake toggle |
 | `/trust` | Trust or untrust this repository's settings |
 | `/stop` | Cancel the active planning or execution |
 | `/copy` | Copy the exact execution prompt to the clipboard |
@@ -822,7 +940,7 @@ Global settings and defaults:
 | `planner` | `""` (auto → demo) | Planner adapter (`codex`, `claude`, `demo`, or empty); first launch shows the planner picker |
 | `planner_model` | `""` | Optional model passed to the planner CLI; empty uses its default |
 | `executor_model` | `""` | OpenCode destination model (`provider/model`, multi-slash and `#variant` preserved) |
-| `executor_agent` | `""` | OpenCode agent name; empty uses its default primary agent |
+| `executor_agent` | `auto` | `auto` selects an OpenCode primary from freshly discovered capabilities; a manual name is preserved exactly; explicit `""` means the manual OpenCode default primary (no `--agent`); legacy omitted fields load as `auto` |
 | `permissions` | `standard` | `standard` omits `--auto`; `auto` passes `--auto` when advertised |
 | `workspace` | `""` (launch cwd) | Default workspace directory |
 | `git_policy` | `off` | `off` observe only · `end` commit changed paths after a completed run · `step` commit at completed step boundaries plus trailing work |

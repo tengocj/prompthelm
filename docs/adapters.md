@@ -33,6 +33,15 @@ Contract:
 - **Capability drift** is handled by probing help output and failing with an
   actionable error (or choosing documented supported flags), never by silently
   enabling write tools.
+- **Observed lifecycle events** — adapters emit normalized, sanitized events
+  through the optional `OnEvent` callback with `stage`/`state` metadata and
+  planner source/agent IDs: context ready, launching, CLI/builtin started,
+  waiting for first response, session/turn started, provider/tool events with
+  annotations, retry, warning, stderr (bounded), validating reply, ready,
+  error, and cancelled. Events are bounded and terminal stages suppress late
+  events; adapters never invent progress percentages. Codex/Claude stream
+  parsing forwards provider activity and stderr diagnostics; the offline demo
+  emits deterministic synthetic lifecycle and tool events.
 
 Adapters:
 
@@ -75,7 +84,17 @@ opencode run --format json [--model <provider/model[#variant]>] \
   as the first `/` segment, keeps the remainder (including further slashes) as
   the model name, and supports an optional `#variant` suffix.
 - **Agent discovery** runs `opencode debug agents` and tolerantly extracts the
-  JSON array even when log lines surround it.
+  JSON array even when log lines surround it. Each `AgentInfo` preserves the
+  agent ID, name, description, mode (`primary`/`all`/`subagent`, or unknown),
+  and permission rules (action/resource/effect, including tolerant/wrapped
+  payloads). Discovery is local capability metadata only; it never reads
+  credential files. A missing OpenCode binary or failed/non-JSON discovery is
+  surfaced as an error so Auto routing can fall back explicitly (default
+  primary without `--agent`) and manual choices can warn. Missing/unknown
+  permissions are treated conservatively when classifying read-only vs
+  build-capable candidates; subagents are never promoted to `--agent` primary
+  by routing. Binary/version/capability changes after discovery mark the
+  catalog stale so Auto asks for fresh discovery.
 - **Stream parsing** consumes JSONL from `opencode run --format json` and
   normalizes: `step_start`, `text`, `reasoning`, `tool_use` (including delegated
   child agents and reported tests), retry/error events, background waits, and
@@ -128,7 +147,16 @@ opencode run --format json [--model <provider/model[#variant]>] \
 - **Demo executor** — used for offline guided demo; emits synthetic, clearly
   labelled events (including observed step boundaries and scoped usage) and
   never calls OpenCode or Git. Demo finalization skips Git mutations and records
-  synthetic evidence in the summary.
+  synthetic evidence in the summary. Auto agent routing bypasses OpenCode for
+  demo execution (`demo_simulator` evidence) and passes no `--agent` flag.
+- **Queued dispatch** — queued follow-ups/requests reuse the same planner and
+  executor contracts. Consent snapshots bind the execution scope and exact
+  pending request bytes; each claimed item is planned (or refined against its
+  source run) via the normal approval/continuation path, carries queue
+  item/batch provenance on the run, and records its bounded outcome/summary
+  back into the queue only after finalization. Hands-free queued follow-ups
+  refuse stale Auto discovery, a missing destination model, changed consent, or
+  an untrusted workspace instead of launching an unverified agent.
 
 Contract tests use fake `opencode` scripts (`internal/executor/executor_test.go`)
 and must run clean under `go test -race`.

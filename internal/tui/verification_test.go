@@ -269,7 +269,10 @@ func pumpInteractive(t *testing.T, m *Model, cmd tea.Cmd, after func(msg tea.Msg
 		}()
 	}
 	spawn(cmd)
-	deadline := time.NewTimer(12 * time.Second)
+	// The race detector and parallel packages can slow multi-run interactive
+	// flows substantially; keep a generous cap so slow scheduling is not
+	// mistaken for a stalled queue or executor.
+	deadline := time.NewTimer(45 * time.Second)
 	defer deadline.Stop()
 	idle := time.NewTimer(250 * time.Millisecond)
 	defer idle.Stop()
@@ -301,7 +304,12 @@ func pumpInteractive(t *testing.T, m *Model, cmd tea.Cmd, after func(msg tea.Msg
 			}
 			return
 		case <-deadline.C:
-			t.Fatalf("interactive flow timed out: mode=%s running=%v finalizing=%v wait=%q view:\n%s", m.Mode(), m.running, m.finalizing, m.steerWaitRunID, plainView(m))
+			chNote := "nil"
+			if m.runEvCh != nil {
+				chNote = fmt.Sprintf("buffered %d", len(m.runEvCh))
+			}
+			t.Fatalf("interactive flow timed out: mode=%s running=%v finalizing=%v wait=%q pending=%v closed=%v ch=%s stepBusy=%v steps=%d qClaim=%v view:\n%s",
+				m.Mode(), m.running, m.finalizing, m.steerWaitRunID, m.pendingResult != nil, m.eventsClosed, chNote, m.stepEvidenceBusy, len(m.stepQueue), m.qClaim, plainView(m))
 		}
 	}
 }

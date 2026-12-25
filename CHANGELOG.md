@@ -15,8 +15,45 @@ semantic versioning.
   policy instead of repeating auto-commit state.
 - Removed duplicate palette/help entries for `/followup` and `/resume` while
   keeping both slash aliases working.
+- `f` in run activity and agent drill-down now opens a keyboard/mouse filter
+  chooser (All/Tools/Errors/Text/Tests) instead of cycling; selection preserves
+  agent/scroll state, All resets, and resize rebuilds hit zones.
+- Run dashboard head packs Now/Next/blockers/evidence counts legibly at narrow
+  widths and clips long Unicode IDs/workspaces by display width; nested agent
+  rows and detail distinguish live descendants from spawned descendants.
+- Planner CLI stream diagnostics are surfaced as observed lifecycle stages
+  (profile, stages, tool/retry counts, bounded warnings/stderr, silent-wait
+  hint) without invented percentages; duplicate/late events are ignored and
+  cancel still restores the composer draft.
+- `executor_agent` defaults to `auto`; legacy settings omitting the field load
+  as Auto while an explicit empty value remains manual OpenCode default primary
+  (shown consistently as `(default primary)`).
+- Read-only review intent now outranks incidental test/build mentions (for
+  example "review changes and run tests" or "review build pipeline"), and
+  `read-only`/`read only` no longer implies parallel work. Approval shows all
+  bounded routing evidence inline while remaining scrollable.
+- Resuming a paused queue item that already consumed its max attempts is
+  rejected explicitly instead of becoming a permanently undispatched pending
+  item; keep-awake monitors/reaps an unexpectedly exited `caffeinate` child,
+  and queue lock recovery is ownership-safe against concurrent contenders.
 
 ### Added
+- Auto executor-agent routing from freshly discovered OpenCode capabilities and
+  approved brief/task intent, with deterministic capability matching, explicit
+  read-only/build fallbacks, stale/missing/subagent-only handling, manual
+  override preservation, approval consent evidence, and clearly labelled
+  proposed roles.
+- Durable atomic per-workspace FIFO follow-up queue (`/queue`) with explicit
+  finite-batch consent snapshots, hands-free sequential batch execution,
+  manual per-brief approval, bounded retries, pause/stop-after-current/cancel/
+  clear controls, stale/duplicate/restart reconciliation, and persisted
+  provenance/outcome summaries.
+- Optional owned macOS keep-awake (`caffeinate`) toggle for long queue batches
+  with terminal-open guidance and cleanup on toggle off/stop/quit/completion;
+  gracefully degrades on other platforms or missing `caffeinate`.
+- Planning lifecycle package/TUI tests, routing TUI/unit tests, queue TUI/unit
+  tests, dashboard multi-size/color/rapid-count/filter-chooser tests, and
+  provider capability parsing tests.
 - Initial public-ready 0.1.0 implementation:
   - Read-only planning adapters for Codex CLI, Claude Code, and a fully offline
     guided demo planner; existing auth reuse and explicit interactive login.

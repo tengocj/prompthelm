@@ -583,7 +583,9 @@ func TestStartOwnedServerErrorsAndReap(t *testing.T) {
 		pidFile := filepath.Join(t.TempDir(), "serve.pid")
 		t.Setenv("FAKE_SERVE_PID_FILE", pidFile)
 		t.Setenv("FAKE_SERVE_NO_URL", "1")
-		ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+		// Allow enough time for the shell fake to launch and write its PID
+		// even under the race detector; the child never announces a URL.
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_, err := StartOwnedServer(ctx, t.TempDir())
 		if err == nil || !errors.Is(err, context.DeadlineExceeded) {

@@ -13,14 +13,17 @@ approval, and reports only observed evidence from OpenCode and Git.
 | `internal/brief` | Structured brief model, planner JSON reply parsing, rendering, editing, diff, validation |
 | `internal/event` | Event types, usage merge helpers, dedup keys, hash |
 | `internal/state` | Bounded persisted `Run` model: agents, events, steps, commits, changed files, usage, approval hash, setup mode, persisted end-of-run summary |
-| `internal/planner` | Planner adapter interface and Codex CLI, Claude Code, offline demo adapters; prompt builder and capability probes |
-| `internal/executor` | OpenCode adapter (`opencode run --format json`), JSONL normalization, runtime model/agent discovery, workspace-verified session discovery/fetch, demo executor |
+| `internal/planner` | Planner adapter interface and Codex CLI, Claude Code, offline demo adapters; prompt builder, capability probes, and shared live planning lifecycle events |
+| `internal/executor` | OpenCode adapter (`opencode run --format json`), JSONL normalization, runtime model/agent capability discovery (mode + permissions), workspace-verified session discovery/fetch, demo executor |
+| `internal/routing` | Pure deterministic Auto/manual executor-agent routing from discovered OpenCode capabilities and brief/task intent; proposed roles, rationale, evidence, and consent fields |
+| `internal/queue` | Durable atomic per-workspace FIFO follow-up state machine, consent snapshots/fingerprints, claim/authorize/complete/fail/pause/reconcile, bounded retries and summaries |
+| `internal/keepawake` | Optional owned macOS `caffeinate` controller with graceful non-macOS/missing-tool degradation and cleanup |
 | `internal/proc` | Arg-array subprocess runner with process-group cancellation, line splitting, bounded output |
 | `internal/git` | Git observation snapshots, changed-file detection, commits since base, working diff, selective auto-commit |
 | `internal/storage` | Path resolution, atomic restrictive file writes, run journal load/save/list, retention pruning, transcript storage |
 | `internal/settings` | Validated global settings, project overrides, trust list, favorites, key bindings, atomic saves |
 | `internal/redact` | Control-sequence sanitization, ANSI stripping/width helpers, secret redaction, bounded truncation |
-| `internal/tui` | Bubble Tea model, onboarding, home, planning, brief, context, preview, approval, run, settings, runs, summary, steer, sessions, and logs views, composer, theme, mouse/click zones, and activity rendering |
+| `internal/tui` | Bubble Tea model, onboarding, home, planning lifecycle, brief, context, preview, approval/routing evidence, run dashboard, filter chooser, durable queue/consent, keep-awake, settings, runs, summary, steer, sessions, and logs views, composer, theme, mouse/click zones, and activity rendering |
 
 ## Lifecycle
 
@@ -36,23 +39,46 @@ approval, and reports only observed evidence from OpenCode and Git.
    and returns a structured JSON reply (questions or brief). The exact planner
    payload is viewable from `/preview`; the current task is sent once in the
    Task block, and matching user transcript turns are omitted so the planner
-   does not receive duplicated instructions. In opt-in hands-free setup mode,
-   clarification rounds are auto-answered (up to three) with explicitly logged
-   assumptions recorded as events; the flow then moves to approval
-   automatically.
+   does not receive duplicated instructions. While planning runs, adapters
+   emit normalized lifecycle events (context ready, launch, CLI/session/turn,
+   waiting, provider/tool events, validation, ready/error/cancelled) that the
+   TUI folds into an observed lifecycle view: planner execution profile,
+   completed/current stages, observed tool/retry counts, bounded sanitized
+   warnings/stderr, and a silent-wait hint. Duplicate event IDs/semantic
+   payloads are ignored and late events from a prior request ID cannot mutate
+   the next screen; percentages and progress are never invented. In opt-in
+   hands-free setup mode, clarification rounds are auto-answered (up to three)
+   with explicitly logged assumptions recorded as events; the flow then moves
+   to approval automatically.
 3. **Brief review** — the brief is editable (title, objective, scope,
    out-of-scope, constraints, ordered steps, acceptance criteria, tests, commit
    policy, assumptions, risks, final-report guidance) with direct edits, undo,
    revision via planner, change diff, copy/save of the exact execution prompt,
    and cancel.
    Generated text is always treated as data.
-4. **Approval** — approval shows the exact final prompt, destination model,
-   agent, working directory, permissions, Git policy, setup mode, planner and
-   context paths and contents, trust state, resume target, plus a binding hash over all material inputs (including planner
-   model and concurrency). Any change (brief edit, revision, model, agent,
-   working dir, settings, trust, planner, context, setup mode) marks approval
-   dirty and requires reconfirmation. The approved hash, `GitPolicy`, and
-   `HandsFree` flag persist on the run.
+4. **Routing & approval** — executor agent policy defaults to `auto`.
+   Discovery reads OpenCode agent capabilities (`opencode debug agents`:
+   ID/name/description/mode/permissions) locally. `routing.Resolve` is pure and
+   deterministic over the configured choice, fresh/stale/error discovery state,
+   and approved brief/task intent: Auto prefers a usable read-only primary for
+   read-only intent and a tool-capable build primary for implementation/testing/
+   parallel intent, with explicit capability fallbacks; hidden/compaction agents
+   and subagents are never forced as `--agent` primary. Stale/missing catalogs
+   ask or fall back to the default primary without `--agent`; discovery failure
+   or a missing OpenCode binary records `discovery_error` evidence. A manual
+   choice (including explicit empty for the default primary) is preserved
+   exactly with warnings when absent/non-primary. Offline demo bypasses
+   routing. Approval shows the exact final prompt, destination model, resolved
+   agent and routing rationale/evidence/proposed roles/parallel guidance,
+   working directory, permissions, Git policy, setup mode, planner and context
+   paths/contents, trust state, resume target, plus a binding hash over all
+   material inputs (including routing policy/evidence, planner model, and
+   concurrency). Proposed roles are labelled separately from observed activity.
+   Any change (brief edit, revision, model, agent/routing state, working dir,
+   settings, trust, planner, context, setup mode) marks approval dirty and
+   requires reconfirmation. The approved hash, `GitPolicy`, `HandsFree`, routing
+   policy/rationale/evidence/proposed roles, and queue provenance persist on
+   the run.
 5. **Execution** — OpenCode runs with an argument array. `standard` permissions
    omit `--auto`; `auto` passes `--auto` only when configured. Stdout JSONL is
    normalized into run events; stderr permission auto-rejections become events
@@ -77,7 +103,27 @@ approval, and reports only observed evidence from OpenCode and Git.
    explicit next actions, and token/cost usage for completed, failed,
    cancelled, and interrupted runs. Reported tests/usage are kept distinct from
    verified evidence.
-7. **Persistence & review** — bounded run journals are written atomically with
+7. **Follow-up queue** — `/queue` stores a durable per-workspace FIFO under
+   `<data>/queues/<workspace-hash>.json` with an exclusive workspace `.lock`,
+   atomic restrictive writes, bounded requests/items/stale notices, and
+   sanitized text. Explicit consent captures a snapshot of the exact pending
+   requests plus the execution scope (workspace, planner/model, agent policy
+   and manual resolved choice, permissions, Git policy, concurrency, selected
+   context). Authorization binds the finite batch fingerprint; dispatch
+   revalidates scope/request hashes, trust, branch, and locks. Each item is
+   claimed durably before planning, links its run via queue item/batch IDs, and
+   dispatches the next item only after a successful run finalizes (streams
+   drained, Git evidence, persistence). Hands-free mode refines and executes
+   sequentially after explicit batch consent; manual review pauses each refined
+   brief for approval. Failures, permission denials, cancellation, pauses,
+   stop-after-current, branch/scope changes, duplicate finalizations, stale
+   completions, and restarts pause for review and never launch extra work.
+   Interrupted running items reconcile to paused/needs-review on startup and
+   are never rerun automatically. Optional macOS keep-awake owns one
+   `caffeinate -i -w <prompthelm-pid>` process, clearly states the terminal
+   must stay open/awake, stops on toggle off/stop/quit/batch completion, and
+   degrades gracefully elsewhere.
+8. **Persistence & review** — bounded run journals are written atomically with
    retention pruning. TUI heartbeats periodically persist observed progress so
    an interrupted run keeps its timeline. `s`/`/summary` shows the persisted
    summary and action menu; `/sessions` discovers workspace-scoped OpenCode
@@ -149,10 +195,16 @@ Automated tests keep the contract honest without paid provider calls:
   `internal/tui/steering_test.go`.
 - **Terminal UX** — `internal/tui/interface_test.go`, `verification_ui_test.go`,
   `steering_test.go`, `overview_test.go`, `theme_test.go`,
-  `cmd/prompthelm/pty_test.go`, and `cmd/prompthelm/pty_provider_test.go` cover
-  64x20, 80x24, 120x40, and 250x32 layouts, frame bounds, live resize/restore,
-  stale hit-area rejection, pinned-summary resize, Unicode/wide content,
-  keyboard and mouse action-bar parity, fake-provider PTY flows, safe Git,
+  `dashboard_test.go`, `planning_lifecycle_test.go`, `routingui_test.go`,
+  `queue_test.go`, `cmd/prompthelm/pty_test.go`, and
+  `cmd/prompthelm/pty_provider_test.go` cover 64x20, 80x24, 120x40, and 250x32
+  layouts, frame bounds, live resize/restore, stale hit-area rejection,
+  pinned-summary resize, Unicode/wide content, color and mono frames, rapid
+  count changes, dashboard Now/Next/blockers and nested tree counts,
+  keyboard/mouse filter chooser selection/reset, silent planning wait and
+  duplicate/late lifecycle events, auto/manual/stale/missing/ask routing
+  consent evidence, queue consent/sequential execution/failure/restart/cancel/
+  stop-after-current/mouse/keep-awake paths, fake-provider PTY flows, safe Git,
   folding, timeline collapse, and `--no-color` output.
 
 ## Storage and retention
@@ -160,7 +212,9 @@ Automated tests keep the contract honest without paid provider calls:
 - Global config: `<config>/config.json` (`0600`, atomic temp+fsync+rename,
   directory `0700`).
 - Data: `<data>/runs/*.json` journals, `<data>/briefs/*.md` saved briefs,
-  optional `<data>/runs/*.transcript.txt`, temporary `<data>/tmp/`.
+  optional `<data>/runs/*.transcript.txt`, durable per-workspace follow-up
+  queues `<data>/queues/<workspace-hash>.json` (plus a short-lived `.lock`),
+  temporary `<data>/tmp/`.
 - Run journals are bounded by `retention.max_events`, pruned by
   `retention.max_runs` and `retention.max_disk_mb`; pruning keeps the active run.
 - Environment overrides: `PROMPTHELM_CONFIG_DIR`, `PROMPTHELM_DATA_DIR`,
@@ -175,6 +229,12 @@ Automated tests keep the contract honest without paid provider calls:
   (`✓ ◆ ▲ ✕ ○ ★`).
 - 80x24 stays legible with a stacked activity view; ≥100 columns switches to a
   split pane (agents/evidence left, selected agent detail/timeline right).
+  The run header keeps run ID/status, counts, workspace/model, Now/Next,
+  blockers, task/step/tokens, and evidence bounded on small frames; nested tree
+  counts distinguish live descendants from spawned descendants. Timeline and
+  drill filters use a modal chooser with keyboard (`1`-`5`/arrows + `enter`,
+  `esc` cancel, All reset) and mouse rows/actions; applying preserves selection
+  and scroll, and resize closes it and rebuilds click zones.
 - Mouse support (action-bar buttons, click select, double-click open/choose,
   star favorite, wheel scroll) is enabled via Bubble Tea cell-motion reporting;
   click zones are computed from rendered row positions and cleared/recomputed on
