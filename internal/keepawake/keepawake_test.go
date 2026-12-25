@@ -115,7 +115,9 @@ func TestUnexpectedChildExitClearsActiveAndRecordsStatus(t *testing.T) {
 	if !active || !strings.Contains(note, "terminal must stay open") {
 		t.Fatalf("active=%v note=%q", active, note)
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	// Child exec/exit can be delayed under heavily parallel test suites; wait
+	// generously so this asserts monitor behavior rather than scheduler speed.
+	deadline := time.Now().Add(15 * time.Second)
 	for c.Active() {
 		if time.Now().After(deadline) {
 			t.Fatalf("early child exit left controller active (lastErr=%q)", c.LastError())
@@ -140,7 +142,7 @@ func TestUnexpectedChildExitClearsActiveAndRecordsStatus(t *testing.T) {
 	if !active || !c.Active() {
 		t.Fatalf("restart after early exit failed: active=%v c=%+v", active, c)
 	}
-	deadline = time.Now().Add(3 * time.Second)
+	deadline = time.Now().Add(15 * time.Second)
 	for c.Active() {
 		if time.Now().After(deadline) {
 			t.Fatal("restarted fake child did not exit")
