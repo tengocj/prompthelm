@@ -77,9 +77,17 @@ func (m *Model) handsFreeAssumption(questions []string) string {
 	return fmt.Sprintf("Hands-free assumption for %q: use safe defaults for each question, preserve existing behavior, and verify with the project's tests. Questions: %s", task, strings.Join(clean, " | "))
 }
 
+func (m *Model) handsFreeTrusted() bool {
+	return m.svc != nil && m.svc.Trusted
+}
+
 func (m *Model) handsFreeSummary() string {
 	stateLabel := onOff(m.handsFreeEnabled())
-	return fmt.Sprintf("%s · scope %s", stateLabel, m.handsFreeScope())
+	trust := "workspace untrusted"
+	if m.handsFreeTrusted() {
+		trust = "workspace trusted"
+	}
+	return fmt.Sprintf("%s · scope %s · %s", stateLabel, m.handsFreeScope(), trust)
 }
 
 // toggleHandsFree flips setup mode for the current session/run. When the
@@ -138,9 +146,9 @@ func (m *Model) approvalFingerprint() string {
 			contextDigest = hex.EncodeToString(ch.Sum(nil))
 		}
 	}
-	prompt := m.prompt
-	if prompt == "" && m.brief != nil {
-		prompt = m.brief.Render()
+	prompt := m.executionPrompt()
+	if prompt == "" {
+		prompt = m.prompt
 	}
 	trusted := false
 	projectOK := false
@@ -177,6 +185,28 @@ func (m *Model) shortApprovalHash(hash string) string {
 		return hash[:12]
 	}
 	return hash
+}
+
+// resetPointerState clears transient click targets and double-click tracking.
+// It runs on resize so stale coordinates from the previous layout cannot fire.
+func (m *Model) resetPointerState() {
+	m.actionZones = nil
+	m.rowZones = nil
+	m.modelZones = nil
+	m.agentZones = nil
+	m.agentPickZones = nil
+	m.settingsZones = nil
+	m.runsZones = nil
+	m.sessionZones = nil
+	m.actionMenuZones = nil
+	m.actionMode = ""
+	m.lastClickKind = ""
+	m.lastButtonID = ""
+	m.lastButtonX = 0
+	m.lastClickY = 0
+	m.lastClickMode = ""
+	m.lastClickRow = 0
+	m.lastClickAt = time.Time{}
 }
 
 // handleMouse routes mouse presses and wheel events for clickable surfaces.
@@ -219,18 +249,47 @@ func (m *Model) handleMouse(mm tea.MouseMsg) (tea.Model, tea.Cmd) {
 	}
 	clearClick := func() {
 		m.lastClickKind = ""
+		m.lastButtonID = ""
 		m.lastClickAt = time.Time{}
 	}
 	if m.mode == m.actionMode {
 		if z := hit(m.actionZones); z != nil {
-			// A second press on a newly drawn screen must not trigger another action.
-			sensitive := z.ID == "/stop" || m.mode == ModeApproval || m.mode == ModeTrust || m.mode == ModeHome
-			if sensitive && m.lastClickKind == "button" && m.mode != m.lastClickMode && mm.X == m.lastButtonX && mm.Y == m.lastClickY && m.now().Sub(m.lastClickAt) < 400*time.Millisecond {
-				clearClick()
-				return m, nil
+			now := m.now()
+			// A second press on the same cells must not re-trigger an action,
+			// especially when the first press changed screens (Review -> Approve,
+			// Plan -> Thinking, Approve -> Running, More -> actions).
+			sensitive := z.ID == "enter" || z.ID == "esc" || z.ID == "u" || z.ID == "e" ||
+				z.ID == "r" || z.ID == "a" || z.ID == "s" || z.ID == "b" || z.ID == "/stop"
+			oneShot := func(mode Mode) bool {
+				switch mode {
+				case ModeHome, ModeApproval, ModeTrust, ModeActionMenu, ModeExactPrompt, ModeRunning, ModeThinking:
+					return true
+				}
+				return false
 			}
-			m.lastClickMode, m.lastClickKind, m.lastButtonX, m.lastClickY, m.lastClickAt = m.mode, "button", mm.X, mm.Y, m.now()
+			sameCell := mm.X == m.lastButtonX && mm.Y == m.lastClickY && now.Sub(m.lastClickAt) < 450*time.Millisecond
+			if m.lastClickKind == "button" && sameCell {
+				if m.mode != m.lastClickMode {
+					// A press on a one-shot destination screen at the same cells
+					// as the previous click is the second half of a double-click.
+					if oneShot(m.mode) {
+						clearClick()
+						return m, nil
+					}
+				} else if m.lastButtonID == z.ID && sensitive {
+					clearClick()
+					return m, nil
+				}
+			}
+			m.lastClickMode, m.lastClickKind, m.lastButtonX, m.lastButtonID, m.lastClickY, m.lastClickAt = m.mode, "button", mm.X, z.ID, mm.Y, now
 			return m.activateButton(z.ID)
+		}
+		if m.mode == ModeActionMenu {
+			if z := hit(m.actionMenuZones); z != nil && z.Index >= 0 && z.Index < len(m.actionMenuItems) {
+				m.actionMenuIdx = z.Index
+				m.lastClickMode, m.lastClickKind, m.lastButtonX, m.lastButtonID, m.lastClickY, m.lastClickAt = m.mode, "menu", mm.X, m.actionMenuItems[z.Index].key, mm.Y, m.now()
+				return m.activateActionMenuItem()
+			}
 		}
 		if z := hit(m.rowZones); z != nil {
 			switch m.mode {
@@ -329,7 +388,7 @@ func (m *Model) handleMouse(mm tea.MouseMsg) (tea.Model, tea.Cmd) {
 
 func (m *Model) handleWheel(up bool) (tea.Model, tea.Cmd) {
 	switch m.mode {
-	case ModeBrief, ModeApproval, ModePreview, ModeContext, ModeOnboarding, ModeConnect:
+	case ModeBrief, ModeApproval, ModePreview, ModeExactPrompt, ModeActionMenu, ModeContext, ModeOnboarding, ModeConnect:
 		if up {
 			return m.activateButton("up")
 		}

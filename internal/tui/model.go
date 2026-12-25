@@ -27,34 +27,36 @@ import (
 type Mode string
 
 const (
-	ModeOnboarding Mode = "onboarding"
-	ModeHome       Mode = "home"
-	ModeQuestions  Mode = "questions"
-	ModeThinking   Mode = "thinking"
-	ModeBrief      Mode = "brief"
-	ModeBriefEdit  Mode = "brief-edit"
-	ModeRevise     Mode = "revise"
-	ModeContext    Mode = "context"
-	ModePreview    Mode = "preview"
-	ModeApproval   Mode = "approval"
-	ModeWorkspace  Mode = "workspace"
-	ModeRunning    Mode = "run"
-	ModeModels     Mode = "models"
-	ModeAgents     Mode = "agents"
-	ModeAgentDrill Mode = "agent-drill"
-	ModeRunSearch  Mode = "run-search"
-	ModeSettings   Mode = "settings"
-	ModeSetEdit    Mode = "settings-edit"
-	ModeRuns       Mode = "runs"
-	ModeDiff       Mode = "diff"
-	ModeHelp       Mode = "help"
-	ModePalette    Mode = "palette"
-	ModeConnect    Mode = "connect"
-	ModeTrust      Mode = "trust"
-	ModeSummary    Mode = "summary"
-	ModeSessions   Mode = "sessions"
-	ModeLogs       Mode = "logs"
-	ModeSteer      Mode = "steer"
+	ModeOnboarding  Mode = "onboarding"
+	ModeHome        Mode = "home"
+	ModeQuestions   Mode = "questions"
+	ModeThinking    Mode = "thinking"
+	ModeBrief       Mode = "brief"
+	ModeBriefEdit   Mode = "brief-edit"
+	ModeRevise      Mode = "revise"
+	ModeContext     Mode = "context"
+	ModePreview     Mode = "preview"
+	ModeExactPrompt Mode = "exact-prompt"
+	ModeActionMenu  Mode = "action-menu"
+	ModeApproval    Mode = "approval"
+	ModeWorkspace   Mode = "workspace"
+	ModeRunning     Mode = "run"
+	ModeModels      Mode = "models"
+	ModeAgents      Mode = "agents"
+	ModeAgentDrill  Mode = "agent-drill"
+	ModeRunSearch   Mode = "run-search"
+	ModeSettings    Mode = "settings"
+	ModeSetEdit     Mode = "settings-edit"
+	ModeRuns        Mode = "runs"
+	ModeDiff        Mode = "diff"
+	ModeHelp        Mode = "help"
+	ModePalette     Mode = "palette"
+	ModeConnect     Mode = "connect"
+	ModeTrust       Mode = "trust"
+	ModeSummary     Mode = "summary"
+	ModeSessions    Mode = "sessions"
+	ModeLogs        Mode = "logs"
+	ModeSteer       Mode = "steer"
 )
 
 // Options configures the TUI model.
@@ -276,18 +278,26 @@ type Model struct {
 	lastClickRow   int
 
 	// runs / diff / help
-	runs          []*state.Run
-	runIdx        int
-	diffText      string
-	diffTitle     string
-	diffStyled    bool
-	diffReturn    Mode
-	diffScroll    int
-	helpScroll    int
-	previewText   string
-	previewReturn Mode
-	previewScroll int
-	ctxReturn     Mode
+	runs              []*state.Run
+	runIdx            int
+	diffText          string
+	diffTitle         string
+	diffStyled        bool
+	diffReturn        Mode
+	diffScroll        int
+	helpScroll        int
+	previewText       string
+	previewReturn     Mode
+	previewScroll     int
+	ctxReturn         Mode
+	exactPromptReturn Mode
+	exactPromptText   string
+	exactPromptScroll int
+	actionMenuItems   []action
+	actionMenuReturn  Mode
+	actionMenuIdx     int
+	actionMenuScroll  int
+	actionMenuZones   []clickZone
 
 	// palette
 	paletteFilter string
@@ -338,6 +348,7 @@ type Model struct {
 	continuationMode   string
 	continuationReason string
 	lastButtonX        int
+	lastButtonID       string
 	lastClickAt        time.Time
 	lastClickMode      Mode
 	lastClickKind      string
@@ -533,6 +544,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.h = 8
 		}
 		m.layoutComposers()
+		m.resetPointerState()
 		return m, nil
 
 	case clearStatusMsg:
@@ -921,6 +933,10 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.updateContext(msg)
 	case ModePreview:
 		return m.updatePreview(msg)
+	case ModeExactPrompt:
+		return m.updateExactPrompt(msg)
+	case ModeActionMenu:
+		return m.updateActionMenu(msg)
 	case ModeApproval:
 		return m.updateApproval(msg)
 	case ModeWorkspace:
@@ -995,6 +1011,10 @@ func (m *Model) modeLabel() string {
 		return "context"
 	case ModePreview:
 		return "planner payload"
+	case ModeExactPrompt:
+		return "exact prompt"
+	case ModeActionMenu:
+		return "actions"
 	case ModeApproval:
 		return "approve"
 	case ModeWorkspace:
@@ -1209,6 +1229,10 @@ func (m *Model) View() string {
 		return m.viewContext()
 	case ModePreview:
 		return m.viewPreview()
+	case ModeExactPrompt:
+		return m.viewExactPrompt()
+	case ModeActionMenu:
+		return m.viewActionMenu()
 	case ModeApproval:
 		return m.viewApproval()
 	case ModeWorkspace:

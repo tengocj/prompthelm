@@ -6,107 +6,268 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 )
 
+type actionRole int
+
+const (
+	actionSecondary actionRole = iota
+	actionPrimary
+	actionDestructive
+)
+
 type action struct {
 	label string
 	key   string
+	role  actionRole
+}
+
+func secondaryAction(label, key string) action {
+	return action{label: label, key: key, role: actionSecondary}
+}
+
+func primaryAction(label, key string) action {
+	return action{label: label, key: key, role: actionPrimary}
+}
+
+func destructiveAction(label, key string) action {
+	return action{label: label, key: key, role: actionDestructive}
 }
 
 func (m *Model) actions() []action {
 	switch m.mode {
 	case ModeHome:
-		start := action{"Plan", "enter"}
+		start := primaryAction("Plan", "enter")
 		if m.running {
-			start = action{"Live run", "/run"}
+			start = primaryAction("Live run", "/run")
 		} else if m.handsFreeEnabled() && m.svc.Trusted {
 			start.label = "Plan & run"
 		}
-		return []action{start, {"Model", "/model"}, {"Settings", "/settings"}, {"Planner", "/connect"}, {"Context", "/context"}, {"Agent", "/agents"}, {"History", "/runs"}}
-	case ModeOnboarding:
-		return []action{{"Choose", "enter"}, {"Model", "m"}, {"Settings", "s"}, {"Login", "l"}, {"Refresh", "r"}}
-	case ModeConnect:
-		return []action{{"Choose", "enter"}, {"Previous", "up"}, {"Next", "down"}, {"Login", "l"}, {"Refresh", "r"}, {"Back", "esc"}}
-	case ModeThinking:
-		return []action{{"Cancel planning", "esc"}}
-	case ModeQuestions:
-		return []action{{"Send answer", "enter"}, {"Cancel", "esc"}}
-	case ModeBrief:
-		return []action{{"Review", "a"}, {"Edit", "e"}, {"Revise", "r"}, {"Undo", "u"}, {"Diff", "d"}, {"Back", "esc"}, {"Copy", "c"}, {"Save", "s"}}
-	case ModeBriefEdit, ModeSetEdit, ModeWorkspace:
-		return []action{{"Save", "enter"}, {"Cancel", "esc"}}
-	case ModeRevise:
-		return []action{{"Revise prompt", "enter"}, {"Back", "esc"}}
-	case ModeApproval:
-		// Keep the run target away from the previous screen's Review button.
-		return []action{{"Back to brief", "b"}, {"Model", "m"}, {"Agent", "g"}, {"Approve & run", "enter"}, {"Workspace", "w"}, {"Payload", "p"}}
-	case ModeContext:
-		return []action{{"Done", "enter"}, {"Preview", "ctrl+p"}, {"Back", "esc"}}
-	case ModeModels:
-		return []action{{"Select", "enter"}, {"Clear", "ctrl+u"}, {"Favorites", "ctrl+t"}, {"Refresh", "ctrl+r"}, {"Back", "esc"}}
-	case ModeAgents:
-		return []action{{"Select", "enter"}, {"Back", "esc"}}
-	case ModeSettings:
-		return []action{{"Change", "enter"}, {"Scope", "p"}, {"Trust", "t"}, {"Back", "esc"}}
-	case ModeTrust:
-		return []action{{"Back", "esc"}, {"Trust workspace", "enter"}}
-	case ModeRunning:
-		controls := []action{{"Inspect", "enter"}, {"Diff", "d"}, {"Steer", "u"}, {"Summary", "s"}}
-		if m.isActiveRun(m.run) {
-			controls = append(controls, action{"Stop", "/stop"})
+		return []action{
+			start,
+			secondaryAction("Model", "/model"),
+			secondaryAction("Settings", "/settings"),
+			secondaryAction("Planner", "/connect"),
+			secondaryAction("Context", "/context"),
+			secondaryAction("Agent", "/agents"),
+			secondaryAction("History", "/runs"),
 		}
-		return append(controls, action{"Back", "esc"}, action{"Search", "/"}, action{"Filter", "f"}, action{"Logs", "/logs"})
+	case ModeOnboarding:
+		return []action{
+			primaryAction("Choose", "enter"),
+			secondaryAction("Model", "m"),
+			secondaryAction("Settings", "s"),
+			secondaryAction("Login", "l"),
+			secondaryAction("Refresh", "r"),
+		}
+	case ModeConnect:
+		return []action{
+			primaryAction("Choose", "enter"),
+			secondaryAction("Previous", "up"),
+			secondaryAction("Next", "down"),
+			secondaryAction("Login", "l"),
+			secondaryAction("Refresh", "r"),
+			secondaryAction("Back", "esc"),
+		}
+	case ModeThinking:
+		return []action{secondaryAction("Cancel planning", "esc")}
+	case ModeQuestions:
+		return []action{primaryAction("Send answer", "enter"), secondaryAction("Cancel", "esc")}
+	case ModeBrief:
+		// Keep core review/edit/save controls visible at 64 columns; lesser
+		// actions remain reachable from the overflow menu and hotkeys.
+		return []action{
+			primaryAction("Review", "a"),
+			secondaryAction("Edit", "e"),
+			secondaryAction("Revise", "r"),
+			secondaryAction("Undo", "u"),
+			secondaryAction("Copy", "c"),
+			secondaryAction("Save", "s"),
+			secondaryAction("Back", "esc"),
+			secondaryAction("Compare", "d"),
+			secondaryAction("Exact prompt", "v"),
+		}
+	case ModeBriefEdit, ModeSetEdit, ModeWorkspace:
+		return []action{primaryAction("Save", "enter"), secondaryAction("Cancel", "esc")}
+	case ModeRevise:
+		return []action{primaryAction("Revise prompt", "enter"), secondaryAction("Back", "esc")}
+	case ModeApproval:
+		// Keep approve, back and destination controls visible at 64 columns;
+		// the exact prompt and planner payload remain one click away via More.
+		return []action{
+			secondaryAction("Back", "b"),
+			primaryAction("Approve & run", "enter"),
+			secondaryAction("Model", "m"),
+			secondaryAction("Agent", "g"),
+			secondaryAction("Workspace", "w"),
+			secondaryAction("Trust", "t"),
+			secondaryAction("Exact prompt", "v"),
+			secondaryAction("Payload", "p"),
+		}
+	case ModeExactPrompt:
+		acts := []action{}
+		if m.exactPromptReturn == ModeApproval {
+			acts = append(acts, primaryAction("Approve & run", "enter"))
+		}
+		acts = append(acts, secondaryAction("Copy", "c"), secondaryAction("Back", "esc"))
+		return acts
+	case ModeActionMenu:
+		return []action{secondaryAction("Back", "esc")}
+	case ModeContext:
+		return []action{primaryAction("Done", "enter"), secondaryAction("Preview", "ctrl+p"), secondaryAction("Back", "esc")}
+	case ModeModels:
+		return []action{
+			primaryAction("Select", "enter"),
+			secondaryAction("Clear", "ctrl+u"),
+			secondaryAction("Favorites", "ctrl+t"),
+			secondaryAction("Refresh", "ctrl+r"),
+			secondaryAction("Back", "esc"),
+		}
+	case ModeAgents:
+		return []action{primaryAction("Select", "enter"), secondaryAction("Back", "esc")}
+	case ModeSettings:
+		return []action{
+			primaryAction("Change", "enter"),
+			secondaryAction("Scope", "p"),
+			secondaryAction("Trust", "t"),
+			secondaryAction("Back", "esc"),
+		}
+	case ModeTrust:
+		return []action{secondaryAction("Back", "esc"), primaryAction("Trust workspace", "enter")}
+	case ModeRunning:
+		controls := []action{
+			primaryAction("Inspect", "enter"),
+			secondaryAction("Diff", "d"),
+			secondaryAction("Steer", "u"),
+			secondaryAction("Summary", "s"),
+		}
+		if m.isActiveRun(m.run) {
+			controls = append(controls, destructiveAction("Stop", "/stop"))
+		}
+		return append(controls,
+			secondaryAction("Back", "esc"),
+			secondaryAction("Search", "/"),
+			secondaryAction("Filter", "f"),
+			secondaryAction("Logs", "/logs"),
+		)
 	case ModeAgentDrill:
-		return []action{{"Back", "esc"}, {"Search", "/"}, {"Filter", "f"}, {"Failure", "x"}}
+		return []action{
+			secondaryAction("Back", "esc"),
+			secondaryAction("Search", "/"),
+			secondaryAction("Filter", "f"),
+			secondaryAction("Failure", "x"),
+		}
 	case ModeRunSearch:
-		return []action{{"Apply", "enter"}, {"Cancel", "esc"}}
+		return []action{primaryAction("Apply", "enter"), secondaryAction("Cancel", "esc")}
 	case ModeSteer:
 		if m.steerShowPrompt {
-			return []action{{"Back", "esc"}}
+			return []action{secondaryAction("Back", "esc")}
 		}
 		submit := "Continue"
 		if m.running {
 			submit = "Stop & revise"
 		}
-		return []action{{submit, "enter"}, {"Prompt", "ctrl+p"}, {"Back", "esc"}}
+		return []action{
+			primaryAction(submit, "enter"),
+			secondaryAction("Prompt", "ctrl+p"),
+			secondaryAction("Back", "esc"),
+		}
 	case ModeSummary:
-		return []action{{"Activity", "enter"}, {"Follow up", "u"}, {"Diff", "d"}, {"Copy", "c"}, {"New task", "n"}, {"History", "r"}}
+		return []action{
+			primaryAction("Activity", "enter"),
+			secondaryAction("Follow up", "u"),
+			secondaryAction("Diff", "d"),
+			secondaryAction("Copy", "c"),
+			secondaryAction("New task", "n"),
+			secondaryAction("History", "r"),
+		}
 	case ModeRuns:
-		return []action{{"Open", "enter"}, {"Resume", "r"}, {"Diff", "d"}, {"Back", "esc"}}
+		return []action{
+			primaryAction("Open", "enter"),
+			secondaryAction("Resume", "r"),
+			secondaryAction("Diff", "d"),
+			secondaryAction("Back", "esc"),
+		}
 	case ModeDiff, ModeLogs, ModePreview, ModeHelp:
-		return []action{{"Back", "esc"}}
+		return []action{secondaryAction("Back", "esc")}
 	}
 	return nil
 }
 
+func (m *Model) actionButtonLabel(label string) string {
+	if m.w >= 100 {
+		return "[ " + label + " ]"
+	}
+	return "[" + label + "]"
+}
+
 // Draw and hit-test the same cell ranges, including the button padding.
+// Buttons that do not fit are reachable through a [More] overflow menu rather
+// than being silently dropped.
 func (m *Model) actionBar(buttons []action) string {
 	m.actionZones = nil
 	m.actionMode = m.mode
+	if len(buttons) == 0 {
+		return padANSI("", m.w)
+	}
+	labels := make([]string, len(buttons))
+	total := 0
+	for i, button := range buttons {
+		labels[i] = m.actionButtonLabel(button.label)
+		width := strWidth(labels[i])
+		if i > 0 {
+			total++
+		}
+		total += width
+	}
+	showMore := total > m.w
+	moreLabel := m.actionButtonLabel("More")
+	moreWidth := strWidth(moreLabel)
+	limit := m.w
+	if showMore {
+		limit = m.w - moreWidth - 1
+		if limit < 0 {
+			limit = 0
+		}
+	}
 	var line strings.Builder
 	x := 0
-	for i, button := range buttons {
-		label := "[ " + button.label + " ]"
-		if m.w < 100 {
-			label = "[" + button.label + "]"
-		}
+	draw := func(label string, role actionRole, id string) {
 		width := strWidth(label)
-		if x+width > m.w {
-			continue
-		}
 		style := m.st.Text
-		if button.key == "/stop" {
-			style = m.st.Danger
-		} else if button.key == "enter" || (i == 0 && m.mode == ModeBrief) {
+		switch role {
+		case actionPrimary:
 			style = m.st.Accent.Bold(true)
+		case actionDestructive:
+			style = m.st.Danger.Bold(true).Underline(true)
 		}
 		line.WriteString(style.Render(label))
-		line.WriteByte(' ')
-		m.actionZones = append(m.actionZones, clickZone{X0: x, X1: x + width - 1, Y0: 1, Y1: 1, ID: button.key})
-		x += width + 1
+		m.actionZones = append(m.actionZones, clickZone{X0: x, X1: x + width - 1, Y0: 1, Y1: 1, ID: id})
+		x += width
+		if x < m.w {
+			line.WriteByte(' ')
+			x++
+		}
+	}
+	for i, button := range buttons {
+		label := labels[i]
+		width := strWidth(label)
+		if x+width > limit {
+			break
+		}
+		draw(label, button.role, button.key)
+	}
+	if showMore {
+		style := m.st.Key
+		line.WriteString(style.Render(moreLabel))
+		m.actionZones = append(m.actionZones, clickZone{X0: x, X1: x + moreWidth - 1, Y0: 1, Y1: 1, ID: "__more__"})
 	}
 	return padANSI(line.String(), m.w)
 }
 
 func (m *Model) activateButton(key string) (tea.Model, tea.Cmd) {
+	if key == "__more__" {
+		m.openActionMenu()
+		return m, nil
+	}
 	if len(key) > 1 && key[0] == '/' {
 		return m.executeCommandFrom(key[1:], m.mode)
 	}

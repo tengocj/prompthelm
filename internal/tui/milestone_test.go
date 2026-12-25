@@ -22,6 +22,7 @@ import (
 
 func TestHandsFreeDemoAutoFlowAndSummaryMenu(t *testing.T) {
 	m, _ := newTestModel(t, true)
+	m.svc.Trusted = true
 	pump(m, m.Init())
 	slash(m, "/hands-free")
 	if !m.handsFreeEnabled() || m.handsFreeScope() != "session" {

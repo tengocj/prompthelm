@@ -181,7 +181,7 @@ func cleanBrief(b *brief.Brief) *brief.Brief {
 	c := b.Clone()
 	c.Title = redact.SanitizeLine(c.Title)
 	c.Objective = redact.Clean(c.Objective)
-	for _, list := range []*[]string{&c.Scope, &c.OutOfScope, &c.Constraints, &c.Steps, &c.AcceptanceCriteria, &c.Tests, &c.Assumptions} {
+	for _, list := range []*[]string{&c.Scope, &c.OutOfScope, &c.Constraints, &c.Steps, &c.AcceptanceCriteria, &c.Tests, &c.Assumptions, &c.Risks, &c.FinalReport} {
 		for i := range *list {
 			(*list)[i] = redact.Clean((*list)[i])
 		}
@@ -208,7 +208,7 @@ func sanitizeRunCopy(r *state.Run) *state.Run {
 	cp.Permissions = redact.SanitizeLine(cp.Permissions)
 	cp.Task = redact.Clean(cp.Task)
 	cp.Prompt = redact.Clean(cp.Prompt)
-	cp.PromptHash = redact.SanitizeLine(cp.PromptHash)
+	cp.PromptHash = event.Hash(cp.Prompt)
 	cp.SessionID = redact.SanitizeLine(cp.SessionID)
 	cp.Error = redact.SanitizeLine(cp.Error)
 	cp.StderrTail = redact.Clean(cp.StderrTail)

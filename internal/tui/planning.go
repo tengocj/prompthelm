@@ -621,6 +621,17 @@ func (m *Model) handlePlanDone(msg planDoneMsg) tea.Cmd {
 			if err := cp.Validate(); err == nil && (m.isDemoExecution() || m.model != "") {
 				m.brief = &cp
 				m.enterApproval()
+				if !m.handsFreeTrusted() {
+					return m.setStatus("Hands-free setup needs a trusted workspace — trust it in /settings (t) or approve manually")
+				}
+				// Revalidate consent immediately before launching: the mode must
+				// still be opted in, the workspace trusted, and the approved
+				// fingerprint unchanged since the review snapshot.
+				consentHash := m.approvalHash
+				if !m.handsFreeEnabled() || !m.handsFreeTrusted() || consentHash == "" || consentHash != m.approvalFingerprint() {
+					m.invalidateApproval("hands-free consent changed before launch")
+					return m.setStatus("Hands-free consent changed — reconfirm approval before running")
+				}
 				m.tickSeq++
 				return tea.Batch(m.setStatus("Hands-free setup — brief auto-approved; running"), m.startRun(m.tickSeq))
 			}
@@ -768,30 +779,30 @@ func (m *Model) pushBriefUndo(label string) {
 // the current brief in the continuation instruction without double-wrapping.
 func (m *Model) executionPrompt() string {
 	if m.brief == nil {
-		return m.prompt
+		return redact.Clean(m.prompt)
 	}
-	base := m.brief.Render()
+	base := redact.Clean(m.brief.Render())
 	if m.pendingResume != nil {
 		old := m.pendingResume
-		basePrompt := old.Prompt
+		basePrompt := redact.Clean(old.Prompt)
 		if basePrompt == "" {
 			if old.Brief != nil {
-				basePrompt = old.Brief.Render()
+				basePrompt = redact.Clean(old.Brief.Render())
 			} else {
 				basePrompt = base
 			}
 		}
-		if old.Brief == nil || m.brief.Render() != old.Brief.Render() {
+		if old.Brief == nil || base != redact.Clean(old.Brief.Render()) {
 			basePrompt = base
 		}
 		if m.steerFollowUp != "" {
 			resume := m.continuationMode == "session"
-			return app.SteerPrompt(base, m.steerFollowUp, resume, m.continuationReason)
+			return redact.Clean(app.SteerPrompt(base, m.steerFollowUp, resume, m.continuationReason))
 		}
 		if strings.HasPrefix(basePrompt, "Continue the approved brief") {
-			return basePrompt
+			return redact.Clean(basePrompt)
 		}
-		return app.ResumePrompt(basePrompt, true)
+		return redact.Clean(app.ResumePrompt(basePrompt, true))
 	}
 	return base
 }
@@ -921,6 +932,9 @@ func (m *Model) updateBrief(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.saveBrief()
 	case "p":
 		return m.openPreview(ModeBrief)
+	case "v":
+		m.openExactPrompt(ModeBrief)
+		return m, nil
 	case "h":
 		return m, m.setStatus(m.toggleHandsFree())
 	case "esc":
@@ -1498,6 +1512,265 @@ func (m *Model) viewPreview() string {
 	return m.frame(body, "↑↓/pgup/pgdn scroll · esc back")
 }
 
+// ---- Exact prompt preview ----
+
+func (m *Model) openExactPrompt(returnMod Mode) {
+	if returnMod == "" {
+		returnMod = ModeBrief
+	}
+	m.exactPromptReturn = returnMod
+	m.exactPromptScroll = 0
+	m.exactPromptText = m.executionPrompt()
+	m.mode = ModeExactPrompt
+	m.errMsg = ""
+}
+
+func (m *Model) exactPromptLines() []string {
+	text := m.executionPrompt()
+	var out []string
+	for _, l := range strings.Split(text, "\n") {
+		if l == "" {
+			out = append(out, "")
+			continue
+		}
+		out = append(out, wrapPlain(redact.Clean(l), max(8, m.w-2))...)
+	}
+	return out
+}
+
+func (m *Model) exactPromptBody() []string {
+	text := m.executionPrompt()
+	hash := event.Hash(text)
+	source := fmt.Sprintf("source: brief v%d · planner %s", m.briefVersion, m.planner)
+	if m.pendingResume != nil {
+		if m.steerFollowUp != "" {
+			source += " · follow-up continuation"
+		} else {
+			source += " · resume continuation"
+		}
+	}
+	width := max(8, m.w-2)
+	body := []string{m.st.Title.Render("Exact prompt")}
+	for _, l := range wrapPlain("These are the exact bytes saved, copied, approved, and sent to OpenCode as one data argument (never shell).", width) {
+		body = append(body, m.st.Muted.Render(l))
+	}
+	for _, l := range wrapPlain(fmt.Sprintf("%s · hash %s · %d bytes", source, hash, len(text)), width) {
+		body = append(body, m.st.Muted.Render(l))
+	}
+	body = append(body, "")
+	return append(body, m.exactPromptLines()...)
+}
+
+func (m *Model) scrollExactPrompt(delta int) {
+	maxScroll := len(m.exactPromptBody()) - m.bodyHeight()
+	if maxScroll < 0 {
+		maxScroll = 0
+	}
+	m.exactPromptScroll += delta
+	if m.exactPromptScroll < 0 {
+		m.exactPromptScroll = 0
+	}
+	if m.exactPromptScroll > maxScroll {
+		m.exactPromptScroll = maxScroll
+	}
+}
+
+func (m *Model) updateExactPrompt(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc", "q":
+		m.mode = m.exactPromptReturn
+	case "c":
+		if err := app.CopyToClipboard(m.executionPrompt()); err != nil {
+			return m, m.setError(err.Error())
+		}
+		return m, m.setStatus("Copied the exact execution prompt to the clipboard")
+	case "enter", "a":
+		if m.exactPromptReturn == ModeApproval {
+			m.mode = ModeApproval
+			return m.updateApproval(tea.KeyMsg{Type: tea.KeyEnter})
+		}
+	case "up", "k":
+		m.scrollExactPrompt(-1)
+	case "down", "j":
+		m.scrollExactPrompt(1)
+	case "pgup":
+		m.scrollExactPrompt(-max(1, m.bodyHeight()-2))
+	case "pgdown", " ":
+		m.scrollExactPrompt(max(1, m.bodyHeight()-2))
+	case "home", "g":
+		m.exactPromptScroll = 0
+	case "end", "G":
+		m.scrollExactPrompt(len(m.exactPromptBody()))
+	}
+	return m, nil
+}
+
+func (m *Model) viewExactPrompt() string {
+	body := m.exactPromptBody()
+	mh := m.bodyHeight()
+	win, off := viewport(body, m.exactPromptScroll, mh)
+	m.exactPromptScroll = off
+	if len(win) > 0 && m.exactPromptScroll < len(body)-mh {
+		win[len(win)-1] = m.st.Subtle.Render(clipPlain("↓ more below — pgdown to scroll", max(8, m.w)))
+	}
+	hints := "↑↓/pgup/pgdn scroll · c copy exact bytes · esc back"
+	if m.exactPromptReturn == ModeApproval {
+		hints = "enter approve & run · " + hints
+	}
+	return m.frame(win, hints)
+}
+
+// ---- Action overflow menu ----
+
+func (m *Model) openActionMenu() {
+	m.actionMenuReturn = m.mode
+	m.actionMenuItems = append([]action(nil), m.actions()...)
+	m.actionMenuIdx = 0
+	m.actionMenuScroll = 0
+	m.mode = ModeActionMenu
+	m.errMsg = ""
+}
+
+func (m *Model) closeActionMenu() {
+	ret := m.actionMenuReturn
+	if ret == "" || ret == ModeActionMenu {
+		ret = ModeHome
+	}
+	m.actionMenuReturn = ""
+	m.actionMenuItems = nil
+	m.actionMenuZones = nil
+	m.mode = ret
+}
+
+func (m *Model) activateActionMenuItem() (tea.Model, tea.Cmd) {
+	if m.actionMenuIdx < 0 || m.actionMenuIdx >= len(m.actionMenuItems) {
+		return m, nil
+	}
+	item := m.actionMenuItems[m.actionMenuIdx]
+	m.mode = m.actionMenuReturn
+	if m.mode == "" || m.mode == ModeActionMenu {
+		m.mode = ModeHome
+	}
+	m.actionMenuReturn = ""
+	m.actionMenuItems = nil
+	m.actionMenuZones = nil
+	return m.activateButton(item.key)
+}
+
+func (m *Model) updateActionMenu(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc", "q":
+		m.closeActionMenu()
+	case "up", "k":
+		if m.actionMenuIdx > 0 {
+			m.actionMenuIdx--
+		}
+	case "down", "j":
+		if m.actionMenuIdx < len(m.actionMenuItems)-1 {
+			m.actionMenuIdx++
+		}
+	case "home", "g":
+		m.actionMenuIdx = 0
+	case "end", "G":
+		if len(m.actionMenuItems) > 0 {
+			m.actionMenuIdx = len(m.actionMenuItems) - 1
+		}
+	case "enter":
+		return m.activateActionMenuItem()
+	}
+	return m, nil
+}
+
+func modeDisplayName(mode Mode) string {
+	switch mode {
+	case ModeHome:
+		return "compose"
+	case ModeBrief:
+		return "brief"
+	case ModeApproval:
+		return "approval"
+	case ModeExactPrompt:
+		return "exact prompt"
+	case ModeRunning:
+		return "run"
+	case ModeSummary:
+		return "summary"
+	case ModeSettings:
+		return "settings"
+	case ModeModels:
+		return "model picker"
+	case ModeAgents:
+		return "agent picker"
+	case ModeRuns:
+		return "runs"
+	}
+	return string(mode)
+}
+
+func (m *Model) viewActionMenu() string {
+	m.actionMenuZones = nil
+	title := m.actionMenuReturn
+	if title == "" {
+		title = m.mode
+	}
+	body := []string{
+		m.st.Title.Render("Actions — " + modeDisplayName(title)),
+		m.st.Muted.Render("Click a row or press enter · ↑↓ move · esc back"),
+	}
+	mh := m.bodyHeight()
+	capRows := mh - len(body)
+	if capRows < 1 {
+		capRows = 1
+	}
+	maxScroll := len(m.actionMenuItems) - capRows
+	if maxScroll < 0 {
+		maxScroll = 0
+	}
+	if m.actionMenuIdx < m.actionMenuScroll {
+		m.actionMenuScroll = m.actionMenuIdx
+	}
+	if m.actionMenuIdx >= m.actionMenuScroll+capRows {
+		m.actionMenuScroll = m.actionMenuIdx - capRows + 1
+	}
+	if m.actionMenuScroll < 0 {
+		m.actionMenuScroll = 0
+	}
+	if m.actionMenuScroll > maxScroll {
+		m.actionMenuScroll = maxScroll
+	}
+	for i := m.actionMenuScroll; i < len(m.actionMenuItems) && i < m.actionMenuScroll+capRows; i++ {
+		button := m.actionMenuItems[i]
+		label := m.actionButtonLabel(button.label)
+		style := m.st.Text
+		roleNote := ""
+		switch button.role {
+		case actionPrimary:
+			style = m.st.Accent.Bold(true)
+			roleNote = "primary"
+		case actionDestructive:
+			style = m.st.Danger.Bold(true).Underline(true)
+			roleNote = "destructive"
+		default:
+			roleNote = "secondary"
+		}
+		prefix := "  "
+		if i == m.actionMenuIdx {
+			prefix = m.st.Accent.Render("▸ ")
+		}
+		row := prefix + style.Render(label) + "  " + m.st.Key.Render(button.key) + "  " + m.st.Muted.Render(roleNote)
+		line := len(body)
+		body = append(body, row)
+		m.actionMenuZones = append(m.actionMenuZones, clickZone{
+			X0: 0, X1: m.w - 1, Y0: 2 + line, Y1: 2 + line, Index: i,
+		})
+	}
+	if maxScroll > 0 {
+		body[1] = m.st.Muted.Render(fmt.Sprintf("Click a row or press enter · %d/%d · esc back", m.actionMenuIdx+1, len(m.actionMenuItems)))
+	}
+	hints := "enter run selected action · ↑↓/home/end move · esc back · click any row"
+	return m.frame(body, hints)
+}
+
 // ---- Approval ----
 
 func (m *Model) enterApproval() {
@@ -1733,6 +2006,11 @@ func (m *Model) updateApproval(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.errMsg = ""
 	case "p":
 		return m.openPreview(ModeApproval)
+	case "v":
+		m.openExactPrompt(ModeApproval)
+		return m, nil
+	case "t":
+		return m.openTrust(ModeApproval)
 	case "b", "esc":
 		m.mode = ModeBrief
 	case "up", "k":
@@ -1768,7 +2046,7 @@ func (m *Model) viewApproval() string {
 		// a line that would be clipped away.
 		win[len(win)-1] = m.st.Subtle.Render(clipPlain("↓ more below — pgdown to scroll", max(8, m.w)))
 	}
-	hints := "enter approve & run · u undo · h hands-free · ↑↓/pgup/pgdn scroll · m model · g agent · w working dir · b brief · p payload · ? help · esc brief"
+	hints := "enter approve & run · v exact prompt · u undo · h hands-free · t trust · ↑↓/pgup/pgdn scroll · m model · g agent · w working dir · b brief · p payload · ? help · esc brief"
 	return m.frame(win, hints)
 }
 
@@ -1872,6 +2150,7 @@ func (m *Model) startRun(tickSeq int) tea.Cmd {
 	if !demo && m.model == "" {
 		return m.setError("choose a destination model first (press m)")
 	}
+	m.prompt = m.executionPrompt()
 	now := m.now()
 	var run *state.Run
 	if old := m.pendingResume; old != nil {
@@ -1890,9 +2169,9 @@ func (m *Model) startRun(tickSeq int) tea.Cmd {
 				base = m.brief.Render()
 			}
 			if m.steerFollowUp != "" {
-				run.Prompt = app.SteerPrompt(base, m.steerFollowUp, m.continuationMode == "session", m.continuationReason)
+				run.Prompt = redact.Clean(app.SteerPrompt(base, m.steerFollowUp, m.continuationMode == "session", m.continuationReason))
 			} else {
-				run.Prompt = app.ResumePrompt(base, true)
+				run.Prompt = redact.Clean(app.ResumePrompt(base, true))
 			}
 		}
 		run.ResumeOf = old.ID
@@ -1930,9 +2209,10 @@ func (m *Model) startRun(tickSeq int) tea.Cmd {
 		run.Brief = &rb
 		run.Prompt = m.prompt
 		if run.Prompt == "" {
-			run.Prompt = m.brief.Render()
+			run.Prompt = m.executionPrompt()
 		}
 	}
+	run.Prompt = redact.Clean(run.Prompt)
 	run.Workspace = m.workspace
 	run.Planner = m.planner
 	run.PlannerModel = m.plannerModel

@@ -229,6 +229,7 @@ func setupVerifyModel(t *testing.T, planner, plannerModel, model, agent string, 
 	if mutate != nil {
 		mutate(&s)
 	}
+	s.Trust(ws)
 	cfg := filepath.Join(envDir, "cfg")
 	data := filepath.Join(envDir, "data")
 	if err := settings.SaveGlobal(cfg, s); err != nil {

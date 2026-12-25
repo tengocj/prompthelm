@@ -20,6 +20,7 @@ import (
 
 func TestSteeringDemoFlowInspectDeltaApprovalResetAndPersistence(t *testing.T) {
 	m, ws := newTestModel(t, true)
+	m.svc.Trusted = true
 	pump(m, m.Init())
 	slash(m, "/hands-free")
 	send(m, "Add a safe divide helper to the calculator")

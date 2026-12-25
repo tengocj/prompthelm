@@ -10,6 +10,7 @@ import (
 
 	"github.com/prompthelm/prompthelm/internal/brief"
 	"github.com/prompthelm/prompthelm/internal/event"
+	"github.com/prompthelm/prompthelm/internal/redact"
 	"github.com/prompthelm/prompthelm/internal/state"
 )
 
@@ -159,6 +160,54 @@ func TestSaveRunSanitizesAndRedactsBoundary(t *testing.T) {
 	}
 	if loaded == nil || loaded.Brief == nil || loaded.Events[0].Text == "" {
 		t.Fatalf("loaded sanitized run: %+v", loaded)
+	}
+}
+
+func TestSaveRunRecomputesPromptHashAndCleansBriefLists(t *testing.T) {
+	store := NewStore(t.TempDir())
+	r := state.NewRun("run-canon", time.Now().UTC())
+	r.Prompt = "API_KEY=supersecretvalue\twith\x1b[31m control\r\nnext"
+	r.PromptHash = "stale-hash"
+	r.Brief = &brief.Brief{
+		Title:       "Canonical",
+		Objective:   "Do the thing",
+		Risks:       []string{"Risk token: abcdefghijklmnop\x1b[2J"},
+		FinalReport: []string{"Report password: hunter2"},
+	}
+	if err := store.SaveRun(r, 100, nil); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := store.LoadRun("run-canon")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := redact.Clean(r.Prompt)
+	if loaded.Prompt != want {
+		t.Fatalf("prompt=%q want %q", loaded.Prompt, want)
+	}
+	if loaded.PromptHash != event.Hash(want) || loaded.PromptHash == "stale-hash" {
+		t.Fatalf("prompt hash=%q want %q", loaded.PromptHash, event.Hash(want))
+	}
+	if loaded.Brief == nil || len(loaded.Brief.Risks) != 1 || loaded.Brief.Risks[0] != redact.Clean(r.Brief.Risks[0]) {
+		t.Fatalf("risks not cleaned: %+v", loaded.Brief)
+	}
+	if len(loaded.Brief.FinalReport) != 1 || loaded.Brief.FinalReport[0] != redact.Clean(r.Brief.FinalReport[0]) {
+		t.Fatalf("final report not cleaned: %+v", loaded.Brief)
+	}
+	if strings.Contains(loaded.Brief.Risks[0], "abcdefghijklmnop") || strings.Contains(loaded.Brief.FinalReport[0], "hunter2") || strings.ContainsRune(loaded.Prompt, 0x1b) {
+		t.Fatalf("secret/control persisted: %+v prompt=%q", loaded.Brief, loaded.Prompt)
+	}
+	// Saving the sanitized copy again is idempotent for prompt, hash, and lists.
+	if err := store.SaveRun(loaded, 100, nil); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := store.LoadRun("run-canon")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Prompt != loaded.Prompt || reloaded.PromptHash != loaded.PromptHash ||
+		reloaded.Brief.Risks[0] != loaded.Brief.Risks[0] || reloaded.Brief.FinalReport[0] != loaded.Brief.FinalReport[0] {
+		t.Fatalf("sanitized run not idempotent: before=%+v after=%+v", loaded, reloaded)
 	}
 }
 
