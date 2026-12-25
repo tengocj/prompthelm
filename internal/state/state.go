@@ -263,24 +263,120 @@ func (r *Run) PrepareLoaded() {
 	r.Seen = make(map[string]struct{}, len(r.Events))
 	r.ModelTurnSeen = map[int]bool{}
 	for _, e := range r.Events {
-		r.Seen[e.DedupKey()] = struct{}{}
+		registerSeenEvent(r.Seen, e)
 		if e.Seq > r.LastSeq {
 			r.LastSeq = e.Seq
 		}
-		if IsModelTurn(e) && (e.Type == event.StepStarted || e.Type == event.StepCompleted) {
-			if turn, ok := dataInt(e.Data, "turn"); ok && turn > 0 {
-				if r.ModelTurnSeen == nil {
-					r.ModelTurnSeen = map[int]bool{}
-				}
-				r.ModelTurnSeen[turn] = true
-			}
-		}
+		r.rebuildModelTurnEvent(e)
 	}
 	if len(r.ModelTurnSeen) > r.ModelTurns {
 		r.ModelTurns = len(r.ModelTurnSeen)
 	}
 	if r.EventsTotal == 0 {
 		r.EventsTotal = len(r.Events)
+	}
+}
+
+// registerSeenEvent records an event's dedup key plus its zero-time key so a
+// zero-timestamp replay still matches after Append filled in a default time.
+func registerSeenEvent(seen map[string]struct{}, e event.Event) {
+	seen[e.DedupKey()] = struct{}{}
+	if !e.Time.IsZero() {
+		zero := e
+		zero.Time = time.Time{}
+		seen[zero.DedupKey()] = struct{}{}
+	}
+}
+
+// rememberModelTurn adds turn to the observed set without changing the
+// cumulative ModelTurns count. It reports whether the turn was new.
+func (r *Run) rememberModelTurn(turn int) bool {
+	if turn <= 0 {
+		return false
+	}
+	if r.ModelTurnSeen == nil {
+		r.ModelTurnSeen = map[int]bool{}
+	}
+	if r.ModelTurnSeen[turn] {
+		return false
+	}
+	r.ModelTurnSeen[turn] = true
+	return true
+}
+
+// observeModelTurn records one live observed model turn exactly once.
+// ModelTurns tracks the cumulative number of distinct observed turns and is
+// never lowered when older events leave the bounded history.
+func (r *Run) observeModelTurn(turn int) {
+	if !r.rememberModelTurn(turn) {
+		return
+	}
+	r.ModelTurns++
+	if len(r.ModelTurnSeen) > r.ModelTurns {
+		r.ModelTurns = len(r.ModelTurnSeen)
+	}
+}
+
+func (r *Run) nextModelTurn() int {
+	// Start above the persisted cumulative count so a reloaded run whose
+	// older events were dropped cannot reuse an already-counted ordinal.
+	for turn := r.ModelTurns + 1; ; turn++ {
+		if !r.ModelTurnSeen[turn] {
+			return turn
+		}
+	}
+}
+
+// liveModelTurnEvent accounts for a model-turn event while appending. An
+// unnumbered turn start receives the next unused ordinal so out-of-order
+// explicit turns cannot collide with it.
+func (r *Run) liveModelTurnEvent(e event.Event) {
+	if !IsModelTurn(e) || (e.Type != event.StepStarted && e.Type != event.StepCompleted) {
+		return
+	}
+	if turn, ok := dataInt(e.Data, "turn"); ok && turn > 0 {
+		r.observeModelTurn(turn)
+		return
+	}
+	if e.Type == event.StepStarted {
+		r.observeModelTurn(r.nextModelTurn())
+	}
+}
+
+// rebuildModelTurnEvent reconstructs ModelTurnSeen from retained events
+// without counting retained turns a second time against persisted ModelTurns.
+func (r *Run) rebuildModelTurnEvent(e event.Event) {
+	if !IsModelTurn(e) || (e.Type != event.StepStarted && e.Type != event.StepCompleted) {
+		return
+	}
+	if turn, ok := dataInt(e.Data, "turn"); ok && turn > 0 {
+		r.rememberModelTurn(turn)
+		return
+	}
+	if e.Type == event.StepStarted {
+		r.rememberModelTurn(r.nextModelTurn())
+	}
+}
+
+// ensureTransientIndexes repairs indexes that are not persisted across a
+// journal load (storage intentionally drops transient maps when copying a run).
+// Rebuilding Seen from retained events prevents a reconnected duplicate from
+// being applied a second time with double-counted side effects.
+func (r *Run) ensureTransientIndexes() {
+	if r.Seen == nil || (len(r.Seen) == 0 && len(r.Events) > 0) {
+		r.Seen = make(map[string]struct{}, len(r.Events))
+		for _, existing := range r.Events {
+			registerSeenEvent(r.Seen, existing)
+		}
+	}
+	if r.ModelTurnSeen == nil || (len(r.ModelTurnSeen) == 0 && len(r.Events) > 0) {
+		r.ModelTurnSeen = map[int]bool{}
+		for _, existing := range r.Events {
+			r.rebuildModelTurnEvent(existing)
+		}
+		if len(r.ModelTurnSeen) > r.ModelTurns {
+			r.ModelTurns = len(r.ModelTurnSeen)
+		}
 	}
 }
 
@@ -292,7 +388,7 @@ func (r *Run) EnsureAgent(a Agent, now time.Time) *Agent {
 	if a.ID == "" {
 		return nil
 	}
-	if existing, ok := r.Agents[a.ID]; ok {
+	if existing, ok := r.Agents[a.ID]; ok && existing != nil {
 		if a.ParentID != "" {
 			existing.ParentID = a.ParentID
 		}
@@ -343,9 +439,7 @@ func (r *Run) EnsureAgent(a Agent, now time.Time) *Agent {
 // agent/test/usage side effects, and returns false when the event was a
 // duplicate.
 func (r *Run) Append(e event.Event, maxEvents int) bool {
-	if r.Seen == nil {
-		r.Seen = map[string]struct{}{}
-	}
+	r.ensureTransientIndexes()
 	key := e.DedupKey()
 	if _, dup := r.Seen[key]; dup {
 		return false
@@ -424,34 +518,52 @@ func (r *Run) applySideEffects(e event.Event) {
 			a := r.EnsureAgent(Agent{
 				ID:        id,
 				ParentID:  e.ParentID,
-				Name:      e.Name,
 				Role:      role,
-				Task:      e.Text,
 				Status:    AgentActive,
 				SessionID: stringData(e.Data, "session_id"),
 				StartedAt: e.Time,
 			}, e.Time)
 			if a != nil {
-				if e.Name != "" {
+				// stale marks an out-of-order start whose timestamp is older
+				// than activity already observed for this agent. It may fill
+				// blanks but must not rewrite the newer task/name/status.
+				stale := !e.Time.IsZero() && !a.LastActivityAt.IsZero() && e.Time.Before(a.LastActivityAt)
+				if e.Name != "" && (a.Name == "" || a.Name == a.ID || !stale) {
 					a.Name = e.Name
 				}
-				if e.Text != "" && a.Task == "" {
+				if e.Text != "" && (a.Task == "" || !stale) {
 					a.Task = e.Text
-				}
-				if a.Role == "background" || e.Status == "waiting" {
-					a.Blocker = "background job waiting"
 				}
 				if a.Role == "" {
 					a.Role = "agent"
 				}
 				// A late AgentStarted event arriving after completion must not
-				// regress the terminal state of the agent.
-				terminal := a.Status == AgentDone || a.Status == AgentFailed || a.Status == AgentInactive || !a.EndedAt.IsZero()
-				if !terminal || e.Time.After(a.EndedAt) {
+				// regress the terminal state of the agent. Terminal state with
+				// no EndedAt timestamp is preserved rather than guessed newer.
+				terminal := a.Status == AgentDone || a.Status == AgentFailed || a.Status == AgentInactive
+				reactivate := false
+				switch {
+				case terminal:
+					reactivate = !a.EndedAt.IsZero() && e.Time.After(a.EndedAt)
+					if reactivate {
+						a.EndedAt = time.Time{}
+						a.Error = ""
+					}
+				case !stale:
+					reactivate = true
+				}
+				if reactivate {
 					a.Status = AgentActive
 					if a.Role == "background" || e.Status == "waiting" {
 						a.Status = AgentWaiting
 					}
+				}
+				if a.Status == AgentWaiting && a.Role == "background" {
+					if a.Blocker == "" || a.Blocker == "waiting" || a.Blocker == "background job waiting" {
+						a.Blocker = "background job waiting"
+					}
+				} else if a.Blocker == "background job waiting" {
+					a.Blocker = ""
 				}
 				if a.StartedAt.IsZero() || (!e.Time.IsZero() && e.Time.Before(a.StartedAt)) {
 					a.StartedAt = e.Time
@@ -463,52 +575,132 @@ func (r *Run) applySideEffects(e event.Event) {
 		}
 	case event.AgentCompleted, event.RunCompleted, event.RunFailed, event.RunCancelled:
 		id := e.AgentID
+		if id == "" {
+			id, _ = dataString(e.Data, "agent_id")
+		}
 		if e.Type != event.AgentCompleted && id == "" {
 			id = r.RootAgentID
 		}
 		if id != "" {
-			if a, ok := r.Agents[id]; ok {
+			a, ok := r.Agents[id]
+			if !ok || a == nil {
+				a = r.EnsureAgent(Agent{
+					ID:        id,
+					ParentID:  e.ParentID,
+					Name:      e.Name,
+					Role:      role,
+					SessionID: stringData(e.Data, "session_id"),
+					StartedAt: e.Time,
+				}, e.Time)
+			}
+			if a != nil {
 				status := AgentDone
 				switch {
-				case e.Type == event.RunCancelled || e.Status == "cancelled":
+				case e.Type == event.RunCancelled || e.Status == "cancelled" || e.Status == "interrupted":
 					status = AgentInactive
 				case e.Type == event.RunFailed || e.Status == "failed" || e.Status == "error":
 					status = AgentFailed
-				case e.Type == event.AgentCompleted && e.Status == "inactive":
-					status = AgentInactive
-				case e.Type == event.AgentCompleted && e.Status == "background":
+				case e.Type == event.AgentCompleted && (e.Status == "inactive" || e.Status == "background"):
 					status = AgentInactive
 				}
+				if e.Type == event.AgentCompleted && e.Status == "background" && (a.Role == "" || a.Role == "agent") {
+					a.Role = "background"
+				}
+				if e.Name != "" && (a.Name == "" || a.Name == a.ID) {
+					a.Name = e.Name
+				}
+				previousStatus := a.Status
+				applied := false
 				if a.EndedAt.IsZero() || !e.Time.Before(a.EndedAt) {
 					a.Status = status
 					a.EndedAt = e.Time
 					a.Blocker = ""
+					applied = true
 				} else if status == AgentFailed && a.Status != AgentFailed {
 					// Preserve a recorded failure even if a newer event exists.
 					a.Status = AgentFailed
+					a.Blocker = ""
+				}
+				if applied || (a.Status == AgentFailed && previousStatus != AgentFailed) {
+					r.closeApprovalWaitsForAgent(id, e.Time)
 				}
 				if e.Time.After(a.LastActivityAt) {
 					a.LastActivityAt = e.Time
 				}
-				if msg := stringData(e.Data, "error"); msg != "" && a.Error == "" {
-					a.Error = msg
+				// Prefer the structured error field; fall back to the failure
+				// text only when no structured error was reported.
+				errMsg := stringData(e.Data, "error")
+				if errMsg == "" && e.Type == event.AgentCompleted && (e.Status == "failed" || e.Status == "error") {
+					errMsg = strings.TrimSpace(e.Text)
 				}
-				if e.Type == event.AgentCompleted && e.Status == "failed" && e.Text != "" {
-					a.Error = e.Text
+				if errMsg != "" && (applied || a.Error == "") {
+					a.Error = errMsg
 				}
 			}
 		}
 		if e.Type != event.AgentCompleted {
-			for _, a := range r.Agents {
-				if a.Role == "background" && a.Status == AgentWaiting {
+			for aid, a := range r.Agents {
+				if a == nil || aid == id {
+					continue
+				}
+				if a.Status == AgentActive || a.Status == AgentWaiting || a.Status == "" {
 					a.Status = AgentInactive
-					if a.EndedAt.IsZero() {
+					if a.EndedAt.IsZero() || (!e.Time.IsZero() && e.Time.After(a.EndedAt)) {
 						a.EndedAt = e.Time
 					}
-					a.Blocker = ""
 					if e.Time.After(a.LastActivityAt) {
 						a.LastActivityAt = e.Time
 					}
+				}
+				// The run is terminal, so no preserved done/failed child may keep
+				// displaying a stale blocker.
+				a.Blocker = ""
+			}
+			// A terminal run event leaves no approval request open.
+			for i := range r.ApprovalWaits {
+				if r.ApprovalWaits[i].Status == "waiting" {
+					r.ApprovalWaits[i].Status = "unresolved"
+					r.ApprovalWaits[i].ResolvedAt = e.Time
+				}
+			}
+		}
+	case event.BackgroundWait:
+		id := e.AgentID
+		if id == "" {
+			id, _ = dataString(e.Data, "agent_id")
+		}
+		if id != "" {
+			a := r.EnsureAgent(Agent{
+				ID:        id,
+				ParentID:  e.ParentID,
+				Status:    AgentWaiting,
+				StartedAt: e.Time,
+			}, e.Time)
+			if a != nil {
+				if a.Role == "" || a.Role == "agent" {
+					a.Role = "background"
+				}
+				if e.Name != "" && (a.Name == "" || a.Name == a.ID) {
+					a.Name = e.Name
+				}
+				if e.Text != "" && a.Task == "" {
+					a.Task = e.Text
+				}
+				stale := !e.Time.IsZero() && !a.LastActivityAt.IsZero() && e.Time.Before(a.LastActivityAt)
+				terminal := a.Status == AgentDone || a.Status == AgentFailed || a.Status == AgentInactive
+				if terminal {
+					if !a.EndedAt.IsZero() && e.Time.After(a.EndedAt) {
+						a.EndedAt = time.Time{}
+						a.Error = ""
+						a.Status = AgentWaiting
+						a.Blocker = "background job waiting"
+					}
+				} else if !stale {
+					a.Status = AgentWaiting
+					a.Blocker = "background job waiting"
+				}
+				if e.Time.After(a.LastActivityAt) {
+					a.LastActivityAt = e.Time
 				}
 			}
 		}
@@ -539,13 +731,27 @@ func (r *Run) applySideEffects(e event.Event) {
 		}
 	case event.PermissionAsked:
 		status := "waiting"
-		if e.Status == "auto-rejected" || e.Status == "denied" || e.Status == "replied" {
+		switch e.Status {
+		case "auto-rejected", "denied", "replied", "unresolved":
 			status = e.Status
 		}
 		if status == "auto-rejected" || status == "denied" {
 			r.PermissionDenied = true
 		}
-		id := e.ID
+		agentID := strings.TrimSpace(e.AgentID)
+		if agentID == "" {
+			agentID, _ = dataString(e.Data, "agent_id")
+			agentID = strings.TrimSpace(agentID)
+		}
+		id := strings.TrimSpace(e.ID)
+		if id == "" {
+			id, _ = dataString(e.Data, "request_id")
+			id = strings.TrimSpace(id)
+		}
+		if id == "" {
+			id, _ = dataString(e.Data, "id")
+			id = strings.TrimSpace(id)
+		}
 		if id == "" {
 			id = e.DedupKey()
 		}
@@ -561,90 +767,119 @@ func (r *Run) applySideEffects(e event.Event) {
 				if rid == "" {
 					rid, _ = dataString(prev.Data, "id")
 				}
-				if rid == id {
+				rid = strings.TrimSpace(rid)
+				if rid != "" && rid == id {
+					status = "replied"
+					break
+				}
+				prevAgent := strings.TrimSpace(prev.AgentID)
+				if prevAgent == "" {
+					prevAgent, _ = dataString(prev.Data, "agent_id")
+					prevAgent = strings.TrimSpace(prevAgent)
+				}
+				if rid == "" && agentID != "" && prevAgent == agentID &&
+					!prev.Time.IsZero() && !e.Time.IsZero() && !prev.Time.Before(e.Time) {
+					// A request-less reply observed no earlier than this ask was
+					// delivered out of order; do not leave the wait open.
 					status = "replied"
 					break
 				}
 			}
 		}
-		wait := ApprovalWait{ID: id, AgentID: e.AgentID, Status: status, Text: e.Text, Time: e.Time}
+		// If the agent already finished before this delayed ask is applied,
+		// the wait is stale and must not reopen an approval blocker.
+		if status == "waiting" && agentID != "" {
+			if a := r.Agents[agentID]; a != nil {
+				terminal := a.Status == AgentDone || a.Status == AgentFailed || a.Status == AgentInactive
+				if terminal && (a.EndedAt.IsZero() || !a.EndedAt.Before(e.Time)) {
+					status = "unresolved"
+				}
+			}
+		}
+		wait := ApprovalWait{ID: id, AgentID: agentID, Status: status, Text: e.Text, Time: e.Time}
 		if status != "waiting" {
 			wait.ResolvedAt = e.Time
 		}
 		updated := false
 		for i := range r.ApprovalWaits {
-			if r.ApprovalWaits[i].ID == id {
-				if r.ApprovalWaits[i].Status == "waiting" || status == "denied" || status == "auto-rejected" {
-					r.ApprovalWaits[i].Status = status
-					if wait.Text != "" {
-						r.ApprovalWaits[i].Text = wait.Text
-					}
-					if status != "waiting" {
-						r.ApprovalWaits[i].ResolvedAt = e.Time
-					}
-				}
-				updated = true
-				break
+			w := &r.ApprovalWaits[i]
+			if w.ID != id {
+				continue
 			}
+			updated = true
+			if w.Status != "waiting" {
+				// Never reopen a resolved wait; an older duplicate resolution
+				// must not override a newer observed outcome.
+				if status == "waiting" {
+					break
+				}
+				if !w.ResolvedAt.IsZero() && !e.Time.IsZero() && e.Time.Before(w.ResolvedAt) {
+					break
+				}
+			}
+			if w.Status == "waiting" || status == "denied" || status == "auto-rejected" {
+				w.Status = status
+				if w.AgentID == "" && agentID != "" {
+					w.AgentID = agentID
+				}
+				if wait.Text != "" && (w.Text == "" || w.Time.IsZero() || !e.Time.Before(w.Time)) {
+					w.Text = wait.Text
+				}
+				if status != "waiting" {
+					w.ResolvedAt = e.Time
+				}
+				if w.Time.IsZero() {
+					w.Time = e.Time
+				}
+			}
+			break
 		}
 		if !updated {
 			r.ApprovalWaits = append(r.ApprovalWaits, wait)
 		}
-		if e.AgentID != "" {
-			if a, ok := r.Agents[e.AgentID]; ok {
-				if status == "waiting" {
-					a.Blocker = "waiting for approval"
-				} else {
-					a.Blocker = ""
-				}
-			}
+		if agentID != "" {
+			r.syncApprovalBlocker(agentID)
 		}
 	case event.PermissionReplied:
 		rid, _ := dataString(e.Data, "request_id")
 		if rid == "" {
 			rid, _ = dataString(e.Data, "id")
 		}
-		matched := false
+		rid = strings.TrimSpace(rid)
+		replyAgent := strings.TrimSpace(e.AgentID)
+		affected := map[string]bool{}
+		if replyAgent != "" {
+			affected[replyAgent] = true
+		}
 		for i := len(r.ApprovalWaits) - 1; i >= 0; i-- {
 			w := &r.ApprovalWaits[i]
 			if w.Status != "waiting" {
 				continue
 			}
-			if (rid != "" && w.ID == rid) || (rid == "" && (w.AgentID == e.AgentID || e.AgentID == "")) {
+			if (rid != "" && w.ID == rid) || (rid == "" && (w.AgentID == replyAgent || replyAgent == "")) {
 				w.Status = "replied"
 				w.ResolvedAt = e.Time
-				matched = true
+				if w.AgentID == "" && replyAgent != "" {
+					w.AgentID = replyAgent
+				}
+				if w.AgentID != "" {
+					affected[w.AgentID] = true
+				}
 				if rid == "" {
 					break
 				}
 			}
 		}
-		if e.AgentID != "" {
-			if a, ok := r.Agents[e.AgentID]; ok && a.Role != "background" {
-				a.Blocker = ""
-				if a.Status == AgentWaiting && a.EndedAt.IsZero() {
-					a.Status = AgentActive
-				}
-			}
+		for id := range affected {
+			r.syncApprovalBlocker(id)
 		}
-		_ = matched
 	case event.TypeUsage:
 		if e.Usage != nil {
 			r.Usage.Merge(*e.Usage)
 		}
 	case event.StepStarted:
 		if IsModelTurn(e) {
-			turn, _ := dataInt(e.Data, "turn")
-			if turn <= 0 {
-				turn = r.ModelTurns + 1
-			}
-			if r.ModelTurnSeen == nil {
-				r.ModelTurnSeen = map[int]bool{}
-			}
-			if !r.ModelTurnSeen[turn] {
-				r.ModelTurnSeen[turn] = true
-				r.ModelTurns++
-			}
+			r.liveModelTurnEvent(e)
 			return
 		}
 		label := strings.TrimSpace(e.Name)
@@ -690,6 +925,7 @@ func (r *Run) applySideEffects(e event.Event) {
 		r.Steps = append(r.Steps, StepBoundary{Index: idx, Label: label, Status: "started", StartedAt: e.Time, Explicit: explicit})
 	case event.StepCompleted:
 		if IsModelTurn(e) {
+			r.liveModelTurnEvent(e)
 			if e.Usage != nil {
 				r.Usage.Merge(*e.Usage)
 			}
@@ -875,9 +1111,10 @@ func (r *Run) Finish(status Status, now time.Time, errMsg string) {
 		r.Incomplete = true
 	}
 	if r.RootAgentID != "" {
-		if a, ok := r.Agents[r.RootAgentID]; ok {
+		if a, ok := r.Agents[r.RootAgentID]; ok && a != nil {
 			a.EndedAt = now
 			a.LastActivityAt = now
+			a.Blocker = ""
 			switch status {
 			case StatusCompleted:
 				a.Status = AgentDone
@@ -891,20 +1128,21 @@ func (r *Run) Finish(status Status, now time.Time, errMsg string) {
 			}
 		}
 	}
-	for _, a := range r.Agents {
-		if a.ID == r.RootAgentID {
+	for id, a := range r.Agents {
+		if a == nil || id == r.RootAgentID {
 			continue
 		}
-		if a.Role == "background" || a.Status == AgentWaiting || a.Status == AgentActive {
+		if a.Status == AgentActive || a.Status == AgentWaiting || a.Status == "" {
 			// Any child or background job still marked live/waiting when the
-			// run ends is no longer live. Preserve done/failed observations.
+			// run ends is no longer live. Preserve done/failed observations
+			// (including a failed background job).
 			a.Status = AgentInactive
-			if a.EndedAt.IsZero() {
+			if a.EndedAt.IsZero() || now.After(a.EndedAt) {
 				a.EndedAt = now
 			}
-			a.Blocker = ""
 			a.LastActivityAt = now
 		}
+		a.Blocker = ""
 	}
 	for i := range r.ApprovalWaits {
 		if r.ApprovalWaits[i].Status == "waiting" {
@@ -1411,7 +1649,9 @@ func sortedKeys(m map[string]bool) []string {
 func (r *Run) AgentList() []*Agent {
 	out := make([]*Agent, 0, len(r.Agents))
 	for _, a := range r.Agents {
-		out = append(out, a)
+		if a != nil {
+			out = append(out, a)
+		}
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if !out[i].StartedAt.Equal(out[j].StartedAt) {
@@ -1535,8 +1775,9 @@ func (r *Run) AgentTree() []AgentTreeNode {
 // AgentCounts summarizes agent statuses from the same set rendered in the
 // tree. Live/waiting/done/failed are mutually exclusive.
 func (r *Run) AgentCounts() AgentCounts {
-	c := AgentCounts{Total: len(r.Agents)}
-	for _, a := range r.Agents {
+	var c AgentCounts
+	for _, a := range r.AgentList() {
+		c.Total++
 		switch a.Status {
 		case AgentActive:
 			c.Live++
@@ -1551,6 +1792,61 @@ func (r *Run) AgentCounts() AgentCounts {
 		}
 	}
 	return c
+}
+
+// closeApprovalWaitsForAgent marks pending approval waits for an agent that
+// already reached a terminal state as unresolved, so a missing reply event does
+// not leave a stale open approval wait or blocker.
+func (r *Run) closeApprovalWaitsForAgent(agentID string, at time.Time) {
+	if agentID == "" {
+		return
+	}
+	for i := range r.ApprovalWaits {
+		w := &r.ApprovalWaits[i]
+		if w.Status == "waiting" && w.AgentID == agentID {
+			w.Status = "unresolved"
+			w.ResolvedAt = at
+		}
+	}
+}
+
+// syncApprovalBlocker updates an agent's approval blocker from the observed
+// approval waits. It only clears the blocker and reactivates a waiting agent
+// when no other request for that agent is still open.
+func (r *Run) syncApprovalBlocker(agentID string) {
+	if agentID == "" {
+		return
+	}
+	a := r.Agents[agentID]
+	if a == nil {
+		return
+	}
+	open := false
+	for _, w := range r.ApprovalWaits {
+		if w.Status != "waiting" {
+			continue
+		}
+		if w.AgentID == agentID || (w.AgentID == "" && a.Status == AgentWaiting) {
+			open = true
+			break
+		}
+	}
+	if open {
+		a.Blocker = "waiting for approval"
+		return
+	}
+	if a.Blocker == "waiting for approval" {
+		a.Blocker = ""
+	}
+	if a.Status == AgentWaiting {
+		if a.Role == "background" {
+			if a.Blocker == "" {
+				a.Blocker = "background job waiting"
+			}
+		} else if a.EndedAt.IsZero() {
+			a.Status = AgentActive
+		}
+	}
 }
 
 // OpenApprovalWaits returns approval waits that are still waiting for a reply.

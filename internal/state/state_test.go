@@ -593,3 +593,406 @@ func TestSummaryLegacyElapsedAndPerPathCommitHashAttribution(t *testing.T) {
 		t.Fatalf("legacy step hash fallback missing: %s", got)
 	}
 }
+
+func TestReloadedRunDeduplicatesRetainedEventsWithoutDoubleSideEffects(t *testing.T) {
+	base := time.Date(2026, 10, 1, 9, 0, 0, 0, time.UTC)
+	r := NewRun("run-reload", base)
+	r.RootAgentID = "root"
+	events := []event.Event{
+		{ID: "start-root", Time: base, Type: event.AgentStarted, AgentID: "root", Status: "active", Data: map[string]any{"role": "executor"}},
+		{ID: "tool-1", Time: base.Add(time.Second), Type: event.ToolCompleted, AgentID: "root", Name: "bash"},
+		{ID: "test-1", Time: base.Add(2 * time.Second), Type: event.TestResult, AgentID: "root", Name: "go test", Status: "reported fail"},
+		{ID: "usage-1", Time: base.Add(3 * time.Second), Type: event.TypeUsage, AgentID: "root", Usage: &event.Usage{InputTokens: event.Int64(7), Source: "provider"}},
+	}
+	for _, e := range events {
+		if !r.Append(e, 100) {
+			t.Fatalf("initial append rejected: %s", e.ID)
+		}
+	}
+	// LoadRun calls PrepareLoaded and then sanitizeRunCopy, which drops the
+	// transient Seen map. Appending must rebuild it from retained events.
+	r.PrepareLoaded()
+	r.Seen = nil
+	r.ModelTurnSeen = nil
+	for _, e := range events {
+		if r.Append(e, 100) {
+			t.Fatalf("duplicate event accepted after reload: %s", e.ID)
+		}
+	}
+	root := r.Agents["root"]
+	if root == nil || root.ToolCalls != 1 {
+		t.Fatalf("duplicate replay double-counted tool calls: %+v", root)
+	}
+	if len(r.Tests) != 1 {
+		t.Fatalf("duplicate replay duplicated tests: %+v", r.Tests)
+	}
+	if r.Usage.InputTokens == nil || *r.Usage.InputTokens != 7 {
+		t.Fatalf("duplicate replay double-counted usage: %+v", r.Usage)
+	}
+	if r.EventsTotal != len(events) {
+		t.Fatalf("duplicate replay grew EventsTotal: %d", r.EventsTotal)
+	}
+	lastSeq := r.LastSeq
+	if !r.Append(event.Event{ID: "new-after-load", Time: base.Add(4 * time.Second), Type: event.Text, AgentID: "root", Text: "next"}, 100) {
+		t.Fatal("new event rejected after reload")
+	}
+	if r.LastSeq <= lastSeq || r.Events[len(r.Events)-1].Seq <= lastSeq {
+		t.Fatalf("sequence did not advance after reload: last=%d got=%d", lastSeq, r.Events[len(r.Events)-1].Seq)
+	}
+
+	// A manually constructed run with only retained events (no PrepareLoaded)
+	// must also reject a duplicate on its first Append.
+	raw := NewRun("run-raw", base)
+	raw.RootAgentID = "root"
+	raw.Events = append([]event.Event(nil), events...)
+	raw.Agents = map[string]*Agent{}
+	raw.Seen = nil
+	raw.ModelTurnSeen = nil
+	if raw.Append(events[2], 100) {
+		t.Fatal("duplicate accepted by lazily indexed run")
+	}
+	if raw.EventsTotal != 0 {
+		t.Fatalf("rejected duplicate changed EventsTotal: %d", raw.EventsTotal)
+	}
+}
+
+func TestDistinctNoIDEventsAreNotCollapsed(t *testing.T) {
+	base := time.Date(2026, 10, 2, 9, 0, 0, 0, time.UTC)
+	r := NewRun("run-distinct", base)
+	u1 := event.Event{Time: base, Type: event.TypeUsage, AgentID: "a", Usage: &event.Usage{InputTokens: event.Int64(5), Source: "p"}}
+	u2 := event.Event{Time: base.Add(time.Second), Type: event.TypeUsage, AgentID: "a", Usage: &event.Usage{InputTokens: event.Int64(7), Source: "p"}}
+	if !r.Append(u1, 100) || !r.Append(u2, 100) {
+		t.Fatal("distinct usage events were collapsed")
+	}
+	if r.Usage.InputTokens == nil || *r.Usage.InputTokens != 12 {
+		t.Fatalf("usage not merged across distinct events: %+v", r.Usage)
+	}
+	if r.Append(u1, 100) {
+		t.Fatal("identical usage duplicate accepted")
+	}
+	if r.Usage.InputTokens == nil || *r.Usage.InputTokens != 12 {
+		t.Fatalf("duplicate usage double counted: %+v", r.Usage)
+	}
+	t1 := event.Event{Time: base.Add(2 * time.Second), Type: event.TestResult, AgentID: "a", Name: "go test", Status: "reported fail", Text: "same", Data: map[string]any{"detail": "one"}}
+	t2 := event.Event{Time: base.Add(2 * time.Second), Type: event.TestResult, AgentID: "a", Name: "go test", Status: "reported fail", Text: "same", Data: map[string]any{"detail": "two"}}
+	if !r.Append(t1, 100) || !r.Append(t2, 100) {
+		t.Fatal("same-text events with different payloads were collapsed")
+	}
+	if len(r.Tests) != 2 {
+		t.Fatalf("tests=%d want 2", len(r.Tests))
+	}
+}
+
+func TestBackgroundWaitWithoutStartAndOutOfOrderCompletion(t *testing.T) {
+	base := time.Date(2026, 10, 3, 9, 0, 0, 0, time.UTC)
+	r := NewRun("run-bg", base)
+	r.RootAgentID = "root"
+	r.EnsureAgent(Agent{ID: "root", Name: "main", Role: "executor", Status: AgentActive}, base)
+
+	r.Append(event.Event{ID: "bg-wait-1", Time: base.Add(2 * time.Second), Type: event.BackgroundWait, AgentID: "bg:1", ParentID: "root", Name: "lint: go vet", Status: "waiting", Text: "waiting for lint: go vet"}, 100)
+	bg := r.Agents["bg:1"]
+	if bg == nil || bg.Role != "background" || bg.Status != AgentWaiting || bg.Name != "lint: go vet" || r.BlockerFor("bg:1") == "" {
+		t.Fatalf("background wait without start not tracked: %+v blocker=%q", bg, r.BlockerFor("bg:1"))
+	}
+	tree := r.AgentTree()
+	depth := map[string]int{}
+	for _, n := range tree {
+		depth[n.Agent.ID] = n.Depth
+	}
+	if depth["bg:1"] != 1 || len(tree) != len(r.Agents) {
+		t.Fatalf("background tree placement wrong: depth=%v tree=%d", depth, len(tree))
+	}
+
+	r.Append(event.Event{ID: "bg-done", Time: base.Add(4 * time.Second), Type: event.AgentCompleted, AgentID: "bg:1", ParentID: "root", Status: "background"}, 100)
+	if r.Agents["bg:1"].Status != AgentInactive || r.BlockerFor("bg:1") != "" {
+		t.Fatalf("background completion wrong: %+v blocker=%q", r.Agents["bg:1"], r.BlockerFor("bg:1"))
+	}
+	// An older wait event arriving late must not reopen the terminal job.
+	r.Append(event.Event{ID: "bg-wait-old", Time: base.Add(3 * time.Second), Type: event.BackgroundWait, AgentID: "bg:1", ParentID: "root", Name: "lint: go vet", Status: "waiting", Text: "stale wait"}, 100)
+	if r.Agents["bg:1"].Status != AgentInactive || r.BlockerFor("bg:1") != "" {
+		t.Fatalf("stale background wait regressed terminal job: %+v blocker=%q", r.Agents["bg:1"], r.BlockerFor("bg:1"))
+	}
+	// A newer wait observation after completion is a new observable wait.
+	r.Append(event.Event{ID: "bg-wait-new", Time: base.Add(5 * time.Second), Type: event.BackgroundWait, AgentID: "bg:1", ParentID: "root", Name: "lint: go vet", Status: "waiting", Text: "waiting again"}, 100)
+	if r.Agents["bg:1"].Status != AgentWaiting || !r.Agents["bg:1"].EndedAt.IsZero() || r.BlockerFor("bg:1") == "" {
+		t.Fatalf("newer background wait not applied: %+v blocker=%q", r.Agents["bg:1"], r.BlockerFor("bg:1"))
+	}
+
+	// An approval wait on a background job temporarily takes precedence; once
+	// replied, the background wait blocker comes back rather than vanishing.
+	r.Append(event.Event{ID: "bg-perm", Time: base.Add(6 * time.Second), Type: event.PermissionAsked, AgentID: "bg:1", Status: "waiting", Text: "bash"}, 100)
+	if r.BlockerFor("bg:1") != "waiting for approval" {
+		t.Fatalf("approval blocker precedence wrong: %q", r.BlockerFor("bg:1"))
+	}
+	r.Append(event.Event{ID: "bg-perm-reply", Time: base.Add(7 * time.Second), Type: event.PermissionReplied, Data: map[string]any{"request_id": "bg-perm"}}, 100)
+	bg = r.Agents["bg:1"]
+	if bg.Status != AgentWaiting || bg.Role != "background" || bg.Blocker != "background job waiting" || r.BlockerFor("bg:1") != "background job waiting" {
+		t.Fatalf("background wait blocker not restored after reply: %+v blocker=%q", bg, r.BlockerFor("bg:1"))
+	}
+}
+
+func TestAgentStartedOutOfOrderTerminalAndReactivation(t *testing.T) {
+	base := time.Date(2026, 10, 4, 9, 0, 0, 0, time.UTC)
+	r := NewRun("run-start-order", base)
+	r.Append(event.Event{ID: "c-start", Time: base, Type: event.AgentStarted, AgentID: "c", Name: "tester", Status: "active", Text: "old task", Data: map[string]any{"role": "subagent"}}, 100)
+	r.Append(event.Event{ID: "c-newer-start", Time: base.Add(5 * time.Second), Type: event.AgentStarted, AgentID: "c", Name: "tester", Status: "active", Text: "new task", Data: map[string]any{"role": "subagent"}}, 100)
+	r.Append(event.Event{ID: "c-stale-start", Time: base.Add(3 * time.Second), Type: event.AgentStarted, AgentID: "c", Name: "stale-name", Status: "waiting", Text: "stale task", Data: map[string]any{"role": "subagent"}}, 100)
+	c := r.Agents["c"]
+	if c == nil || c.Name != "tester" || c.Task != "new task" || c.Status != AgentActive {
+		t.Fatalf("stale start regressed agent: %+v", c)
+	}
+	if !c.LastActivityAt.Equal(base.Add(5 * time.Second)) {
+		t.Fatalf("last activity regressed: %v", c.LastActivityAt)
+	}
+
+	// Completion error prefers the structured error field over failure text.
+	r.Append(event.Event{ID: "f-start", Time: base, Type: event.AgentStarted, AgentID: "f", Name: "failer", Status: "active", Text: "run tests", Data: map[string]any{"role": "subagent"}}, 100)
+	r.Append(event.Event{ID: "f-done", Time: base.Add(8 * time.Second), Type: event.AgentCompleted, AgentID: "f", Status: "failed", Text: "failed hard", Data: map[string]any{"error": "structured error"}}, 100)
+	r.Append(event.Event{ID: "f-late-start", Time: base.Add(3 * time.Second), Type: event.AgentStarted, AgentID: "f", Name: "stale", Status: "active", Text: "stale task", Data: map[string]any{"role": "subagent"}}, 100)
+	f := r.Agents["f"]
+	if f.Status != AgentFailed || f.Error != "structured error" || f.Task != "run tests" {
+		t.Fatalf("failed agent corrupted by stale start: %+v", f)
+	}
+	// A terminal agent without an EndedAt timestamp is preserved, not guessed.
+	r.EnsureAgent(Agent{ID: "legacy", Name: "legacy", Role: "subagent", Status: AgentDone, StartedAt: base.Add(10 * time.Second)}, base.Add(10*time.Second))
+	r.Append(event.Event{ID: "legacy-late-start", Time: base.Add(11 * time.Second), Type: event.AgentStarted, AgentID: "legacy", Name: "legacy", Status: "active", Data: map[string]any{"role": "subagent"}}, 100)
+	if got := r.Agents["legacy"]; got.Status != AgentDone {
+		t.Fatalf("late start regressed zero-EndedAt terminal agent: %+v", got)
+	}
+	// A genuinely newer start after EndedAt reactivates the same agent ID.
+	r.Append(event.Event{ID: "f-retry-start", Time: base.Add(9 * time.Second), Type: event.AgentStarted, AgentID: "f", Name: "failer", Status: "active", Text: "retry", Data: map[string]any{"role": "subagent"}}, 100)
+	f = r.Agents["f"]
+	if f.Status != AgentActive || !f.EndedAt.IsZero() || f.Error != "" || f.Task != "retry" {
+		t.Fatalf("newer start did not reactivate agent: %+v", f)
+	}
+}
+
+func TestApprovalWaitsMultipleOpenAndAgentlessReplies(t *testing.T) {
+	base := time.Date(2026, 10, 5, 9, 0, 0, 0, time.UTC)
+	r := NewRun("run-approvals", base)
+	r.Append(event.Event{ID: "a-start", Time: base, Type: event.AgentStarted, AgentID: "a", Status: "waiting", Data: map[string]any{"role": "subagent"}}, 100)
+	r.Append(event.Event{ID: "perm-1", Time: base.Add(time.Second), Type: event.PermissionAsked, AgentID: "a", Status: "waiting", Text: "one"}, 100)
+	r.Append(event.Event{ID: "perm-2", Time: base.Add(2 * time.Second), Type: event.PermissionAsked, AgentID: "a", Status: "waiting", Text: "two"}, 100)
+	if len(r.OpenApprovalWaits()) != 2 || r.BlockerFor("a") != "waiting for approval" {
+		t.Fatalf("two waits not tracked: waits=%+v blocker=%q", r.ApprovalWaits, r.BlockerFor("a"))
+	}
+	// Reply addressed only by request_id and no AgentID must still update the
+	// wait's agent, but must not clear the blocker while another wait is open.
+	r.Append(event.Event{ID: "reply-1", Time: base.Add(3 * time.Second), Type: event.PermissionReplied, Data: map[string]any{"request_id": "perm-1"}}, 100)
+	if len(r.OpenApprovalWaits()) != 1 || r.BlockerFor("a") != "waiting for approval" || r.Agents["a"].Status != AgentWaiting || r.Agents["a"].Blocker != "waiting for approval" {
+		t.Fatalf("partial approval reply cleared too much: waits=%+v agent=%+v", r.ApprovalWaits, r.Agents["a"])
+	}
+	r.Append(event.Event{ID: "reply-2", Time: base.Add(4 * time.Second), Type: event.PermissionReplied, Data: map[string]any{"request_id": "perm-2"}}, 100)
+	if len(r.OpenApprovalWaits()) != 0 || r.BlockerFor("a") != "" || r.Agents["a"].Status != AgentActive || r.Agents["a"].Blocker != "" {
+		t.Fatalf("final approval reply did not clear blocker: waits=%+v agent=%+v", r.ApprovalWaits, r.Agents["a"])
+	}
+
+	// PermissionAsked without an event ID but with Data.request_id is keyed by
+	// that request id so a reply can resolve it.
+	r.Append(event.Event{Time: base.Add(5 * time.Second), Type: event.PermissionAsked, AgentID: "a", Status: "waiting", Text: "three", Data: map[string]any{"request_id": "perm-3"}}, 100)
+	open := r.OpenApprovalWaits()
+	if len(open) != 1 || open[0].ID != "perm-3" {
+		t.Fatalf("data request id not used: %+v", open)
+	}
+	r.Append(event.Event{ID: "reply-3", Time: base.Add(6 * time.Second), Type: event.PermissionReplied, Data: map[string]any{"request_id": "perm-3"}}, 100)
+	if len(r.OpenApprovalWaits()) != 0 || r.BlockerFor("a") != "" {
+		t.Fatalf("data request id not resolved: %+v", r.ApprovalWaits)
+	}
+
+	// A request-less reply delivered before an ask resolves that ask when it
+	// was observed no earlier than the ask.
+	r.Append(event.Event{ID: "reply-4", Time: base.Add(8 * time.Second), Type: event.PermissionReplied, AgentID: "a"}, 100)
+	r.Append(event.Event{ID: "perm-4", Time: base.Add(7 * time.Second), Type: event.PermissionAsked, AgentID: "a", Status: "waiting", Text: "four"}, 100)
+	if len(r.OpenApprovalWaits()) != 0 {
+		t.Fatalf("request-less out-of-order reply left wait open: %+v", r.ApprovalWaits)
+	}
+}
+
+func TestAgentCompletionClosesStaleApprovalWaitsAndLateAsk(t *testing.T) {
+	base := time.Date(2026, 10, 6, 9, 0, 0, 0, time.UTC)
+	r := NewRun("run-wait-close", base)
+	r.Append(event.Event{ID: "c-start", Time: base, Type: event.AgentStarted, AgentID: "c", Status: "active", Data: map[string]any{"role": "subagent"}}, 100)
+	r.Append(event.Event{ID: "c-perm", Time: base.Add(time.Second), Type: event.PermissionAsked, AgentID: "c", Status: "waiting", Text: "bash"}, 100)
+	r.Append(event.Event{ID: "c-done", Time: base.Add(2 * time.Second), Type: event.AgentCompleted, AgentID: "c", Status: "done"}, 100)
+	if r.Agents["c"].Status != AgentDone || r.BlockerFor("c") != "" {
+		t.Fatalf("completion left approval blocker: %+v blocker=%q", r.Agents["c"], r.BlockerFor("c"))
+	}
+	if len(r.OpenApprovalWaits()) != 0 {
+		t.Fatalf("completion left stale open wait: %+v", r.ApprovalWaits)
+	}
+	if r.ApprovalWaits[0].Status != "unresolved" || r.ApprovalWaits[0].ResolvedAt.IsZero() {
+		t.Fatalf("stale wait not closed as unresolved: %+v", r.ApprovalWaits[0])
+	}
+
+	// A delayed ask timestamped before an already-observed completion must not
+	// reopen a wait or blocker.
+	r.Append(event.Event{ID: "d-start", Time: base, Type: event.AgentStarted, AgentID: "d", Status: "active", Data: map[string]any{"role": "subagent"}}, 100)
+	r.Append(event.Event{ID: "d-done", Time: base.Add(2 * time.Second), Type: event.AgentCompleted, AgentID: "d", Status: "done"}, 100)
+	r.Append(event.Event{ID: "d-late-ask", Time: base.Add(time.Second), Type: event.PermissionAsked, AgentID: "d", Status: "waiting", Text: "late"}, 100)
+	if len(r.OpenApprovalWaits()) != 0 || r.BlockerFor("d") != "" {
+		t.Fatalf("late ask reopened completed agent: waits=%+v blocker=%q", r.ApprovalWaits, r.BlockerFor("d"))
+	}
+
+	// A persisted terminal agent with no EndedAt timestamp is still terminal;
+	// a delayed ask must not tack an approval blocker onto it.
+	r.EnsureAgent(Agent{ID: "e", Name: "legacy-done", Role: "subagent", Status: AgentDone, StartedAt: base}, base)
+	r.Append(event.Event{ID: "e-late-ask", Time: base.Add(3 * time.Second), Type: event.PermissionAsked, AgentID: "e", Status: "waiting", Text: "late"}, 100)
+	if len(r.OpenApprovalWaits()) != 0 || r.BlockerFor("e") != "" || r.Agents["e"].Status != AgentDone {
+		t.Fatalf("late ask blocked zero-EndedAt terminal agent: waits=%+v agent=%+v blocker=%q", r.ApprovalWaits, r.Agents["e"], r.BlockerFor("e"))
+	}
+}
+
+func TestFinishPreservesFailedBackgroundAndClearsAllBlockers(t *testing.T) {
+	base := time.Date(2026, 10, 7, 9, 0, 0, 0, time.UTC)
+	r := NewRun("run-finish", base)
+	r.RootAgentID = "root"
+	r.EnsureAgent(Agent{ID: "root", Name: "main", Role: "executor", Status: AgentActive}, base)
+	r.EnsureAgent(Agent{ID: "bg", ParentID: "root", Name: "lint", Role: "background", Status: AgentFailed, Error: "lint failed", StartedAt: base, EndedAt: base.Add(time.Second), Blocker: "background job waiting"}, base)
+	r.EnsureAgent(Agent{ID: "done", ParentID: "root", Name: "tester", Role: "subagent", Status: AgentDone, StartedAt: base, EndedAt: base.Add(time.Second), Blocker: "waiting for approval"}, base)
+	r.Append(event.Event{ID: "root-perm", Time: base.Add(time.Second), Type: event.PermissionAsked, AgentID: "root", Status: "waiting", Text: "bash"}, 100)
+	if r.BlockerFor("root") != "waiting for approval" {
+		t.Fatalf("root blocker not set: %q", r.BlockerFor("root"))
+	}
+	r.Finish(StatusCancelled, base.Add(5*time.Second), "cancelled")
+	if r.Agents["root"].Status != AgentInactive || r.Agents["root"].Blocker != "" || r.BlockerFor("root") != "" {
+		t.Fatalf("root finish did not clear blocker: %+v blocker=%q", r.Agents["root"], r.BlockerFor("root"))
+	}
+	if r.Agents["bg"].Status != AgentFailed || r.Agents["bg"].Error != "lint failed" || r.Agents["bg"].Blocker != "" {
+		t.Fatalf("failed background job not preserved: %+v", r.Agents["bg"])
+	}
+	if r.Agents["done"].Status != AgentDone || r.Agents["done"].Blocker != "" {
+		t.Fatalf("done child not preserved/cleared: %+v", r.Agents["done"])
+	}
+	counts := r.AgentCounts()
+	if counts.Failed != 1 || counts.Done != 1 || counts.Inactive != 1 || counts.Total != 3 {
+		t.Fatalf("finish counts wrong: %+v", counts)
+	}
+	if counts.Live+counts.Waiting+counts.Done+counts.Failed+counts.Inactive != counts.Total {
+		t.Fatalf("counts do not sum: %+v", counts)
+	}
+	s := r.BuildSummary(base.Add(5 * time.Second))
+	if s.FailedAgents != 1 || len(s.Blocked) != 0 {
+		t.Fatalf("finish summary leaked blocked/stale failure: %+v", s)
+	}
+}
+
+func TestRunTerminalEventClosesLiveAgentsAndPreservesFailedBackground(t *testing.T) {
+	base := time.Date(2026, 10, 8, 9, 0, 0, 0, time.UTC)
+	r := NewRun("run-terminal-event", base)
+	r.RootAgentID = "root"
+	r.Append(event.Event{ID: "root-start", Time: base, Type: event.AgentStarted, AgentID: "root", Name: "main", Status: "active", Data: map[string]any{"role": "executor"}}, 100)
+	r.Append(event.Event{ID: "child-start", Time: base.Add(time.Second), Type: event.AgentStarted, AgentID: "child", ParentID: "root", Name: "tester", Status: "active", Data: map[string]any{"role": "subagent"}}, 100)
+	r.Append(event.Event{ID: "bg-start", Time: base.Add(time.Second), Type: event.AgentStarted, AgentID: "bg", ParentID: "root", Name: "lint", Status: "waiting", Data: map[string]any{"role": "background"}}, 100)
+	r.Append(event.Event{ID: "bg-fail", Time: base.Add(2 * time.Second), Type: event.AgentCompleted, AgentID: "bg", ParentID: "root", Status: "failed", Data: map[string]any{"role": "background", "error": "lint failed"}}, 100)
+	r.EnsureAgent(Agent{ID: "done-stale", ParentID: "root", Name: "done-child", Role: "subagent", Status: AgentDone, StartedAt: base, EndedAt: base.Add(2 * time.Second), Blocker: "waiting for approval"}, base)
+	r.Append(event.Event{ID: "child-perm", Time: base.Add(3 * time.Second), Type: event.PermissionAsked, AgentID: "child", Status: "waiting", Text: "bash"}, 100)
+	r.Append(event.Event{ID: "run-done", Time: base.Add(5 * time.Second), Type: event.RunCompleted}, 100)
+
+	if r.Agents["root"].Status != AgentDone {
+		t.Fatalf("root not done on RunCompleted: %+v", r.Agents["root"])
+	}
+	if r.Agents["child"].Status != AgentInactive || r.Agents["child"].Blocker != "" {
+		t.Fatalf("live child not closed on RunCompleted: %+v", r.Agents["child"])
+	}
+	if len(r.OpenApprovalWaits()) != 0 || len(r.ApprovalWaits) != 1 || r.ApprovalWaits[0].Status != "unresolved" {
+		t.Fatalf("terminal run event left approval wait open: %+v", r.ApprovalWaits)
+	}
+	if r.Agents["bg"].Status != AgentFailed || r.Agents["bg"].Error != "lint failed" {
+		t.Fatalf("failed background overwritten on RunCompleted: %+v", r.Agents["bg"])
+	}
+	if r.Agents["done-stale"].Status != AgentDone || r.Agents["done-stale"].Blocker != "" || r.BlockerFor("done-stale") != "" {
+		t.Fatalf("preserved done child kept stale blocker: %+v blocker=%q", r.Agents["done-stale"], r.BlockerFor("done-stale"))
+	}
+	counts := r.AgentCounts()
+	if counts.Done != 2 || counts.Failed != 1 || counts.Inactive != 1 || counts.Total != 4 {
+		t.Fatalf("terminal event counts wrong: %+v", counts)
+	}
+	if len(r.AgentTree()) != counts.Total {
+		t.Fatalf("tree size %d != total %d", len(r.AgentTree()), counts.Total)
+	}
+}
+
+func TestModelTurnObservationConsistentLiveAndAfterReload(t *testing.T) {
+	base := time.Date(2026, 10, 9, 9, 0, 0, 0, time.UTC)
+	r := NewRun("run-turns", base)
+	turn := func(kind string, turn int) map[string]any {
+		m := map[string]any{"kind": "model_turn"}
+		if turn > 0 {
+			m["turn"] = turn
+		}
+		return m
+	}
+	r.Append(event.Event{ID: "finish-1", Time: base, Type: event.StepCompleted, Data: turn("completed", 1)}, 100)
+	if r.ModelTurns != 1 {
+		t.Fatalf("completed-only model turn not counted: %d", r.ModelTurns)
+	}
+	r.Append(event.Event{ID: "finish-1-dup", Time: base.Add(time.Second), Type: event.StepCompleted, Data: turn("completed", 1)}, 100)
+	r.Append(event.Event{ID: "start-unnumbered", Time: base.Add(2 * time.Second), Type: event.StepStarted, Data: turn("started", 0)}, 100)
+	r.Append(event.Event{ID: "start-3", Time: base.Add(3 * time.Second), Type: event.StepStarted, Data: turn("started", 3)}, 100)
+	r.Append(event.Event{ID: "start-unnumbered-2", Time: base.Add(4 * time.Second), Type: event.StepStarted, Data: turn("started", 0)}, 100)
+	if r.ModelTurns != 4 {
+		t.Fatalf("model turns=%d want 4 (seen=%v)", r.ModelTurns, r.ModelTurnSeen)
+	}
+	loaded := NewRun("loaded-turns", base)
+	loaded.Events = append([]event.Event(nil), r.Events...)
+	loaded.PrepareLoaded()
+	if loaded.ModelTurns != 4 || len(loaded.ModelTurnSeen) != 4 {
+		t.Fatalf("reloaded model turns drifted: turns=%d seen=%v", loaded.ModelTurns, loaded.ModelTurnSeen)
+	}
+	// Re-appending a retained turn event after sanitize dropped Seen must not
+	// change the count.
+	loaded.Seen = nil
+	if loaded.Append(event.Event{ID: "start-3", Time: base.Add(3 * time.Second), Type: event.StepStarted, Data: turn("started", 3)}, 100) {
+		t.Fatal("duplicate retained turn event accepted after reload")
+	}
+	if loaded.ModelTurns != 4 {
+		t.Fatalf("duplicate changed turns: %d", loaded.ModelTurns)
+	}
+}
+
+func TestAgentCountsAndTreeTolerateNilAgents(t *testing.T) {
+	base := time.Date(2026, 10, 10, 9, 0, 0, 0, time.UTC)
+	r := NewRun("run-nil", base)
+	r.RootAgentID = "root"
+	r.EnsureAgent(Agent{ID: "root", Name: "main", Role: "executor", Status: AgentActive}, base)
+	r.EnsureAgent(Agent{ID: "root", Name: "main-updated", Role: "executor", Status: AgentActive}, base)
+	r.Agents["ghost"] = nil
+	tree := r.AgentTree()
+	counts := r.AgentCounts()
+	if len(tree) != 1 || counts.Total != 1 || counts.Live != 1 {
+		t.Fatalf("nil agent broke tree/count agreement: tree=%d counts=%+v", len(tree), counts)
+	}
+	if a := r.EnsureAgent(Agent{ID: "ghost", Name: "ghost", Role: "subagent", Status: AgentDone}, base); a == nil || r.Agents["ghost"] == nil {
+		t.Fatalf("EnsureAgent did not replace nil entry: %+v", a)
+	}
+}
+
+func TestReloadedModelTurnsWithTruncatedHistoryContinueCounting(t *testing.T) {
+	base := time.Date(2026, 10, 11, 9, 0, 0, 0, time.UTC)
+	r := NewRun("run-truncated-turns", base)
+	r.ModelTurns = 5
+	r.Events = []event.Event{
+		{ID: "turn-4-end", Time: base, Type: event.StepCompleted, Data: map[string]any{"kind": "model_turn", "turn": 4}},
+		{ID: "turn-5-end", Time: base.Add(time.Second), Type: event.StepCompleted, Data: map[string]any{"kind": "model_turn", "turn": 5}},
+	}
+	// Simulate a storage copy that dropped both transient turn indexes.
+	r.Seen = nil
+	r.ModelTurnSeen = nil
+	if !r.Append(event.Event{ID: "unnumbered", Time: base.Add(2 * time.Second), Type: event.StepStarted, Data: map[string]any{"kind": "model_turn"}}, 100) {
+		t.Fatal("unnumbered turn start rejected")
+	}
+	if r.ModelTurns != 6 || !r.ModelTurnSeen[6] {
+		t.Fatalf("new turn reused a dropped ordinal: turns=%d seen=%v", r.ModelTurns, r.ModelTurnSeen)
+	}
+	if !r.Append(event.Event{ID: "turn-7-start", Time: base.Add(3 * time.Second), Type: event.StepStarted, Data: map[string]any{"kind": "model_turn", "turn": 7}}, 100) {
+		t.Fatal("explicit turn start rejected")
+	}
+	if r.ModelTurns != 7 {
+		t.Fatalf("explicit new turn not counted after reload: %d", r.ModelTurns)
+	}
+	// Re-observing retained turn 4 under a new event ID must not add a turn.
+	r.Append(event.Event{ID: "turn-4-again", Time: base.Add(4 * time.Second), Type: event.StepStarted, Data: map[string]any{"kind": "model_turn", "turn": 4}}, 100)
+	if r.ModelTurns != 7 {
+		t.Fatalf("retained turn double-counted: %d", r.ModelTurns)
+	}
+}

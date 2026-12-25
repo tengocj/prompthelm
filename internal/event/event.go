@@ -5,6 +5,8 @@ package event
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -61,13 +63,42 @@ type Event struct {
 
 // DedupKey returns a stable key used to drop duplicate provider events.
 // Providers that supply an explicit event ID use it; otherwise a hash of the
-// semantic event fields is used.
+// semantic event fields (including timestamp, payload data, and usage) is used
+// so distinct observations that share visible text are not collapsed.
 func (e Event) DedupKey() string {
-	if strings.TrimSpace(e.ID) != "" {
-		return e.ID
+	if id := strings.TrimSpace(e.ID); id != "" {
+		return id
+	}
+	timeKey := ""
+	if !e.Time.IsZero() {
+		timeKey = e.Time.UTC().Format(time.RFC3339Nano)
+	}
+	dataKey := ""
+	if len(e.Data) > 0 {
+		if b, err := json.Marshal(e.Data); err == nil {
+			dataKey = string(b)
+		} else {
+			dataKey = fmt.Sprintf("%v", e.Data)
+		}
+	}
+	usageKey := ""
+	if e.Usage != nil {
+		if b, err := json.Marshal(e.Usage); err == nil {
+			usageKey = string(b)
+		} else {
+			usageKey = fmt.Sprintf("%+v", *e.Usage)
+		}
+	}
+	reported, verified := "0", "0"
+	if e.Reported {
+		reported = "1"
+	}
+	if e.Verified {
+		verified = "1"
 	}
 	parts := []string{
 		string(e.Type), e.Source, e.AgentID, e.ParentID, e.Name, e.Status, e.Text,
+		timeKey, dataKey, usageKey, reported, verified,
 	}
 	return "h:" + Hash(parts...)
 }
@@ -162,10 +193,19 @@ func (u *Usage) Merge(o Usage) {
 	if o.Source != "" {
 		if u.Source == "" {
 			u.Source = o.Source
-		} else if !strings.Contains(u.Source, o.Source) {
+		} else if !hasUsageSource(u.Source, o.Source) {
 			u.Source += ", " + o.Source
 		}
 	}
+}
+
+func hasUsageSource(existing, add string) bool {
+	for _, part := range strings.Split(existing, ",") {
+		if strings.TrimSpace(part) == add {
+			return true
+		}
+	}
+	return false
 }
 
 // HasTokens reports whether any token counts were supplied.

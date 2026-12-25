@@ -1,6 +1,9 @@
 package event
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestDedupKeyExplicitAndHash(t *testing.T) {
 	a := Event{ID: "e1", Type: Text, Text: "one"}
@@ -53,4 +56,55 @@ func TestUsageMergeKnownAndTotal(t *testing.T) {
 	}
 	AddInt64(nil, 1)
 	AddFloat64(nil, 1.0)
+}
+
+func TestDedupKeyDistinguishesPayloadTimeAndUsage(t *testing.T) {
+	if (Event{ID: " e1 "}).DedupKey() != (Event{ID: "e1"}).DedupKey() {
+		t.Fatal("explicit IDs should be trimmed before dedupe")
+	}
+	// Map insertion order must not change the key.
+	a := Event{Type: Text, AgentID: "a", Text: "same", Data: map[string]any{"x": 1, "y": "two"}}
+	b := Event{Type: Text, AgentID: "a", Text: "same", Data: map[string]any{"y": "two", "x": 1}}
+	if a.DedupKey() != b.DedupKey() {
+		t.Fatal("data map ordering changed dedup key")
+	}
+	base := Event{Type: Text, AgentID: "a", Text: "same"}
+	variants := []Event{
+		{Type: Text, AgentID: "a", Text: "same", Data: map[string]any{"detail": "one"}},
+		{Type: Text, AgentID: "a", Text: "same", Usage: &Usage{InputTokens: Int64(1)}},
+		{Type: Text, AgentID: "a", Text: "same", Reported: true},
+		{Type: Text, AgentID: "a", Text: "same", Verified: true},
+	}
+	seen := map[string]bool{base.DedupKey(): true}
+	for i, v := range variants {
+		key := v.DedupKey()
+		if key == base.DedupKey() || seen[key] {
+			t.Fatalf("variant %d collapsed into another key: %s", i, key)
+		}
+		seen[key] = true
+	}
+	// Time is part of the key: same visible text at different observed times
+	// are distinct observations.
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	t1 := Event{Type: Text, AgentID: "a", Text: "same", Time: now}
+	t2 := Event{Type: Text, AgentID: "a", Text: "same", Time: now.Add(time.Second)}
+	if t1.DedupKey() == t2.DedupKey() {
+		t.Fatal("distinct timestamps collapsed")
+	}
+	if t1.DedupKey() != (Event{Type: Text, AgentID: "a", Text: "same", Time: now.In(time.FixedZone("x", 3600))}).DedupKey() {
+		t.Fatal("same instant in another zone should dedupe")
+	}
+}
+
+func TestUsageMergeSourceExactSegments(t *testing.T) {
+	var u Usage
+	u.Merge(Usage{InputTokens: Int64(1), Source: "provider"})
+	u.Merge(Usage{InputTokens: Int64(1), Source: "provider-v2"})
+	u.Merge(Usage{InputTokens: Int64(1), Source: "provider"})
+	if u.Source != "provider, provider-v2" {
+		t.Fatalf("source merge wrong: %q", u.Source)
+	}
+	if u.InputTokens == nil || *u.InputTokens != 3 {
+		t.Fatalf("tokens wrong: %+v", u.InputTokens)
+	}
 }
