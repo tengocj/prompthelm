@@ -1923,13 +1923,20 @@ func (m *Model) viewModels() string {
 		if m.modelIdx >= len(list) {
 			m.modelIdx = len(list) - 1
 		}
-		avail := m.bodyHeight() - len(body)
+		selected := list[m.modelIdx]
+		// Reserve space for the full selected ID detail so long multi-slash IDs
+		// and variants stay readable without an ellipsis at any terminal width.
+		detail := m.modelDetailLines(selected)
+		avail := m.bodyHeight() - len(body) - len(detail) - 1
 		if avail < 1 {
 			avail = 1
 		}
 		start := 0
 		if m.modelIdx >= avail {
 			start = m.modelIdx - avail + 1
+		}
+		if start > len(list)-avail {
+			start = max(0, len(list)-avail)
 		}
 		for i := start; i < len(list) && i < start+avail; i++ {
 			mo := list[i]
@@ -1953,9 +1960,36 @@ func (m *Model) viewModels() string {
 				clickZone{Y0: rowY, Y1: rowY, X0: 0, X1: max(4, m.w), Kind: "model", Index: i},
 			)
 		}
+		body = append(body, "")
+		body = append(body, detail...)
 	}
 	hints := "filter · ↑↓ select · enter choose · ctrl+r refresh · ctrl+f ★ · ctrl+t fav · ctrl+u clear · esc back"
 	return m.frame(body, hints)
+}
+
+// modelDetailLines shows the complete selected model ID and its parsed parts
+// so multi-slash IDs and variants are never hidden by list clipping.
+func (m *Model) modelDetailLines(mo executor.Model) []string {
+	width := max(10, m.w-2)
+	lines := []string{}
+	for i, l := range wrapPlain("Full ID: "+mo.ID, width) {
+		if i == 0 {
+			lines = append(lines, m.st.Muted.Render("Full ID: ")+m.st.Text.Render(strings.TrimPrefix(l, "Full ID: ")))
+		} else {
+			lines = append(lines, m.st.Text.Render(l))
+		}
+	}
+	meta := "provider " + orDash(mo.Provider)
+	if mo.Name != "" && mo.Name != mo.ID {
+		meta += " · name " + mo.Name
+	}
+	if mo.Variant != "" {
+		meta += " · variant " + mo.Variant
+	}
+	for _, l := range wrapPlain(meta, width) {
+		lines = append(lines, m.st.Subtle.Render(l))
+	}
+	return lines
 }
 
 func (m *Model) openAgentPicker(returnMod Mode) {

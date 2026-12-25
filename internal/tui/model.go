@@ -411,6 +411,8 @@ func New(opt Options) *Model {
 		m.task = "Add a safe divide helper to the calculator"
 		m.composer.SetValue(m.task)
 		m.demoPrefill = true
+	} else if draft := storage.LoadDraft(opt.Paths); strings.TrimSpace(draft) != "" {
+		m.composer.SetValue(draft)
 	}
 	switch opt.InitialMode {
 	case "settings":
@@ -1428,9 +1430,9 @@ func (m *Model) capabilitySummary(name string) (glyph string, styleKey string, l
 func (m *Model) viewPlannerList(selected, baseY int) []string {
 	var lines []string
 	descs := map[string]string{
-		settings.PlannerCodex:  "Codex CLI · read-only plan mode, uses your existing `codex login`",
-		settings.PlannerClaude: "Claude Code · read-only plan mode, uses your existing Claude auth",
-		settings.PlannerDemo:   "Built in · guided offline demo, no CLI, account, or network",
+		settings.PlannerCodex:  "OpenAI via Codex · read-only plan mode, uses your existing `codex login`",
+		settings.PlannerClaude: "Anthropic via Claude · read-only plan mode, uses your existing Claude auth",
+		settings.PlannerDemo:   "Offline demo · built in, guided, no CLI, account, or network",
 	}
 	for i, name := range plannerOrder {
 		y := baseY + len(lines)

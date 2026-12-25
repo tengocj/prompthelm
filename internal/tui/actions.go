@@ -40,7 +40,9 @@ func (m *Model) actions() []action {
 		return []action{{"Back to brief", "b"}, {"Model", "m"}, {"Agent", "g"}, {"Approve & run", "enter"}, {"Workspace", "w"}, {"Payload", "p"}}
 	case ModeContext:
 		return []action{{"Done", "enter"}, {"Preview", "ctrl+p"}, {"Back", "esc"}}
-	case ModeModels, ModeAgents:
+	case ModeModels:
+		return []action{{"Select", "enter"}, {"Clear", "ctrl+u"}, {"Favorites", "ctrl+t"}, {"Refresh", "ctrl+r"}, {"Back", "esc"}}
+	case ModeAgents:
 		return []action{{"Select", "enter"}, {"Back", "esc"}}
 	case ModeSettings:
 		return []action{{"Change", "enter"}, {"Scope", "p"}, {"Trust", "t"}, {"Back", "esc"}}
@@ -117,8 +119,28 @@ func (m *Model) activateButton(key string) (tea.Model, tea.Cmd) {
 		return m.handleKey(tea.KeyMsg{Type: tea.KeyUp})
 	case "down":
 		return m.handleKey(tea.KeyMsg{Type: tea.KeyDown})
+	case "tab":
+		return m.handleKey(tea.KeyMsg{Type: tea.KeyTab})
+	case "shift+tab":
+		return m.handleKey(tea.KeyMsg{Type: tea.KeyShiftTab})
+	case "pgup":
+		return m.handleKey(tea.KeyMsg{Type: tea.KeyPgUp})
+	case "pgdown":
+		return m.handleKey(tea.KeyMsg{Type: tea.KeyPgDown})
+	case "home":
+		return m.handleKey(tea.KeyMsg{Type: tea.KeyHome})
+	case "end":
+		return m.handleKey(tea.KeyMsg{Type: tea.KeyEnd})
 	case "ctrl+p":
 		return m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlP})
+	case "ctrl+r":
+		return m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlR})
+	case "ctrl+t":
+		return m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlT})
+	case "ctrl+u":
+		return m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlU})
+	case "ctrl+f":
+		return m.handleKey(tea.KeyMsg{Type: tea.KeyCtrlF})
 	}
 	return m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(key)})
 }

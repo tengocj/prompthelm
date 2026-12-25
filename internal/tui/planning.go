@@ -79,9 +79,14 @@ func (m *Model) updateHome(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch key {
 	case "esc":
 		if m.composer.Value() != "" {
-			m.composer.Reset()
+			// Esc never destroys a typed request. ctrl+u is the explicit
+			// clear; drafts are also persisted across restarts.
+			if m.errMsg != "" {
+				m.errMsg = ""
+			}
 			m.composer.Focus(true)
-			return m, m.setStatus("Composer cleared — previous draft discarded")
+			m.saveDraft()
+			return m, m.setStatus("Draft preserved — ctrl+u clears when ready")
 		}
 		if m.errMsg != "" {
 			m.errMsg = ""
@@ -98,13 +103,29 @@ func (m *Model) updateHome(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		if strings.HasPrefix(val, "/") {
 			m.composer.Reset()
+			m.demoPrefill = false
+			m.saveDraft()
 			return m.executeCommandFrom(parseSlash(val), ModeHome)
 		}
 		m.composer.Reset()
+		m.demoPrefill = false
+		m.saveDraft()
 		m.startTask(val)
 		return m, m.startPlanning(false, m.task)
 	}
+	if !m.demoPrefill {
+		m.saveDraft()
+	}
 	return m, nil
+}
+
+func (m *Model) saveDraft() {
+	if m.opt.Demo {
+		return
+	}
+	// Draft persistence is best-effort: a read-only data directory must not
+	// interrupt typing. The composer remains the source of truth in memory.
+	_ = storage.SaveDraft(m.opt.Paths, m.composer.Value())
 }
 
 func (m *Model) restoreTaskToComposer() {
@@ -113,6 +134,7 @@ func (m *Model) restoreTaskToComposer() {
 	}
 	m.composer.Focus(true)
 	m.layoutComposers()
+	m.saveDraft()
 }
 
 func parseSlash(val string) string {
@@ -183,31 +205,156 @@ func (m *Model) selectedBytes() int64 {
 	return total
 }
 
-func (m *Model) viewHome() string {
-	body := []string{}
-	body = append(body, m.st.Title.Render("What should we build?"))
-	body = append(body, "")
+// plannerProductLabel names the provider behind each planner CLI so first
+// launch and returning sessions are explicit about what will run.
+func plannerProductLabel(name string) string {
+	switch name {
+	case settings.PlannerCodex:
+		return "OpenAI via Codex"
+	case settings.PlannerClaude:
+		return "Anthropic via Claude"
+	case settings.PlannerDemo:
+		return "Offline demo"
+	default:
+		if strings.TrimSpace(name) == "" {
+			return "No planner selected"
+		}
+		return name
+	}
+}
 
-	plannerLine := m.planner
-	_, _, capsLine := m.capabilitySummary(m.planner)
-	body = append(body, m.st.Muted.Render("Planner    ")+m.st.Text.Render(plannerLine)+m.st.Subtle.Render(" · "+capsLine))
+func gitModeSummary(policy string) string {
+	switch policy {
+	case settings.GitPolicyEnd:
+		return policy + " (commit after run)"
+	case settings.GitPolicyStep:
+		return policy + " (per verified step)"
+	default:
+		return policy + " (observe only)"
+	}
+}
+
+func (m *Model) homePlannerStatus() string {
+	glyph, _, line := m.capabilitySummary(m.planner)
+	line = strings.TrimSpace(line)
+	if i := strings.Index(line, " ("); i > 0 {
+		line = line[:i]
+	}
+	if line == "" {
+		return glyph
+	}
+	for _, mark := range []string{"✓", "✕", "▲", "○"} {
+		if strings.HasPrefix(line, mark) {
+			return line
+		}
+	}
+	return glyph + " " + line
+}
+
+// homeMeta renders one aligned home metadata row, wrapping long values with a
+// hanging indent so narrow terminals keep the complete value readable.
+func (m *Model) homeMeta(label, value, note string) []string {
+	const labelW = 11
+	label = strings.TrimSpace(label)
+	pad := label
+	if len(pad) < labelW {
+		pad += strings.Repeat(" ", labelW-len(pad))
+	}
+	if len(pad) > labelW {
+		pad = pad[:labelW]
+	}
+	lines := wrapPlain(value+note, max(16, m.w-labelW))
+	out := make([]string, 0, len(lines))
+	for i, l := range lines {
+		prefix := strings.Repeat(" ", labelW)
+		if i == 0 {
+			prefix = m.st.Muted.Render(pad)
+		}
+		style := m.st.Text
+		if i > 0 {
+			style = m.st.Subtle
+		}
+		out = append(out, prefix+style.Render(strings.TrimSpace(l)))
+	}
+	return out
+}
+
+func displayWorkspacePath(path string) string {
+	path = redact.SanitizeLine(path)
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		home = strings.TrimRight(home, "/")
+		if path == home {
+			return "~"
+		}
+		if strings.HasPrefix(path, home+"/") {
+			return "~" + strings.TrimPrefix(path, home)
+		}
+	}
+	return path
+}
+
+func (m *Model) viewHome() string {
+	compact := m.w < 76 || m.h < 24
+	body := []string{m.st.Title.Render("What should we build?")}
+	if !compact {
+		body = append(body, "")
+	}
+
+	plannerName := m.planner
+	if strings.TrimSpace(plannerName) == "" {
+		plannerName = settings.PlannerDemo
+	}
+	plannerValue := plannerProductLabel(plannerName) + " (" + plannerName + ")"
+	plannerStatus := m.homePlannerStatus()
+	ocGlyph, _, ocLine := m.openCodeSummary()
+	if i := strings.Index(ocLine, " ("); i > 0 {
+		ocLine = ocLine[:i]
+	}
 	model := m.model
 	if model == "" {
 		model = "(choose in /model before executing)"
 	}
 	if m.isDemoExecution() {
-		model = "demo/synthetic (offline simulation)"
+		model = "demo/synthetic (offline)"
 	}
-	body = append(body, m.st.Muted.Render("Executor   ")+m.st.Text.Render("OpenCode")+m.st.Muted.Render(" · model ")+m.st.Text.Render(model))
-	ctx := fmt.Sprintf("%d file(s) · %s", len(m.selected), humanSize(m.selectedBytes()))
-	body = append(body, m.st.Muted.Render("Context    ")+m.st.Text.Render(ctx)+m.st.Subtle.Render(" · /context to pick files copied into the isolated planner dir"))
 	agent := m.agent
 	if agent == "" {
 		agent = "(default)"
 	}
-	body = append(body, m.st.Muted.Render("Agent      ")+m.st.Text.Render(agent)+m.st.Subtle.Render(" · /agents to choose"))
-	body = append(body, m.st.Muted.Render("Policy     ")+m.st.Text.Render(m.svc.Settings.Permissions)+m.st.Subtle.Render(" permissions · auto-commit ")+m.st.Text.Render(onOff(m.svc.Settings.AutoCommit))+m.st.Subtle.Render(" · commit policy ")+m.st.Text.Render(gitPolicyLabel(m.svc.Settings)))
-	body = append(body, m.st.Muted.Render("Setup mode ")+m.st.Text.Render(m.handsFreeSummary())+m.st.Subtle.Render(" · /hands-free toggles session · /model /settings adjust"))
+	ctx := fmt.Sprintf("%d file(s) · %s", len(m.selected), humanSize(m.selectedBytes()))
+	policy := "permissions " + m.svc.Settings.Permissions + " · Git mode " + gitModeSummary(gitPolicyLabel(m.svc.Settings)) + " · auto-commit " + onOff(m.svc.Settings.AutoCommit)
+	if compact {
+		// Compact rows keep every required fact plus the composer visible at
+		// 64x20. Secondary hints are available through /model, /agents and
+		// /context instead of being repeated inline.
+		shortOC := ocLine
+		if m.opt.Demo {
+			shortOC = "offline demo simulation"
+		}
+		body = append(body, m.homeMeta("Planner", plannerValue+" · "+plannerStatus, "")...)
+		body = append(body, m.homeMeta("Executor", "OpenCode · "+ocGlyph+" "+shortOC, "")...)
+		body = append(body, m.homeMeta("Workspace", displayWorkspacePath(m.workspace), "")...)
+		body = append(body, m.homeMeta("Model", model, "")...)
+		body = append(body, m.homeMeta("Agent", agent, "")...)
+		body = append(body, m.homeMeta("Context", ctx+" · /context", "")...)
+		body = append(body, m.homeMeta("Policy", policy, "")...)
+		if m.handsFreeEnabled() || m.handsFreeScope() != "global" {
+			body = append(body, m.homeMeta("Setup", m.handsFreeSummary(), "")...)
+		}
+		body = append(body, m.homeMeta("Data", "planner: selected context only · executor: workspace + exact prompt", "")...)
+	} else {
+		body = append(body, m.homeMeta("Planner", plannerValue, " · "+plannerStatus)...)
+		body = append(body, m.homeMeta("Executor", "OpenCode", " · "+ocGlyph+" "+ocLine)...)
+		body = append(body, m.homeMeta("Workspace", displayWorkspacePath(m.workspace), "")...)
+		body = append(body, m.homeMeta("Model", model, " · /model to change")...)
+		body = append(body, m.homeMeta("Agent", agent, " · /agents to choose")...)
+		body = append(body, m.homeMeta("Context", ctx, " · /context to choose · planner reads only selected files")...)
+		body = append(body, m.homeMeta("Policy", policy, "")...)
+		if m.handsFreeEnabled() || m.handsFreeScope() != "global" {
+			body = append(body, m.homeMeta("Setup", m.handsFreeSummary(), " · /hands-free toggles session")...)
+		}
+		body = append(body, m.homeMeta("Data", "planner: selected context only · executor: workspace + exact approved prompt", "")...)
+	}
 	if len(m.transcript) > 0 {
 		if m.brief != nil {
 			body = append(body, m.st.Muted.Render("Conversation ")+m.st.Text.Render(fmt.Sprintf("%d turn(s) · /brief reopens the ready brief", len(m.transcript))))
@@ -218,13 +365,15 @@ func (m *Model) viewHome() string {
 	if m.running && m.activeRun != nil {
 		body = append(body, m.st.Accent.Render("Active run "+redact.SanitizeLine(m.activeRun.ID)+" — /run returns · ctrl+c cancels"))
 	}
-	if m.opt.Demo || m.isDemoPlanner() {
+	if (m.opt.Demo || m.isDemoPlanner()) && !compact {
 		body = append(body, m.st.Accent.Render("Offline guided demo — synthetic planner + executor, no network or CLI needed."))
 	}
 	if m.svc.ProjectOK && !m.svc.Trusted {
 		body = append(body, m.st.Warning.Render("▲ Repository settings present but untrusted — /trust to review (.prompthelm/config.json)"))
 	}
-	body = append(body, "")
+	if !compact {
+		body = append(body, "")
+	}
 
 	// Composer block with a restrained focus rule.
 	compLines := strings.Split(m.composer.View(m.st), "\n")
@@ -237,7 +386,7 @@ func (m *Model) viewHome() string {
 		}
 		body = append(body, prefix+l)
 	}
-	body = append(body, m.st.Subtle.Render("  ── enter send · ctrl+j newline · paste supported · /help commands"))
+	body = append(body, m.st.Subtle.Render("  ── enter plan · ctrl+j newline · paste supported · /help commands"))
 	hints := "type a task or /command · ctrl+k palette · ctrl+o context · /help"
 	return m.frame(body, hints)
 }

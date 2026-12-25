@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/prompthelm/prompthelm/internal/brief"
 	"github.com/prompthelm/prompthelm/internal/event"
@@ -351,5 +352,41 @@ func TestSaveRunSanitizesSteeringFieldsAndSummary(t *testing.T) {
 				t.Fatalf("summary list entry not cleaned: %q", v)
 			}
 		}
+	}
+}
+
+func TestDraftRoundTripBoundsUTF8AndClear(t *testing.T) {
+	paths := Paths{ConfigDir: t.TempDir(), DataDir: t.TempDir()}
+	if got := LoadDraft(paths); got != "" {
+		t.Fatalf("missing draft = %q", got)
+	}
+	text := "Add café 除法 🚀 support\nwith two lines"
+	if err := SaveDraft(paths, text); err != nil {
+		t.Fatal(err)
+	}
+	if got := LoadDraft(paths); got != text {
+		t.Fatalf("draft round trip = %q", got)
+	}
+	info, err := os.Stat(filepath.Join(paths.DataDir, "draft.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("draft mode = %v", info.Mode().Perm())
+	}
+	// Oversized multi-byte drafts are truncated without splitting a rune.
+	big := strings.Repeat("🚀", MaxDraftBytes)
+	if err := SaveDraft(paths, big); err != nil {
+		t.Fatal(err)
+	}
+	got := LoadDraft(paths)
+	if len(got) == 0 || len(got) > MaxDraftBytes || !utf8.ValidString(got) {
+		t.Fatalf("bounded draft len=%d valid=%v", len(got), utf8.ValidString(got))
+	}
+	if err := SaveDraft(paths, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := LoadDraft(paths); got != "" {
+		t.Fatalf("cleared draft = %q", got)
 	}
 }

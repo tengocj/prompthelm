@@ -121,7 +121,7 @@ func TestInterfaceFlowScreensGeometryAndLabels(t *testing.T) {
 	// Home with a Unicode task in the composer.
 	uniTask := "Add café 除法 🚀 support with table tests"
 	m.composer.SetValue(uniTask)
-	checkAtSizes(t, "home", m, "What should we build?", "Planner", "Executor", "Policy", "ctrl+o context")
+	checkAtSizes(t, "home", m, "What should we build?", "Planner", "Executor", "Workspace", "Model", "Agent", "Context", "Policy", "Git mode", "Data", "Plan", "ctrl+o context")
 
 	// Questions / clarification with a multiline Unicode answer.
 	m.mode = ModeQuestions

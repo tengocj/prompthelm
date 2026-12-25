@@ -210,6 +210,7 @@ func demoBrief(task, answer string, contextPaths []string, gitPolicy string) bri
 		CommitPolicy: brief.CommitPolicyText(gitPolicy),
 		Assumptions: []string{
 			"The planner and executor are offline demo data; no real provider was called.",
+			"Inferred default: keep the change minimal and preserve existing public behavior unless the objective says otherwise.",
 		},
 		Risks: []string{
 			"Risk: repository details outside the selected context are unknown. Mitigation: inspect the workspace before editing and report mismatches.",

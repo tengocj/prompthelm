@@ -98,8 +98,10 @@ func BuildPrompt(req Request) string {
 	sb.WriteString("- Include a first step that inspects the relevant repository files and existing tests, then concrete ordered implementation steps, focused validation/tests, and a final verification step.\n")
 	sb.WriteString("- Acceptance criteria must be testable and specific. Include risk handling or rollback notes when relevant, and final_report items covering changes made, tests run with observed results, and remaining issues.\n")
 	sb.WriteString("- Preserve the user's intent, constraints, and corrections from the transcript. Mark uncertainty in assumptions instead of guessing repository facts.\n")
-	sb.WriteString("- Ask questions only when the task is genuinely ambiguous or missing a decision that blocks a correct brief; otherwise return a brief. Never ask more than 3 distinct questions.\n")
+	sb.WriteString("- Ask questions only when the task is genuinely ambiguous or missing a decision that blocks a correct brief; otherwise return a brief. Infer reasonable defaults for non-blocking gaps and record them in assumptions. Never ask more than 3 distinct questions.\n")
+	sb.WriteString("- Treat corrections in the transcript or latest request as authoritative: replace superseded lines instead of keeping conflicting requirements, while preserving still-valid prior constraints.\n")
 	sb.WriteString("- If this is a revision request, return kind \"brief\" with the revised brief and preserve prior constraints unless the user changed them.\n")
+	sb.WriteString("- The final_report must cover changes made, tests actually run with observed results, and remaining issues or unresolved risks.\n")
 	policy := strings.TrimSpace(req.GitPolicy)
 	if policy == "" {
 		fmt.Fprintf(&sb, "- Default commit_policy: %q\n", DefaultCommitPolicy)
