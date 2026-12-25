@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/prompthelm/prompthelm/internal/buildinfo"
+	"github.com/prompthelm/prompthelm/internal/event"
 	"github.com/prompthelm/prompthelm/internal/executor"
 	"github.com/prompthelm/prompthelm/internal/git"
 	"github.com/prompthelm/prompthelm/internal/planner"
@@ -270,8 +271,10 @@ func DemoScript(ctx context.Context, w io.Writer) error {
 	for _, line := range strings.Split(strings.TrimRight(b.Render(), "\n"), "\n") {
 		fmt.Fprintf(w, "   %s\n", line)
 	}
-	fmt.Fprintln(w, "5. Approval gate: prompt + destination model + target directory are shown before execution.")
-	fmt.Fprintln(w, "6. Synthetic run activity:")
+	approvalHash := event.Hash(b.Render() + "\nmodel=acme/team/demo-model\npermissions=standard\ngit_policy=off")[:12]
+	fmt.Fprintf(w, "5. Approval gate: prompt + destination model + destination directory + permissions + Git policy are shown before execution.\n   binding hash: %s (synthetic; any material edit or model/agent/setup change re-binds approval)\n", approvalHash)
+	fmt.Fprintln(w, "6. Setup mode (hands-free): opt-in only. When enabled globally, per repository, or with /hands-free for the session, clarification questions are answered with explicitly logged assumptions, the approval gate is entered automatically, and the run starts; the approval hash is still recorded.")
+	fmt.Fprintln(w, "7. Synthetic run activity:")
 	var events []string
 	res := executor.DemoRun(ctx, executor.RunRequest{
 		RunID: "demo-run", Prompt: b.Render(), Workspace: "offline-demo", Model: "acme/team/demo-model",
@@ -285,9 +288,11 @@ func DemoScript(ctx context.Context, w io.Writer) error {
 	for _, line := range events {
 		fmt.Fprintf(w, "   - %s\n", line)
 	}
-	fmt.Fprintf(w, "7. Run result: completed=%v (synthetic); session=%s\n", res.Completed, res.SessionID)
-	fmt.Fprintln(w, "8. Evidence is labelled: test results are reported by the agent; demo commits/files are synthetic, not Git-verified.")
-	fmt.Fprintln(w, "9. Launch the interactive guided demo with: prompthelm demo --interactive")
+	fmt.Fprintf(w, "8. Run result: completed=%v (synthetic); session=%s\n", res.Completed, res.SessionID)
+	fmt.Fprintln(w, "9. Agents and sessions: the observed agent tree separates active agents, background jobs, approval waits, and inactive agents; failures stay visible. Session totals are shown separately from streamed step usage so tokens are never counted twice.")
+	fmt.Fprintln(w, "10. Git commit policy (no real Git mutation in the demo): off (default) observes changed paths and commits only on request; end commits remaining Git-observed changed paths after a completed run; step commits Git-observed paths at each completed step boundary and commits trailing changes at finalization. Pre-existing user changes are never swept into auto-commits.")
+	fmt.Fprintln(w, "11. Evidence is labelled: test results are reported by the agent; Git commits and changed files are Git-verified; the offline demo marks commits/files as synthetic. A persisted run summary separates Completed (observed) from Remaining / unresolved.")
+	fmt.Fprintln(w, "12. Launch the interactive guided demo with: prompthelm demo --interactive")
 	return nil
 }
 

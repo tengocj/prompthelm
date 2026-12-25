@@ -1,0 +1,235 @@
+package app
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/prompthelm/prompthelm/internal/brief"
+	"github.com/prompthelm/prompthelm/internal/event"
+	"github.com/prompthelm/prompthelm/internal/executor"
+	"github.com/prompthelm/prompthelm/internal/git"
+	"github.com/prompthelm/prompthelm/internal/settings"
+	"github.com/prompthelm/prompthelm/internal/state"
+	"github.com/prompthelm/prompthelm/internal/storage"
+)
+
+func policyService(t *testing.T, ws string) *Service {
+	t.Helper()
+	paths := storage.Paths{ConfigDir: filepath.Join(t.TempDir(), "cfg"), DataDir: filepath.Join(t.TempDir(), "data")}
+	svc, err := LoadService(paths, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return svc
+}
+
+func policyRun(svc *Service, ws string, before git.Snapshot, policy string) *state.Run {
+	r := svc.NewRun(time.Now().UTC(), false, "task")
+	r.Workspace = ws
+	r.Brief = &brief.Brief{Title: "Policy work", Objective: "Policy work"}
+	r.BaseHead = before.HeadFull
+	r.Preexisting = before.Paths()
+	r.Status = state.StatusRunning
+	r.GitPolicy = policy
+	r.AutoCommit = policy != settings.GitPolicyOff
+	return r
+}
+
+func TestFinalizeRunGitPoliciesOffEndAndStepTrailing(t *testing.T) {
+	for _, policy := range []string{settings.GitPolicyOff, settings.GitPolicyEnd, settings.GitPolicyStep} {
+		t.Run(policy, func(t *testing.T) {
+			ws := newRepo(t)
+			svc := policyService(t, ws)
+			before := git.Observe(context.Background(), ws)
+			r := policyRun(svc, ws, before, policy)
+			if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("changed during run\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if policy == settings.GitPolicyStep {
+				r.Append(event.Event{Type: event.StepStarted, AgentID: "root", Name: "implement", Status: "started", Data: map[string]any{"index": 1}}, 100)
+				r.Append(event.Event{Type: event.StepCompleted, AgentID: "root", Name: "implement", Status: "completed", Data: map[string]any{"index": 1}}, 100)
+				// No FinalizeStep call: this exercises trailing step work at end.
+			}
+			svc.FinalizeRunFrom(context.Background(), r, executor.RunResult{ExitCode: 0, Completed: true}, before)
+			if r.Status != state.StatusCompleted || r.Summary == nil {
+				t.Fatalf("status=%s summary=%v", r.Status, r.Summary)
+			}
+			status := gitRun(t, ws, "status", "--porcelain")
+			switch policy {
+			case settings.GitPolicyOff:
+				if r.AutoCommitted || len(r.Commits) != 0 {
+					t.Fatalf("off committed: %+v", r.Commits)
+				}
+				if !strings.Contains(status, "a.txt") {
+					t.Fatalf("off policy unexpectedly committed: %q", status)
+				}
+				if len(r.ChangedFiles) == 0 || r.ChangedFiles[0].Committed {
+					t.Fatalf("off changed files: %+v", r.ChangedFiles)
+				}
+				found := false
+				for _, f := range r.Summary.Uncommitted {
+					if f == "a.txt" {
+						found = true
+					}
+				}
+				if !found {
+					t.Fatalf("summary missing uncommitted path: %+v", r.Summary)
+				}
+			case settings.GitPolicyEnd, settings.GitPolicyStep:
+				if !r.AutoCommitted || len(r.Commits) != 1 {
+					t.Fatalf("policy %s commits=%+v auto=%v err=%s", policy, r.Commits, r.AutoCommitted, r.Error)
+				}
+				if r.Commits[0].Trigger != "auto-end" {
+					t.Fatalf("trigger=%q want auto-end", r.Commits[0].Trigger)
+				}
+				if policy == settings.GitPolicyStep && r.Commits[0].Step != 1 {
+					t.Fatalf("trailing step commit step=%d want 1", r.Commits[0].Step)
+				}
+				if strings.Contains(status, "a.txt") {
+					t.Fatalf("policy %s left a.txt dirty: %q", policy, status)
+				}
+				if len(r.ChangedFiles) == 0 || !r.ChangedFiles[0].Committed {
+					t.Fatalf("changed file not marked committed: %+v", r.ChangedFiles)
+				}
+				if len(r.Summary.Uncommitted) != 0 || len(r.Summary.Commits) != 1 {
+					t.Fatalf("summary commit evidence wrong: %+v", r.Summary)
+				}
+			}
+		})
+	}
+}
+
+func TestFinalizeStepCommitsAtBoundariesAndReconcilesExecutorCommits(t *testing.T) {
+	ws := newRepo(t)
+	svc := policyService(t, ws)
+	// Pre-existing user change must never be swept into a step commit.
+	if err := os.WriteFile(filepath.Join(ws, "b.txt"), []byte("user pre-existing\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := git.Observe(context.Background(), ws)
+	r := policyRun(svc, ws, before, settings.GitPolicyStep)
+	base := before
+
+	// Step 1: write a new file, touch the pre-existing file, and complete the
+	// observed boundary.
+	if err := os.WriteFile(filepath.Join(ws, "one.txt"), []byte("step one\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "b.txt"), []byte("user pre-existing\nrun addition\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.Append(event.Event{Type: event.StepStarted, AgentID: "root", Name: "implement", Status: "started", Data: map[string]any{"index": 1}}, 100)
+	r.Append(event.Event{Type: event.StepCompleted, AgentID: "root", Name: "implement", Status: "completed", Data: map[string]any{"index": 1}}, 100)
+	step1 := r.CurrentStep()
+	base = svc.FinalizeStep(context.Background(), r, step1, base)
+	if step1.Commit == "" || len(step1.Commits) != 1 || step1.Commits[0].Trigger != "auto-step" {
+		t.Fatalf("step1 commit evidence: %+v", step1)
+	}
+	if step1.Commits[0].Step != 1 || !strings.Contains(step1.Commits[0].Subject, "step 1") {
+		t.Fatalf("step1 metadata: %+v", step1.Commits[0])
+	}
+	if len(step1.ChangedFiles) == 0 {
+		t.Fatal("step1 changed files missing")
+	}
+	var oneCommitted, bCommitted bool
+	for _, fc := range step1.ChangedFiles {
+		if fc.Path == "one.txt" && fc.Committed {
+			oneCommitted = true
+		}
+		if fc.Path == "b.txt" && fc.Committed {
+			bCommitted = true
+		}
+	}
+	if !oneCommitted || bCommitted {
+		t.Fatalf("step1 committed flags wrong: %+v", step1.ChangedFiles)
+	}
+	status := gitRun(t, ws, "status", "--porcelain")
+	if strings.Contains(status, "one.txt") || !strings.Contains(status, "b.txt") {
+		t.Fatalf("step1 commit status unexpected: %q", status)
+	}
+
+	// Step 2: change the same file again; verify a second distinct boundary commit.
+	if err := os.WriteFile(filepath.Join(ws, "one.txt"), []byte("step two\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.Append(event.Event{Type: event.StepStarted, AgentID: "root", Name: "verify", Status: "started", Data: map[string]any{"index": 2}}, 100)
+	r.Append(event.Event{Type: event.StepCompleted, AgentID: "root", Name: "verify", Status: "completed", Data: map[string]any{"index": 2}}, 100)
+	step2 := r.CurrentStep()
+	base = svc.FinalizeStep(context.Background(), r, step2, base)
+	if step2.Commit == "" || step2.Commit == step1.Commit || len(r.Commits) != 2 {
+		t.Fatalf("step2 commit evidence: step=%+v run=%+v", step2, r.Commits)
+	}
+
+	// Step 3: executor makes its own commit and leaves another path dirty;
+	// PromptHelm reconciles the executor commit and commits only the remainder.
+	if err := os.WriteFile(filepath.Join(ws, "executor.txt"), []byte("executor\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, ws, "add", "executor.txt")
+	gitRun(t, ws, "commit", "-q", "-m", "executor commit")
+	if err := os.WriteFile(filepath.Join(ws, "three.txt"), []byte("step three\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.Append(event.Event{Type: event.StepStarted, AgentID: "root", Name: "review", Status: "started", Data: map[string]any{"index": 3}}, 100)
+	r.Append(event.Event{Type: event.StepCompleted, AgentID: "root", Name: "review", Status: "completed", Data: map[string]any{"index": 3}}, 100)
+	step3 := r.CurrentStep()
+	svc.FinalizeStep(context.Background(), r, step3, base)
+	var sawExecutor, sawStep bool
+	for _, c := range step3.Commits {
+		if c.Trigger == "executor" && strings.Contains(c.Subject, "executor commit") {
+			sawExecutor = true
+		}
+		if c.Trigger == "auto-step" && c.Step == 3 {
+			sawStep = true
+		}
+	}
+	if !sawExecutor || !sawStep {
+		t.Fatalf("step3 did not reconcile reconciliations: %+v", step3.Commits)
+	}
+	if len(r.Commits) != 4 {
+		t.Fatalf("expected executor + 3 step commits, got %+v", r.Commits)
+	}
+	status = gitRun(t, ws, "status", "--porcelain")
+	if strings.Contains(status, "three.txt") || !strings.Contains(status, "b.txt") {
+		t.Fatalf("step3 status unexpected: %q", status)
+	}
+	if !strings.Contains(status, "b.txt") {
+		t.Fatal("pre-existing file was swept")
+	}
+}
+
+func TestFinalizeRunWithExecutorCommitAndRemainingChanges(t *testing.T) {
+	ws := newRepo(t)
+	svc := policyService(t, ws)
+	before := git.Observe(context.Background(), ws)
+	r := policyRun(svc, ws, before, settings.GitPolicyEnd)
+	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("executor commit\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, ws, "add", "a.txt")
+	gitRun(t, ws, "commit", "-q", "-m", "executor change")
+	if err := os.WriteFile(filepath.Join(ws, "left.txt"), []byte("left dirty\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svc.FinalizeRunFrom(context.Background(), r, executor.RunResult{ExitCode: 0, Completed: true}, before)
+	var execCommit, autoCommit bool
+	for _, c := range r.Commits {
+		if c.Trigger == "executor" && strings.Contains(c.Subject, "executor change") {
+			execCommit = true
+		}
+		if c.Trigger == "auto-end" {
+			autoCommit = true
+		}
+	}
+	if !execCommit || !autoCommit {
+		t.Fatalf("expected reconciled executor and auto-end commits: %+v", r.Commits)
+	}
+	status := gitRun(t, ws, "status", "--porcelain")
+	if strings.Contains(status, "left.txt") {
+		t.Fatalf("leftover change not committed: %q", status)
+	}
+}

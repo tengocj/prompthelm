@@ -116,7 +116,10 @@ FLAGS / ENVIRONMENT
 TUI COMMANDS
   /help /home /run /connect /model /settings /agents /runs /diff /stop /resume
   /context /preview /brief /revise /approve /trust /copy /save /clear /demo /palette /quit
+  /hands-free /summary /sessions
   ctrl+k opens the searchable command palette; ctrl+c cancels active planning/execution.
+  Mouse: click selects, double-click opens, wheel scrolls lists and run panes.
+  Git commit policy: off (default), end (after a completed run), step (at observed step boundaries).
 
 No telemetry is sent. Transcripts are opt-in. Docs: README.md and docs/.
 `, buildinfo.Version)
@@ -158,7 +161,7 @@ func runUI(args []string, stdout, stderr io.Writer) int {
 		NoColor:     *noColor,
 		Version:     buildinfo.Version,
 	})
-	prog := tea.NewProgram(m, tea.WithAltScreen())
+	prog := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion())
 	if _, err := prog.Run(); err != nil {
 		fmt.Fprintln(stderr, "✕ terminal error: "+err.Error())
 		return 1
@@ -177,7 +180,7 @@ func runDemo(args []string, stdout, stderr io.Writer) int {
 	if *interactive {
 		ws, _, _ := resolveWorkspace(*dir)
 		m := tui.New(tui.Options{Paths: paths(), Workspace: ws, Demo: true, Version: buildinfo.Version})
-		prog := tea.NewProgram(m, tea.WithAltScreen())
+		prog := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion())
 		if _, err := prog.Run(); err != nil {
 			fmt.Fprintln(stderr, "✕ terminal error: "+err.Error())
 			return 1
@@ -784,6 +787,40 @@ func runRuns(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "usage: %s\n", usageString(r.Usage.InputTokens, r.Usage.OutputTokens, r.Usage.CostUSD))
 		} else {
 			fmt.Fprintln(stdout, "usage: unknown (provider supplied none)")
+		}
+		if r.GitPolicy != "" || r.AutoCommit {
+			fmt.Fprintf(stdout, "git policy: %s (auto-commit %v)\n", orEmpty(r.GitPolicy), r.AutoCommit)
+		}
+		if r.HandsFree {
+			fmt.Fprintln(stdout, "setup mode: hands-free")
+		}
+		if len(r.Steps) > 0 {
+			fmt.Fprintf(stdout, "steps: %d observed\n", len(r.Steps))
+			for _, st := range r.Steps {
+				line := fmt.Sprintf("  step %d %s — %s", st.Index, redact.Truncate(redact.SanitizeLine(st.Label), 80), redact.SanitizeLine(st.Status))
+				if st.Commit != "" {
+					line += " · commit " + redact.SanitizeLine(st.Commit)
+				}
+				if len(st.ChangedFiles) > 0 {
+					line += fmt.Sprintf(" · %d changed path(s)", len(st.ChangedFiles))
+				}
+				fmt.Fprintln(stdout, line)
+			}
+		}
+		if r.Summary != nil {
+			fmt.Fprintf(stdout, "summary: %s\n", redact.SanitizeLine(r.Summary.Headline))
+			for _, l := range r.Summary.Completed {
+				fmt.Fprintf(stdout, "  completed: %s\n", redact.SanitizeLine(l))
+			}
+			for _, l := range r.Summary.Remaining {
+				fmt.Fprintf(stdout, "  remaining: %s\n", redact.SanitizeLine(l))
+			}
+			for _, l := range r.Summary.Commits {
+				fmt.Fprintf(stdout, "  commit: %s\n", redact.SanitizeLine(l))
+			}
+			for _, l := range r.Summary.Uncommitted {
+				fmt.Fprintf(stdout, "  uncommitted: %s\n", redact.SanitizeLine(l))
+			}
 		}
 		return 0
 	default:

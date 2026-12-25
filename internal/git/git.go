@@ -297,6 +297,24 @@ func AutoCommit(ctx context.Context, dir, message string, paths []string) (strin
 	return strings.TrimSpace(head), nil
 }
 
+// StepCommitMessage builds a bounded, data-only commit subject for a commit
+// created at an observed step boundary.
+func StepCommitMessage(subject string, idx int, label string) string {
+	base := strings.TrimPrefix(CommitMessage(subject), "prompthelm: ")
+	detail := strings.TrimSpace(strings.Join(strings.Fields(label), " "))
+	if detail == "" || strings.EqualFold(detail, "step") {
+		detail = fmt.Sprintf("step %d", idx)
+	} else {
+		detail = fmt.Sprintf("step %d: %s", idx, detail)
+	}
+	msg := "prompthelm: " + detail + " — " + base
+	r := []rune(msg)
+	if len(r) > 100 {
+		msg = string(r[:99]) + "…"
+	}
+	return msg
+}
+
 // CommitMessage builds a bounded, data-only commit subject from a brief title
 // or objective.
 func CommitMessage(subject string) string {

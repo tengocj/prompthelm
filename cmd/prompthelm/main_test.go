@@ -11,6 +11,7 @@ import (
 
 	"github.com/prompthelm/prompthelm/internal/app"
 	"github.com/prompthelm/prompthelm/internal/brief"
+	"github.com/prompthelm/prompthelm/internal/settings"
 	"github.com/prompthelm/prompthelm/internal/state"
 	"github.com/prompthelm/prompthelm/internal/storage"
 )
@@ -51,7 +52,7 @@ func TestVersionHelpAndUnknownCommand(t *testing.T) {
 	if code != 0 || !strings.Contains(out, "USAGE") || !strings.Contains(out, "No telemetry") || !strings.Contains(out, "PLANNERS") {
 		t.Fatalf("help code=%d out=%q", code, out)
 	}
-	for _, want := range []string{"/home", "/run", "--no-color", "--screen", "PROMPTHELM_DARK_BACKGROUND"} {
+	for _, want := range []string{"/home", "/run", "--no-color", "--screen", "PROMPTHELM_DARK_BACKGROUND", "/hands-free", "/summary", "/sessions", "git_policy=end or step", "hands_free=true"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("help missing %q", want)
 		}
@@ -92,7 +93,7 @@ func TestDemoNoninteractiveOffline(t *testing.T) {
 	if code != 0 || errOut != "" {
 		t.Fatalf("demo code=%d out=%q err=%q", code, out, errOut)
 	}
-	for _, want := range []string{"offline demo", "Planner asks 2", "Editable execution brief", "Approval gate", "synthetic", "prompthelm demo --interactive"} {
+	for _, want := range []string{"offline demo", "Planner asks 2", "Editable execution brief", "Approval gate", "binding hash", "hands-free", "Agents and sessions", "Git commit policy", "Completed (observed)", "synthetic", "prompthelm demo --interactive"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("demo output missing %q", want)
 		}
@@ -119,6 +120,33 @@ func TestSettingsCLIRoundTripAndProjectTrust(t *testing.T) {
 	code, out, _ = invoke("settings", "get", "auto_commit")
 	if code != 0 || strings.TrimSpace(out) != "true" {
 		t.Fatalf("auto_commit=%q", out)
+	}
+	// Legacy auto_commit=true upgrades to git_policy=end; policy and hands_free
+	// round-trip through the CLI and stay synchronized.
+	code, out, _ = invoke("settings", "get", "git_policy")
+	if code != 0 || strings.TrimSpace(out) != "end" {
+		t.Fatalf("legacy auto_commit did not upgrade git_policy: %q", out)
+	}
+	if code, out, errOut := invoke("settings", "set", "git_policy", "step"); code != 0 || !strings.Contains(out, "saved git_policy = step") || errOut != "" {
+		t.Fatalf("set git_policy code=%d out=%q err=%q", code, out, errOut)
+	}
+	code, out, _ = invoke("settings", "get", "git_policy")
+	if code != 0 || strings.TrimSpace(out) != "step" {
+		t.Fatalf("git_policy=%q", out)
+	}
+	code, out, _ = invoke("settings", "get", "auto_commit")
+	if code != 0 || strings.TrimSpace(out) != "true" {
+		t.Fatalf("auto_commit after step=%q", out)
+	}
+	if code, _, errOut := invoke("settings", "set", "hands_free", "true"); code != 0 || errOut != "" {
+		t.Fatalf("set hands_free code=%d err=%q", code, errOut)
+	}
+	code, out, _ = invoke("settings", "get", "hands_free")
+	if code != 0 || strings.TrimSpace(out) != "true" {
+		t.Fatalf("hands_free=%q", out)
+	}
+	if code, _, errOut := invoke("settings", "set", "git_policy", "sometimes"); code != 1 || !strings.Contains(errOut, "git_policy") {
+		t.Fatalf("invalid git_policy code=%d err=%q", code, errOut)
 	}
 	// Invalid value rejected and existing file preserved.
 	if code, _, errOut := invoke("settings", "set", "permissions", "yolo"); code != 1 || !strings.Contains(errOut, "permissions") {
@@ -150,6 +178,31 @@ func TestSettingsCLIRoundTripAndProjectTrust(t *testing.T) {
 	if code != 0 || strings.TrimSpace(out) != "false" {
 		t.Fatalf("project get auto_commit=%q code=%d", out, code)
 	}
+	if code, out, errOut := invoke("settings", "set", "git_policy", "step", "--project", "--dir", ws); code != 0 || !strings.Contains(out, "repository override") {
+		t.Fatalf("project set git_policy code=%d out=%q err=%q", code, out, errOut)
+	}
+	if _, err := os.Stat(filepath.Join(ws, ".prompthelm", "config.json")); err != nil {
+		t.Fatalf("project file missing: %v", err)
+	}
+	code, out, _ = invoke("settings", "get", "git_policy", "--project", "--dir", ws)
+	if code != 0 || strings.TrimSpace(out) != "step" {
+		t.Fatalf("project get git_policy=%q code=%d", out, code)
+	}
+	code, out, _ = invoke("settings", "get", "auto_commit", "--project", "--dir", ws)
+	if code != 0 || strings.TrimSpace(out) != "true" {
+		t.Fatalf("project auto_commit synced with git_policy=%q code=%d", out, code)
+	}
+	if code, _, errOut := invoke("settings", "set", "hands_free", "true", "--project", "--dir", ws); code != 0 || errOut != "" {
+		t.Fatalf("project set hands_free code=%d err=%q", code, errOut)
+	}
+	code, out, _ = invoke("settings", "get", "hands_free", "--project", "--dir", ws)
+	if code != 0 || strings.TrimSpace(out) != "true" {
+		t.Fatalf("project get hands_free=%q code=%d", out, code)
+	}
+	// Trust output lists the repository's new policy/setup overrides.
+	if code, out, errOut := invoke("settings", "trust", "--dir", ws); code != 0 || !strings.Contains(out, "git_policy = step") || !strings.Contains(out, "hands_free = true") || !strings.Contains(out, "trusted") {
+		t.Fatalf("trust listing code=%d out=%q err=%q", code, out, errOut)
+	}
 	if code, out, _ := invoke("settings", "untrust", "--dir", ws); code != 0 || !strings.Contains(out, "untrusted") {
 		t.Fatalf("untrust code=%d out=%q", code, out)
 	}
@@ -169,6 +222,11 @@ func TestRunsListShowCLI(t *testing.T) {
 	r.ExecutorModel = "openrouter/x/y"
 	r.Brief = &brief.Brief{Title: "CLI run", Objective: "Do CLI things"}
 	r.Prompt = "prompt text"
+	r.GitPolicy = settings.GitPolicyStep
+	r.AutoCommit = true
+	r.HandsFree = true
+	r.Steps = []state.StepBoundary{{Index: 1, Label: "implement", Status: "completed", Commit: "abc1234", ChangedFiles: []state.FileChange{{Path: "a.txt", Status: "M", Verified: true, Committed: true}}}}
+	r.Summary = r.BuildSummary(now)
 	if err := store.SaveRun(r, 1000, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -182,8 +240,10 @@ func TestRunsListShowCLI(t *testing.T) {
 		t.Fatalf("runs json code=%d out=%q", code, out)
 	}
 	code, out, _ = invoke("runs", "show", r.ID)
-	if code != 0 || !strings.Contains(out, "usage: unknown") || !strings.Contains(out, "Do CLI things") {
-		t.Fatalf("runs show code=%d out=%q", code, out)
+	for _, want := range []string{"usage: unknown", "Do CLI things", "git policy: step (auto-commit true)", "setup mode: hands-free", "steps: 1 observed", "step 1 implement — completed · commit abc1234", "summary: Run completed", "completed: step completed: implement"} {
+		if code != 0 || !strings.Contains(out, want) {
+			t.Fatalf("runs show code=%d missing %q out=%q", code, want, out)
+		}
 	}
 	code, out, _ = invoke("runs", "show", r.ID, "--json")
 	if code != 0 || !strings.Contains(out, `"id"`) {

@@ -233,7 +233,7 @@ func TestDoctorAndDemoScriptOffline(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := demo.String()
-	for _, want := range []string{"offline demo", "Planner asks 2", "Editable execution brief", "Approval gate", "synthetic", "prompthelm demo --interactive"} {
+	for _, want := range []string{"offline demo", "Planner asks 2", "Editable execution brief", "Approval gate", "binding hash", "hands-free", "Agents and sessions", "Git commit policy", "Completed (observed)", "prompthelm demo --interactive"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("demo script missing %q", want)
 		}
