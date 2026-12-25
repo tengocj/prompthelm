@@ -29,17 +29,28 @@ maintainer is available. Please allow time for a fix before public disclosure.
   mode in a clean temporary directory populated only with context files you
   selected. The exact payload is viewable before/while planning.
 - **Explicit execution approval.** Execution requires approval of the exact
-  prompt, destination model, agent, and working directory; any change forces
-  reconfirmation. Prompts are passed as one argument (no shell interpolation).
+  prompt, destination model, agent, working directory, permissions, Git commit
+  policy, and setup mode; any material change forces reconfirmation. Approval
+  displays a binding hash of all material inputs, and the exact approved hash is
+  persisted on the run. Hands-free setup remains opt-in: it auto-answers
+  clarifications with explicitly logged assumptions and still records the
+  approval hash. Prompts are passed as one argument (no shell interpolation).
 - **Permissions are never silently widened.** `standard` omits OpenCode's
   `--auto`; noninteractive permission asks are auto-rejected and surfaced with
   a recovery hint. `permissions=auto` is only passed when configured/approved.
 - **Repository settings require trust.** `.prompthelm/config.json` is ignored
   until you trust that repository. Overrides can change model, agent, planner,
-  permissions, concurrency, and auto-commit.
-- **Selective Git mutations.** Auto-commit is off by default. When enabled, only
-  Git-observed changed paths from a completed run are committed; pre-existing
-  changes are preserved and history is never rewritten.
+  permissions, concurrency, Git commit policy, and hands-free setup mode.
+- **Selective Git mutations.** Git commit policy is `off` by default. `end`
+  commits Git-observed changed paths after a completed run; `step` commits
+  observed changed paths at completed step boundaries plus trailing changes at
+  finalization. Only non-pre-existing changed paths are staged; pre-existing
+  user changes are preserved, commit messages are bounded/sanitized, executor
+  commits are reconciled and deduped, and history is never rewritten.
+- **Sessions stay workspace-scoped.** Session discovery/fetch uses the official
+  OpenCode session interface scoped to the run workspace (or an owned local
+  server for the explicit query), is read-only, does not read credential files,
+  and attaches provider-reported totals separately from streamed step usage.
 - **Resume does not replay mutations.** Resuming continues the recorded session
   without redoing completed work; sessions without an ID are labelled as a
   fresh continuation.
@@ -70,3 +81,6 @@ maintainer is available. Please allow time for a fix before public disclosure.
 - OpenCode noninteractive runs cannot answer permission prompts in `standard`
   mode; configure `permissions=auto` only when you accept tool execution without
   prompts.
+- Hands-free setup logs conservative assumptions for clarifying questions; review
+  the brief/assumptions before relying on the run, or use step/end Git policy
+  for review checkpoints.

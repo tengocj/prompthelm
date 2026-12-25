@@ -24,7 +24,8 @@ opt-in.
 - **OpenCode CLI** (`opencode`) for real execution. It is not needed for the
   offline demo.
 - **Git** is optional. When the workspace is a Git repository, changed files
-  and commits are verified locally with Git; auto-commit is off by default.
+  and commits are verified locally with Git. Commit policy is `off` (observe
+  only) by default; `end` and `step` are opt-in.
 
 PromptHelm never asks for API keys or credentials. Login is only launched when
 you explicitly request it.
@@ -71,6 +72,10 @@ You can also launch it with `prompthelm --demo`. In the interactive demo:
 2. The offline planner asks two clarifying questions. Type an answer and press
    `enter`.
 3. Review the editable brief, then press `a` to open approval.
+   Press `h` on the brief or approval screen (or run `/hands-free`) to try
+   opt-in hands-free setup: PromptHelm logs explicit assumptions for the
+   clarification round, auto-enters approval, and runs with the approval hash
+   still recorded.
 4. Press `enter` to approve and run the synthetic executor (it takes about one
    second).
 5. Watch the run activity: the root delegates to concurrent `test-runner` and
@@ -83,12 +88,21 @@ You can also launch it with `prompthelm --demo`. In the interactive demo:
    - `↑` / `↓` select an agent; `enter` opens its drill-down.
    - `f` cycles the timeline filter (`all`, `tools`, `errors`, `text`, `tests`).
    - `/` searches observed events; `x` jumps to the failed agent/event.
+   - `←` / `→` (or `h` / `l`) fold and expand an agent subtree; clicking a row
+     selects it and double-clicking drills in. The mouse wheel scrolls lists and
+     run panes.
+   - `s` (or `/summary`) opens the persisted summary and action menu, which
+     separates **Completed (observed)** from **Remaining / unresolved** and shows
+     Git/usage evidence honestly.
+   - `/sessions` discovers workspace-scoped OpenCode sessions; attaching one
+     records session totals separately from streamed step usage.
    - `d` opens the observed Git diff (`r` opens saved runs, `p` opens the
      approved prompt).
    - `esc` returns to the run or home; `ctrl+c` cancels an active run.
 
 The demo labels its evidence as synthetic: reported tests come from the demo
-executor, and file changes/commits are **not** Git-verified.
+executor, and file changes/commits are **not** Git-verified. Nothing in the
+demo mutates your repository (Git policy `off` is shown but no commit runs).
 
 ## First launch in a real project
 
@@ -150,14 +164,19 @@ Once a planner is selected, the Home composer opens. The normal flow is:
    revise it (`r`), view the diff (`d`), copy it (`c`), save it (`s`), or view
    the exact payload (`p`). `esc` cancels planning and restores the task.
 5. **Approve** with `a`. The approval screen shows the exact prompt, destination
-   model, agent, working directory, permissions, auto-commit policy, planner,
-   and selected context. Press `enter` to run.
+   model, agent, working directory, permissions, Git commit policy, setup mode,
+   planner, selected context, and a short binding hash. Press `enter` to run,
+   or `h` to toggle hands-free setup for this session.
 6. **Watch and inspect the run.** See the
-   [live run and agent inspector](#live-run-and-agent-inspector) below.
+   [live run and agent inspector](#live-run-and-agent-inspector) below. Press
+   `s` (or `/summary`) for the persisted end-of-run summary.
 
-Any change after approval (editing the brief, revising it, changing the model,
-agent, or working directory, changing settings or trust, or changing context)
-invalidates approval and asks you to reconfirm. `esc` backs out of screens
+Any change after approval (editing or revising the brief, changing the model,
+agent, working directory, permissions, Git policy, setup mode, planner, context,
+or trust) invalidates approval and asks you to reconfirm; the binding hash
+changes whenever any material execution input changes. If a remembered hash no
+longer matches the current configuration, approving re-binds it before the run
+starts and persists the exact approved hash on the run. `esc` backs out of screens
 without losing your task. `ctrl+c` cancels active planning or an active run, or
 quits when nothing is running.
 
@@ -324,11 +343,14 @@ tools you configure:
 - **Git:** diffs, changed files, commits, and optional auto-commits are
   computed locally with Git. Auto-commit is off by default.
 
-## Approval, permissions, and auto-commit
+## Approval, permissions, setup mode, and Git commit policies
 
 The approval screen shows the exact prompt that will be sent to OpenCode as one
 argument (never through a shell), the destination model, agent, working
-directory, permissions, auto-commit, planner, and context.
+directory, permissions, auto-commit/Git policy, setup mode, planner, context,
+and a short binding hash. The prompt, destination model, agent, working
+directory, permissions, Git policy, hands-free state, planner, planner model,
+selected context, and concurrency are all part of the approval fingerprint.
 
 ```text
 ◆ PROMPTHELM │ approve                                              offline demo
@@ -340,7 +362,9 @@ Agent (default agent)
 Working directory ~/projects/calculator
 Permissions standard · OpenCode non-interactive auto-rejects permission asks
 Auto-commit off (off by default; commits only changed paths after a completed
-run)
+run · policy off)
+Setup mode off · scope global · approval 9f2c1a4b7d03 (opt-in
+auto-plan/approve/run; hash binds config)
 Planner demo · context 0 file(s)
 Exact prompt sent to OpenCode as one argument (data only, no shell):
 
@@ -354,12 +378,14 @@ Add a safe divide helper to the calculator
 - Keep existing public behavior unless the objective requires a change.
 ↓ more below — pgdown to scroll
 ◆ Brief ready (v1) — review, edit, or approve
-enter approve & run · esc brief · ↑↓/pgup/pgdn scroll · m model · g agent …
+enter approve & run · h hands-free · ↑↓/pgup/pgdn scroll · m model · g agent …
 ```
 
 From approval:
 
 - `enter` (or `a`) approves and runs immediately.
+- `h` toggles hands-free setup for this session (the binding hash re-binds and
+  the visible scope updates).
 - `m` chooses the destination model, `g` chooses the executor agent, and `w`
   edits the working directory. Changing any of them invalidates approval.
 - `p` shows the exact planner payload; `b` or `esc` returns to the brief.
@@ -376,12 +402,61 @@ Permissions:
 - If the installed OpenCode is missing a required flag, PromptHelm fails with
   an actionable error instead of guessing.
 
-Auto-commit:
+### Setup mode (hands-free)
 
-- Off by default. When enabled globally or in a trusted repository, PromptHelm
-  commits only Git-observed changed paths from a completed run, and only when
-  the run did not already create commits. Preexisting uncommitted changes are
-  preserved; history is never rewritten.
+Hands-free setup is opt-in and off by default. It can be configured globally
+(`hands_free`), overridden per trusted repository, or toggled for the current
+session with `/hands-free` (also `h` on the onboarding, brief, or approval
+screens). The UI always shows `Setup mode on/off · scope global|repository|session`.
+
+When hands-free is on, PromptHelm still runs the real flow but removes waiting
+points:
+
+- Clarification questions are answered automatically for up to three rounds
+  with explicit logged assumptions (visible in the transcript and as
+  `hands-free` events in the run journal). If the planner still has questions
+  after three rounds, the normal question screen appears.
+- The brief is opened automatically in approval; pressing `enter` or letting
+  hands-free continue starts the run once approval is bound.
+- The approval hash is still computed and persisted on the run with
+  `HandsFree: true`, so provenance is never lost.
+
+### Git commit policies
+
+Git verification observes commits since the pre-run base and working-tree
+changes against the pre-run snapshot. Pre-existing user changes (dirty before
+the run) are always preserved and never swept into an automatic commit; they
+remain visible as changed-path evidence for review.
+
+- `off` (default): no automatic commits. Changed paths are observed and shown
+  as uncommitted evidence.
+- `end`: after a run completes, PromptHelm commits Git-observed paths that
+  changed during the run and were not pre-existing (or left uncommitted by an
+  executor commit). Executor-created commits are reconciled/deduped, not
+  duplicated. The legacy `auto_commit=true` boolean upgrades to `end`.
+- `step`: at each observed completed step boundary, PromptHelm commits the
+  Git-observed paths that changed since the previous boundary (again excluding
+  pre-existing dirty paths). At finalization, any remaining changed paths are
+  committed as trailing work. Each commit records its trigger (`auto-step` or
+  `auto-end`), step index, and subject; step evidence is stored with the step
+  boundary. Executor commits made during the step are reconciled alongside the
+  step commit and never duplicated.
+
+Commit messages are bounded and derived from the brief title/objective or task
+(`prompthelm: ...` / `prompthelm: step N: label — subject`). History is never
+rewritten: only explicit path staging/commit is used.
+
+Set the policy globally or per trusted repository:
+
+```sh
+prompthelm settings set git_policy step
+prompthelm settings set git_policy end --project --dir .
+prompthelm settings set hands_free true --project --dir .
+```
+
+`auto_commit` remains supported and stays synchronized with `git_policy`
+(`off` means false; `end`/`step` mean true). The TUI settings screen shows both
+`auto_commit` (legacy boolean) and `git_policy` (cycle: `off`, `end`, `step`).
 
 ## Live run and agent inspector
 
@@ -389,7 +464,9 @@ The run view shows observed activity only; it never invents progress or hidden
 reasoning. The compact header shows the run ID, status, phase, elapsed time,
 last update, distinct agent counts (`live`, `waiting`, `done`, `failed`,
 `inactive`), approval waits, source, workspace, model, permissions, and
-auto-commit.
+auto-commit/commit policy. Evidence lines separate streamed step usage from
+scoped session totals, list reported tests and Git-verified commits/changes, and
+summarize Completed versus Remaining observations.
 
 The frames in this section are real offline-demo terminal renders (synthetic
 data), abbreviated to 80 columns where the terminal is wider, with the
@@ -521,6 +598,21 @@ Evidence labels:
 - **No synthetic reasoning/progress** — PromptHelm does not invent completion
   or hidden reasoning. Provider text is sanitized and truncated to fit the
   frame.
+- **Usage vs session evidence** — streamed OpenCode `step_finish` usage is
+  shown as `Usage:`; `/sessions` (or `prompthelm` session discovery via the
+  workspace-scoped OpenCode session list/export) can attach provider-supplied
+  session totals shown as `Session (scoped): ... · separate from streamed
+  usage`. The two are never summed together, so tokens are not double counted.
+- **Agent folding and mouse** — `←` / `→` (or `h` / `l`) fold/expand agent
+  subtrees; clicking selects, double-clicking opens/chooses, clicking a star in
+  the model picker toggles a favorite, and the wheel scrolls lists and run
+  panes. Mouse reporting is enabled in the TUI.
+- **End-of-run summary** — `s` in the run view or `/summary` opens the persisted
+  summary: headline status, Completed (observed), Remaining / unresolved,
+  Git evidence (verified commits and uncommitted paths, or none observed),
+  Evidence notes, and actions (`enter` view run, `d` diff, `r` runs, `n` new
+  task, `c` copy). The summary is also saved in the run journal and shown by
+  `prompthelm runs show ID`.
 
 While a run is active, `esc` detaches to Home without stopping it (Home shows
 an active-run notice and `/run returns`). `/run` brings you back to it, while
@@ -555,6 +647,9 @@ or still holds the untouched demo prefill; otherwise it types into the composer.
 | `↑`, `↓`, `j`, `k` | Select a planner |
 | `home`, `end` | First/last planner |
 | `enter` | Use selected planner and continue |
+| `m` | Choose the destination model |
+| `s` | Open settings |
+| `h` | Toggle hands-free setup for this session |
 | `l` | Run the official interactive login for the selected planner |
 | `r` | Probe / re-probe planners and OpenCode |
 | `t` | Review repository trust (when untrusted repo settings exist) |
@@ -568,10 +663,10 @@ or still holds the untouched demo prefill; otherwise it types into the composer.
 |---|---|
 | Clarifying questions | `enter` send answer · `ctrl+j` / `alt+enter` newline · `esc` cancel (restores task) · `ctrl+c` cancel |
 | Planning in progress | `esc` or `ctrl+c` cancel planning and restore task to composer |
-| Brief review | `↑↓` / `j` / `k`, `home` / `end`, `pgup` / `pgdown` select field · `e` or `enter` edit · `a` approve · `r` revise · `d` diff · `c` copy · `s` save · `p` payload · `esc` cancel |
+| Brief review | `↑↓` / `j` / `k`, `home` / `end`, `pgup` / `pgdown` select field · `e` or `enter` edit · `a` approve · `h` toggle hands-free · `r` revise · `d` diff · `c` copy · `s` save · `p` payload · `esc` cancel |
 | Brief field editor | `enter` save · `ctrl+j` / `alt+enter` newline · `esc` cancel |
 | Revise brief | `enter` request revision · `ctrl+j` / `alt+enter` newline · `esc` back |
-| Approval | `enter` or `a` approve & run · `↑↓` / `j` / `k`, `pgup` / `pgdown`, `space` scroll · `m` model · `g` agent · `w` working directory · `b` or `esc` brief · `p` payload |
+| Approval | `enter` or `a` approve & run · `h` toggle hands-free · `↑↓` / `j` / `k`, `pgup` / `pgdown`, `space` scroll · `m` model · `g` agent · `w` working directory · `b` or `esc` brief · `p` payload |
 | Working directory editor | `enter` confirm · `esc` cancel |
 | Diff or payload preview | `↑↓` / `j` / `k` scroll · `pgup` / `pgdown` / `space` page · `g` top · `G` bottom · `esc` / `q` / `enter` back |
 
@@ -587,7 +682,9 @@ or still holds the untouched demo prefill; otherwise it types into the composer.
 
 | Screen | Keys |
 |---|---|
-| Run activity | `tab` / `shift+tab` / `a` switch focus (Agents ↔ timeline) · `↑↓` / `j` / `k` select agent or scroll · `pgup` / `pgdown` / `space` page · `home` / `end` top/end of the focused pane · `enter` open agent drill-down · `f` cycle filter (`all`, `tools`, `errors`, `text`, `tests`) · `/` search observed events · `x` jump to failure · `d` Git diff · `r` saved runs · `p` payload · `esc` detach/back · `ctrl+c` cancel active run |
+| Run activity | `tab` / `shift+tab` / `a` switch focus (Agents ↔ timeline) · `↑↓` / `j` / `k` select agent or scroll · `pgup` / `pgdown` / `space` page · `home` / `end` top/end of the focused pane · `enter` open agent drill-down · `←` / `→` or `h` / `l` fold/expand agent subtree · `f` cycle filter (`all`, `tools`, `errors`, `text`, `tests`) · `/` search observed events · `x` jump to failure · `s` summary · `d` Git diff · `r` saved runs · `p` payload · `esc` detach/back · `ctrl+c` cancel active run |
+| Summary | `enter` or `v` view run · `d` Git diff · `r` saved runs · `n` new task · `c` copy summary · `esc` back |
+| Sessions (`/sessions`) | `↑↓` / `j` / `k`, `home` / `end` select · `enter` attach session evidence to the current run · `r` refresh discovery · `esc` back |
 | Agent drill-down | `↑↓` / `j` / `k`, `home` / `end` select agent · `f` cycle filter · `/` search agent events · `x` jump to failure · `pgup` / `pgdown` / `space` scroll · `esc` or `q` back to run |
 | Run search | Type query · `enter` apply · `ctrl+u` clear · `ctrl+w` delete previous word · `esc` cancel |
 | Saved runs browser | `↑↓` / `j` / `k`, `home` / `end`, `pgup` / `pgdown` move · `enter` view run · `r` prepare resume/retry · `d` Git diff · `R` refresh · `esc` back |
@@ -623,6 +720,9 @@ Type these at the Home composer (or find them in the `ctrl+k` palette).
 | `/runs` | Browse saved runs and resume safely |
 | `/diff` | Show the observed Git working-tree diff |
 | `/settings` | Edit settings (global or repository scope) |
+| `/hands-free` | Toggle hands-free setup mode for this session (shows global/repository/session scope) |
+| `/summary` | Open the end-of-run summary, evidence, and action menu |
+| `/sessions` | Discover workspace-scoped OpenCode sessions and attach session usage evidence |
 | `/trust` | Trust or untrust this repository's settings |
 | `/stop` | Cancel the active planning or execution |
 | `/resume` | Open saved runs to resume/retry a session |
@@ -645,9 +745,14 @@ prompthelm settings get permissions
 prompthelm settings set permissions auto
 prompthelm settings set executor_model "openrouter/anthropic/claude-sonnet-4#high"
 prompthelm settings get executor_model
+prompthelm settings set git_policy step
+prompthelm settings get git_policy
+prompthelm settings set hands_free true
 prompthelm settings trust --dir .
 prompthelm settings set executor_agent "build" --project --dir .
+prompthelm settings set git_policy end --project --dir .
 prompthelm settings get executor_agent --project --dir .
+prompthelm settings get git_policy --project --dir .
 prompthelm settings untrust --dir .
 ```
 
@@ -674,7 +779,9 @@ Global settings and defaults:
 | `executor_agent` | `""` | OpenCode agent name; empty uses its default primary agent |
 | `permissions` | `standard` | `standard` omits `--auto`; `auto` passes `--auto` when advertised |
 | `workspace` | `""` (launch cwd) | Default workspace directory |
-| `auto_commit` | `false` | Commit only Git-observed changed paths from completed runs |
+| `auto_commit` | `false` | Legacy boolean kept synchronized with `git_policy` (`false` when policy is `off`) |
+| `git_policy` | `off` | `off` observe only · `end` commit changed paths after a completed run · `step` commit at completed step boundaries plus trailing work |
+| `hands_free` | `false` | Opt-in setup mode: auto-plan, log assumptions for clarifications, auto-approve, run |
 | `concurrency` | `0` (OpenCode default, range 0..16) | Maximum concurrent OpenCode work |
 | `log_level` | `info` | `debug`, `info`, `warn`, or `error` |
 | `theme` | `harbor` | `harbor`, `contrast`, or `mono` (no color) |
@@ -698,7 +805,7 @@ you trust the repository**:
   requested overrides) and then
   `prompthelm settings set KEY VALUE --project --dir DIR`.
 - Overridable keys: `planner`, `executor_model`, `executor_agent`,
-  `permissions`, `auto_commit`, `concurrency`.
+  `permissions`, `auto_commit`, `git_policy`, `hands_free`, `concurrency`.
 - Untrusted repository settings are never applied; `prompthelm settings trust`
   also re-reads and validates the file before recording trust. `untrust` removes
   trust, and deleting `.prompthelm/config.json` removes the overrides.
@@ -755,6 +862,12 @@ prompthelm runs list --json
 prompthelm runs show RUN_ID
 prompthelm runs show RUN_ID --json
 ```
+
+`runs show` prints the persisted Git policy, setup mode, observed steps with
+their commits and changed-path counts, and summary lines (headline, completed,
+remaining, commits, uncommitted paths) in addition to the brief, event count,
+and usage. `--json` includes the full schema (`steps`, `summary`, `approval_hash`,
+`git_policy`, `hands_free`, `session_usage`, etc.).
 
 ## Noninteractive CLI reference
 
@@ -853,7 +966,11 @@ working; install the missing CLI and follow its setup hint.
   and each file at most 128 KiB.
 - **Auto-commit did not include a pre-existing dirty file:** by design only
   changed paths from the completed run are committed; pre-existing changes are
-  preserved for your review.
+  preserved for your review. Check `git_policy` is `end` or `step`; the legacy
+  `auto_commit` value stays synchronized with the policy.
+- **Want no approval wait for a small task:** press `h` on brief/approval or run
+  `/hands-free` (or set `hands_free=true`). Assumptions are logged; the approval
+  hash and `HandsFree` flag are still recorded on the run.
 
 ### Verify your installation
 

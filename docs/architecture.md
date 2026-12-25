@@ -12,15 +12,15 @@ approval, and reports only observed evidence from OpenCode and Git.
 | `internal/app` | `Service` (paths/settings/run persistence/finalization), context isolation, doctor report, offline demo script, resume prompt helpers |
 | `internal/brief` | Structured brief model, planner JSON reply parsing, rendering, editing, diff, validation |
 | `internal/event` | Event types, usage merge helpers, dedup keys, hash |
-| `internal/state` | Bounded persisted `Run` model: agents, events, tests, commits, changed files, usage |
+| `internal/state` | Bounded persisted `Run` model: agents, events, steps, commits, changed files, usage, approval hash, setup mode, persisted end-of-run summary |
 | `internal/planner` | Planner adapter interface and Codex CLI, Claude Code, offline demo adapters; prompt builder and capability probes |
-| `internal/executor` | OpenCode adapter (`opencode run --format json`), JSONL normalization, runtime model/agent discovery, demo executor |
+| `internal/executor` | OpenCode adapter (`opencode run --format json`), JSONL normalization, runtime model/agent discovery, workspace-scoped session discovery/fetch, demo executor |
 | `internal/proc` | Arg-array subprocess runner with process-group cancellation, line splitting, bounded output |
 | `internal/git` | Git observation snapshots, changed-file detection, commits since base, working diff, selective auto-commit |
 | `internal/storage` | Path resolution, atomic restrictive file writes, run journal load/save/list, retention pruning, transcript storage |
 | `internal/settings` | Validated global settings, project overrides, trust list, favorites, key bindings, atomic saves |
 | `internal/redact` | Control-sequence sanitization, ANSI stripping/width helpers, secret redaction, bounded truncation |
-| `internal/tui` | Bubble Tea model, onboarding, home, planning, brief, context, preview, approval, run, settings, and runs views, composer, theme, and activity rendering |
+| `internal/tui` | Bubble Tea model, onboarding, home, planning, brief, context, preview, approval, run, settings, runs, summary, and sessions views, composer, theme, mouse/click zones, and activity rendering |
 
 ## Lifecycle
 
@@ -31,30 +31,45 @@ approval, and reports only observed evidence from OpenCode and Git.
    copied into a clean temporary planner directory (only selected paths at
    relative paths; bounded by count/bytes). The chosen planner runs read-only
    and returns a structured JSON reply (questions or brief). The exact planner
-   payload is viewable from `/preview`.
+   payload is viewable from `/preview`. In opt-in hands-free setup mode,
+   clarification rounds are auto-answered (up to three) with explicitly logged
+   assumptions recorded as events; the flow then moves to approval
+   automatically.
 3. **Brief review** — the brief is editable (title, objective, scope,
    out-of-scope, constraints, ordered steps, acceptance criteria, tests, commit
    policy, assumptions) with revision via planner, diff, copy, save, and cancel.
    Generated text is always treated as data.
 4. **Approval** — approval shows the exact final prompt, destination model,
-   agent, working directory, permissions, auto-commit, planner/context. Any
-   change (brief edit, revision, model, agent, working dir, settings, trust,
-   planner, context) marks approval dirty and requires reconfirmation.
+   agent, working directory, permissions, Git policy, setup mode, planner and
+   context, plus a binding hash over all material inputs (including planner
+   model and concurrency). Any change (brief edit, revision, model, agent,
+   working dir, settings, trust, planner, context, setup mode) marks approval
+   dirty and requires reconfirmation. The approved hash, `GitPolicy`, and
+   `HandsFree` flag persist on the run.
 5. **Execution** — OpenCode runs with an argument array. `standard` permissions
    omit `--auto`; `auto` passes `--auto` only when configured. Stdout JSONL is
    normalized into run events; stderr permission auto-rejections become events
-   with recovery hints. Cancellation signals the process group.
+   with recovery hints. Cancellation signals the process group. Observed
+   `step_start`/`step_finish` boundaries maintain `Run.Steps`; step usage merges
+   into run usage while scoped session totals are attached separately.
 6. **Finalization** — for real runs, Git is observed against the pre-run
    snapshot: commits since base and working-tree changes are recorded as
-   Git-verified. If auto-commit is enabled and the run completed with changes
-   and no new commits, only the changed paths are staged/committed. Pre-existing
-   changes are preserved. Reported tests/usage are kept distinct from verified
-   evidence.
-7. **Persistence & resume** — bounded run journals are written atomically with
+   Git-verified. With Git policy `off` only observation happens; `end` commits
+   remaining non-pre-existing changed paths after a completed run; `step`
+   commits at each observed completed step boundary and commits trailing changes
+   at finalization. Executor commits are reconciled/deduped with trigger tags
+   (`executor`, `auto-step`, `auto-end`), pre-existing dirty paths are never
+   swept in, and committed paths keep their evidence with `Committed` set.
+   `Run.Summary` is built from observed facts (Completed vs Remaining, tests,
+   Git commits/uncommitted paths, usage) and persisted. Reported tests/usage are
+   kept distinct from verified evidence.
+7. **Persistence & review** — bounded run journals are written atomically with
    retention pruning. TUI heartbeats periodically persist observed progress so
-   an interrupted run keeps its timeline. `/runs` can view activity or prepare a
-   resume approval; resume continues the OpenCode session without replaying
-   completed mutations.
+   an interrupted run keeps its timeline. `s`/`/summary` shows the persisted
+   summary and action menu; `/sessions` discovers workspace-scoped OpenCode
+   sessions and can attach provider totals separately from streamed usage.
+   `/runs` can view activity or prepare a resume approval; resume continues the
+   OpenCode session without replaying completed mutations.
 
 ## Event model and evidence
 
@@ -92,6 +107,10 @@ approval, and reports only observed evidence from OpenCode and Git.
   (`✓ ◆ ▲ ✕ ○ ★`).
 - 80x24 stays legible with a stacked activity view; ≥100 columns switches to a
   split pane (agents/evidence left, selected agent detail/timeline right).
+- Mouse support (click select, double-click open/choose, star favorite, wheel
+  scroll) is enabled via Bubble Tea cell-motion reporting; click zones are
+  computed from rendered row positions. Agent subtrees fold with `←`/`→` or
+  `h`/`l` and click toggles.
 - Terminal escapes in provider text are sanitized; frame helpers clip/pad by
   display width; terminal restore is covered by PTY tests.
 
@@ -101,5 +120,8 @@ approval, and reports only observed evidence from OpenCode and Git.
 generates a brief, and supports revision instructions. When the planner is
 `demo` and no real model is selected (or `--demo` is used), execution is the
 synthetic `DemoRun`, which emits labelled synthetic events (child agent,
-background job, test result, file change, usage) and never touches the network,
-CLIs, or Git.
+background job, test result, file change, step boundaries, usage) and never
+touches the network, CLIs, or Git. The noninteractive `prompthelm demo`
+walkthrough also covers hands-free setup, approval binding, agent/session
+separation, Git policies, and persisted summary evidence without mutating a
+repository.
