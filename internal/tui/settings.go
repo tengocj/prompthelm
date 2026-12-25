@@ -24,7 +24,6 @@ func globalSettingDefs() []settingDef {
 		{Key: "theme", Label: "Theme", Kind: "cycle", Cycle: ThemeNames(), Hint: "harbor, contrast, or mono (mono uses no color)."},
 		{Key: "compact", Label: "Compact layout", Kind: "bool", Hint: "Reduce spacing in dense views."},
 		{Key: "transcripts", Label: "Transcripts", Kind: "bool", Hint: "Opt-in redacted local transcript persistence (off by default)."},
-		{Key: "redact", Label: "Redact secrets", Kind: "bool", Hint: "Redact common secret shapes in stored/displayed provider text."},
 		{Key: "telemetry", Label: "Telemetry", Kind: "bool", Hint: "Reserved flag; PromptHelm sends no telemetry (off by default)."},
 		{Key: "key_palette", Label: "Palette key", Kind: "text", Hint: "Binding for the command palette, e.g. ctrl+k or alt+p."},
 		{Key: "key_help", Label: "Help key", Kind: "text", Hint: "Binding for help, e.g. ? or ctrl+h. Must differ from palette key."},
@@ -98,8 +97,6 @@ func (m *Model) globalSettingValue(key string) (raw string, display string) {
 		return strconv.FormatBool(g.Display.Compact), onOff(g.Display.Compact)
 	case "transcripts":
 		return strconv.FormatBool(g.Privacy.Transcripts), onOff(g.Privacy.Transcripts)
-	case "redact":
-		return strconv.FormatBool(g.Privacy.Redact), onOff(g.Privacy.Redact)
 	case "telemetry":
 		return strconv.FormatBool(g.Privacy.Telemetry), onOff(g.Privacy.Telemetry) + " (reserved)"
 	case "key_palette":
@@ -181,8 +178,15 @@ func (m *Model) updateSettings(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	defs := m.settingDefs()
 	switch msg.String() {
 	case "esc", "q":
-		m.mode = ModeHome
-		m.composer.Focus(true)
+		ret := m.settingsReturn
+		if ret == "" || ret == ModeSettings {
+			ret = ModeHome
+		}
+		m.settingsReturn = ModeHome
+		m.mode = ret
+		if ret == ModeHome {
+			m.composer.Focus(true)
+		}
 	case "p":
 		if m.setScope == "repo" {
 			m.setScope = "global"
@@ -379,12 +383,6 @@ func (m *Model) applyGlobalSetting(key, value string) error {
 			return fmt.Errorf("transcripts must be true or false")
 		}
 		cand.Privacy.Transcripts = b
-	case "redact":
-		b, err := strconv.ParseBool(value)
-		if err != nil {
-			return fmt.Errorf("redact must be true or false")
-		}
-		cand.Privacy.Redact = b
 	case "telemetry":
 		b, err := strconv.ParseBool(value)
 		if err != nil {
@@ -552,8 +550,6 @@ func (m *Model) syncActiveFromSettings(key string) {
 	}
 	if key != "theme" && m.brief != nil {
 		m.invalidateApproval("settings changed (" + key + ")")
-	} else if key == "theme" && m.brief != nil {
-		m.invalidateApproval("settings changed (theme)")
 	}
 }
 

@@ -31,6 +31,11 @@ func strWidth(s string) int {
 	return ansi.StringWidth(s)
 }
 
+// stripANSI removes escape sequences for width-aware wrapping of styled text.
+func stripANSI(s string) string {
+	return ansi.Strip(s)
+}
+
 // clipANSI truncates a single line to at most w terminal cells while
 // preserving ANSI escape sequences. It appends a reset when any escape was
 // emitted before the cut.

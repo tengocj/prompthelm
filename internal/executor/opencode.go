@@ -334,17 +334,26 @@ func BuildRunArgs(req RunRequest, flags map[string]bool) ([]string, error) {
 		if !has("--model", "-m") {
 			return nil, errors.New("installed opencode does not advertise --model")
 		}
+		if strings.HasPrefix(req.Model, "-") {
+			return nil, fmt.Errorf("model ID %q must not start with '-'", req.Model)
+		}
 		args = append(args, "--model", req.Model)
 	}
 	if req.Agent != "" {
 		if !has("--agent") {
 			return nil, errors.New("installed opencode does not advertise --agent")
 		}
+		if strings.HasPrefix(req.Agent, "-") {
+			return nil, fmt.Errorf("agent name %q must not start with '-'", req.Agent)
+		}
 		args = append(args, "--agent", req.Agent)
 	}
 	if req.SessionID != "" {
 		if !has("--session", "-s") {
 			return nil, errors.New("installed opencode does not advertise --session; cannot resume this session")
+		}
+		if strings.HasPrefix(req.SessionID, "-") {
+			return nil, fmt.Errorf("session ID %q must not start with '-'", req.SessionID)
 		}
 		args = append(args, "--session", req.SessionID)
 	}
@@ -358,8 +367,9 @@ func BuildRunArgs(req RunRequest, flags map[string]bool) ([]string, error) {
 		return nil, errors.New("approved prompt is empty")
 	}
 	// OpenCode run accepts the message as positional argument(s). Pass the
-	// entire prompt as exactly one argument; no shell interpretation occurs.
-	args = append(args, req.Prompt)
+	// entire prompt as exactly one argument behind "--" so a prompt beginning
+	// with a dash cannot be parsed as an option; no shell interpretation occurs.
+	args = append(args, "--", req.Prompt)
 	return args, nil
 }
 
@@ -376,6 +386,9 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) RunResult {
 		if err != nil {
 			res.ExitCode = -1
 			res.Error = "opencode not found on PATH"
+			// Preserve a supplied session ID so a resume can retry the same
+			// session once the CLI is available again.
+			res.SessionID = req.SessionID
 			return res
 		}
 		path = p
@@ -388,6 +401,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) RunResult {
 	if err != nil {
 		res.ExitCode = -1
 		res.Error = err.Error()
+		res.SessionID = req.SessionID
 		return res
 	}
 	rootID := "executor"
@@ -589,7 +603,7 @@ func (s *runStreamState) handleLine(raw string) {
 	}
 	s.linesParsed++
 	if env.SessionID != "" && s.res.SessionID == "" {
-		s.res.SessionID = env.SessionID
+		s.res.SessionID = redact.SanitizeLine(env.SessionID)
 	}
 	ts := s.now(env.Timestamp)
 	switch env.Type {
@@ -604,7 +618,7 @@ func (s *runStreamState) handleLine(raw string) {
 			id = "step-" + strconv.Itoa(s.stepCount)
 		}
 		if s.res.SessionID == "" && part != nil && part.SessionID != "" {
-			s.res.SessionID = part.SessionID
+			s.res.SessionID = redact.SanitizeLine(part.SessionID)
 		}
 		s.emitNormalized(event.Event{
 			ID:       "oc:step_start:" + id,

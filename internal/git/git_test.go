@@ -167,3 +167,108 @@ func TestChangedSinceDetectsPreExistingContentChange(t *testing.T) {
 		t.Fatalf("unchanged snapshot reported changes: %+v", got)
 	}
 }
+
+func TestObserveSpecialPathsAndAutoCommitUsesLiteralPathspecs(t *testing.T) {
+	dir := initRepo(t)
+	ctx := context.Background()
+	// Pre-existing unrelated modification must stay out of the commit even when
+	// a run-created filename begins with Git pathspec magic.
+	if err := os.WriteFile(filepath.Join(dir, "b.txt"), []byte("pre-existing\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := Observe(ctx, dir)
+	special := []string{":(glob)**", "new\nline.txt", `quote "name".txt`}
+	for _, name := range special {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(name+"\n"), 0o600); err != nil {
+			t.Fatalf("write %q: %v", name, err)
+		}
+	}
+	after := Observe(ctx, dir)
+	changed := ChangedSince(before, after)
+	got := map[string]bool{}
+	var paths []string
+	for _, c := range changed {
+		if c.Status != "cleaned" {
+			got[c.Path] = true
+			paths = append(paths, c.Path)
+		}
+	}
+	for _, name := range special {
+		if !got[name] {
+			t.Fatalf("Observe/ChangedSince missing %q: %+v", name, changed)
+		}
+	}
+	if len(paths) != len(special) {
+		t.Fatalf("changed paths = %q, want only %q", paths, special)
+	}
+	if _, err := AutoCommit(ctx, dir, "literal paths", paths); err != nil {
+		t.Fatalf("AutoCommit: %v", err)
+	}
+	committed := gitCmd(t, dir, "show", "--format=", "--name-only", "-z", "HEAD")
+	for _, name := range special {
+		if !strings.Contains(committed, name) {
+			t.Fatalf("commit missing %q in %q", name, committed)
+		}
+	}
+	if strings.Contains(committed, "b.txt") {
+		t.Fatalf("pre-existing b.txt was swept into commit: %q", committed)
+	}
+	if status := gitCmd(t, dir, "status", "--porcelain"); !strings.Contains(status, "b.txt") {
+		t.Fatalf("pre-existing change lost: %q", status)
+	}
+}
+
+func TestObserveAndAutoCommitIgnoreRepoGitConfigCommands(t *testing.T) {
+	dir := initRepo(t)
+	ctx := context.Background()
+	markerDir := t.TempDir()
+	fsMarker := filepath.Join(markerDir, "fsmonitor-ran")
+	script := filepath.Join(t.TempDir(), "fsmonitor.sh")
+	body := "#!/bin/sh\nprintf ran >> \"" + fsMarker + "\"\nexit 0\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, dir, "config", "core.fsmonitor", script)
+
+	if snap := Observe(ctx, dir); !snap.IsRepo || snap.Err != "" {
+		t.Fatalf("Observe failed: %+v", snap)
+	}
+	if _, err := os.Stat(fsMarker); err == nil {
+		t.Fatalf("Observe executed repository core.fsmonitor script")
+	}
+
+	hooksDir := t.TempDir()
+	hookMarker := filepath.Join(markerDir, "hook-ran")
+	hook := "#!/bin/sh\nprintf ran >> \"" + hookMarker + "\"\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(hooksDir, "pre-commit"), []byte(hook), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, dir, "config", "core.hooksPath", hooksDir)
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("run change\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AutoCommit(ctx, dir, "safe commit", []string{"a.txt"}); err != nil {
+		t.Fatalf("AutoCommit: %v", err)
+	}
+	if _, err := os.Stat(hookMarker); err == nil {
+		t.Fatalf("AutoCommit executed repository hook")
+	}
+}
+
+func TestObserveIgnoresInjectedGitEnvironment(t *testing.T) {
+	dir := initRepo(t)
+	other := initRepo(t)
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("changed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(other, "other.txt"), []byte("other\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, other, "add", "other.txt")
+	t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
+	t.Setenv("GIT_WORK_TREE", other)
+	snap := Observe(context.Background(), dir)
+	if !snap.IsRepo || len(snap.Files) != 1 || snap.Files[0].Path != "a.txt" {
+		t.Fatalf("Observe followed injected GIT_DIR/GIT_WORK_TREE: %+v", snap)
+	}
+}

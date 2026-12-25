@@ -124,7 +124,7 @@ func pump(m *Model, cmd tea.Cmd) {
 	for round := 0; round < 120 && len(queue) > 0; round++ {
 		var next []tea.Cmd
 		for _, c := range queue {
-			for _, msg := range execCmdTree(c, 1200*time.Millisecond) {
+			for _, msg := range execCmdTree(c, 5000*time.Millisecond) {
 				switch msg.(type) {
 				case tickMsg, clearStatusMsg:
 					continue

@@ -70,8 +70,17 @@ func (s Snapshot) Paths() []string {
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, "git", append([]string{"-C", dir}, args...)...)
-	cmd.Env = append(baseEnv(), "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C", "GIT_TERMINAL_PROMPT=0")
+	// Disable repository-controlled fsmonitor and hooks so observing or
+	// auto-committing in an untrusted checkout cannot execute local scripts.
+	// Callers must still opt into hooks explicitly if that is ever wanted.
+	gitArgs := append([]string{
+		"-C", dir,
+		"-c", "core.fsmonitor=false",
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "commit.gpgsign=false",
+	}, args...)
+	cmd := exec.CommandContext(cctx, "git", gitArgs...)
+	cmd.Env = append(baseEnv(), "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "GIT_LITERAL_PATHSPECS=1")
 	var out, errb bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errb
@@ -87,9 +96,29 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 }
 
 func baseEnv() []string {
-	// Keep the user's environment so git config, signing, and PATH work, but
-	// never invoke a shell or prompt interactively.
-	return environ()
+	// Keep the user's environment so user git config and PATH work, but drop
+	// repository/config injection variables that can redirect observation to a
+	// different repository or inject untrusted config.
+	var out []string
+	for _, kv := range environ() {
+		name := kv
+		if i := strings.IndexByte(name, '='); i >= 0 {
+			name = name[:i]
+		}
+		switch name {
+		case "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+			"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+			"GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0",
+			"GIT_CONFIG_VALUE_0", "GIT_PREFIX", "GIT_NAMESPACE",
+			"GIT_CEILING_DIRECTORIES":
+			continue
+		}
+		if strings.HasPrefix(name, "GIT_CONFIG_KEY_") || strings.HasPrefix(name, "GIT_CONFIG_VALUE_") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
 }
 
 // Observe observes branch, HEAD, and working tree status.
@@ -119,21 +148,25 @@ func Observe(ctx context.Context, dir string) Snapshot {
 	if headFull, err := runGit(ctx, dir, "rev-parse", "HEAD"); err == nil {
 		s.HeadFull = strings.TrimSpace(headFull)
 	}
-	status, err := runGit(ctx, dir, "status", "--porcelain=v1", "--untracked-files=all")
+	// -z keeps paths verbatim (no C-style quoting or rename arrows), including
+	// names with spaces, quotes, tabs, or newlines. Rename/copy records are
+	// followed by the original path, which is skipped here.
+	status, err := runGit(ctx, dir, "status", "--porcelain=v1", "-z", "--untracked-files=all")
 	if err != nil {
 		s.Err = err.Error()
 		return s
 	}
-	for _, line := range strings.Split(status, "\n") {
-		if len(line) < 4 {
+	records := strings.Split(status, "\x00")
+	for i := 0; i < len(records); i++ {
+		rec := records[i]
+		if len(rec) < 4 || rec[2] != ' ' {
 			continue
 		}
-		code := line[:2]
-		path := strings.TrimSpace(line[3:])
-		if i := strings.Index(path, " -> "); i >= 0 {
-			path = path[i+4:]
+		code := rec[:2]
+		path := rec[3:]
+		if code[0] == 'R' || code[0] == 'C' {
+			i++ // skip the original path record
 		}
-		path = strings.Trim(path, "\"")
 		if path == "" {
 			continue
 		}
@@ -212,8 +245,8 @@ func WorkingDiff(ctx context.Context, dir string, maxBytes int) (string, error) 
 		maxBytes = 256 * 1024
 	}
 	status, _ := runGit(ctx, dir, "status", "--short", "--branch", "--untracked-files=all")
-	stat, _ := runGit(ctx, dir, "diff", "--no-color", "--stat")
-	diff, err := runGit(ctx, dir, "diff", "--no-color")
+	stat, _ := runGit(ctx, dir, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--stat")
+	diff, err := runGit(ctx, dir, "diff", "--no-color", "--no-ext-diff", "--no-textconv")
 	if err != nil {
 		return "", err
 	}

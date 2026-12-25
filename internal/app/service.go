@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -45,7 +46,7 @@ func ListContextCandidates(ctx context.Context, workspace string) []Candidate {
 	seen := map[string]bool{}
 	add := func(p string) {
 		p = filepath.ToSlash(filepath.Clean(p))
-		if p == "" || p == "." || strings.HasPrefix(p, "..") || strings.HasPrefix(p, ".git/") || p == ".git" {
+		if p == "" || p == "." || p == ".." || strings.HasPrefix(p, "../") || strings.HasPrefix(p, ".git/") || p == ".git" {
 			return
 		}
 		if seen[p] {
@@ -99,32 +100,65 @@ func ListContextCandidates(ctx context.Context, workspace string) []Candidate {
 	return out
 }
 
+// ReadContextFile reads one selected context file. Resolution happens inside
+// an os.Root so symlinks cannot escape the workspace and the containment check
+// is enforced at read time.
+func ReadContextFile(workspace, rel string) ([]byte, error) {
+	if workspace == "" {
+		return nil, fmt.Errorf("context file %s: no workspace", rel)
+	}
+	clean := filepath.Clean(filepath.FromSlash(rel))
+	if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || clean == "." {
+		return nil, fmt.Errorf("invalid context path %q", rel)
+	}
+	root, err := os.OpenRoot(workspace)
+	if err != nil {
+		return nil, fmt.Errorf("context file %s: %w", rel, err)
+	}
+	defer root.Close()
+	info, err := root.Stat(clean)
+	if err != nil {
+		return nil, fmt.Errorf("context file %s: %w", rel, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("context path %s is not a regular file", rel)
+	}
+	if info.Size() > MaxContextBytes {
+		return nil, fmt.Errorf("context file %s exceeds %d KiB", rel, MaxContextBytes/1024)
+	}
+	f, err := root.Open(clean)
+	if err != nil {
+		return nil, fmt.Errorf("context file %s: %w", rel, err)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, MaxContextBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > MaxContextBytes {
+		return nil, fmt.Errorf("context file %s exceeds %d KiB", rel, MaxContextBytes/1024)
+	}
+	return data, nil
+}
+
 // ReadContextFiles reads selected files (capped) for the planner payload.
 func ReadContextFiles(workspace string, selected []string) ([]planner.ContextFile, error) {
 	var out []planner.ContextFile
 	var total int64
 	for _, rel := range selected {
-		clean := filepath.Clean(rel)
-		if filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") {
+		clean := filepath.Clean(filepath.FromSlash(rel))
+		if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
 			return nil, fmt.Errorf("invalid context path %q", rel)
 		}
-		full := filepath.Join(workspace, clean)
-		info, err := os.Stat(full)
+		data, err := ReadContextFile(workspace, rel)
 		if err != nil {
-			return nil, fmt.Errorf("context file %s: %w", rel, err)
-		}
-		if !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("context path %s is not a regular file", rel)
+			return nil, err
 		}
 		if len(out) >= MaxContextFiles {
 			return nil, fmt.Errorf("at most %d context files may be selected", MaxContextFiles)
 		}
-		if total+info.Size() > MaxContextBytes {
+		if total+int64(len(data)) > MaxContextBytes {
 			return nil, fmt.Errorf("selected context exceeds %d KiB", MaxContextBytes/1024)
-		}
-		data, err := os.ReadFile(full)
-		if err != nil {
-			return nil, err
 		}
 		total += int64(len(data))
 		out = append(out, planner.ContextFile{Path: filepath.ToSlash(clean), Size: int64(len(data)), Content: data})
@@ -148,7 +182,7 @@ func PrepareIsolatedDir(base string, files []planner.ContextFile) (string, error
 	}
 	for _, f := range files {
 		rel := filepath.Clean(filepath.FromSlash(f.Path))
-		if filepath.IsAbs(rel) || strings.HasPrefix(rel, "..") {
+		if filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			_ = os.RemoveAll(dir)
 			return "", fmt.Errorf("invalid context path %q", f.Path)
 		}
@@ -229,18 +263,40 @@ func (s *Service) SaveGlobal(g settings.Settings) error {
 }
 
 // TrustWorkspace records trust for the workspace and applies repository
-// settings immediately if present.
+// settings immediately if present. The repository file is re-read and
+// validated before trust is persisted so the user applies what is on disk.
 func (s *Service) TrustWorkspace(workspace string) error {
-	s.Global.Trust(workspace)
-	if err := settings.SaveGlobal(s.Paths.ConfigDir, s.Global); err != nil {
+	g := s.Global
+	g.TrustedRepos = make(map[string]bool, len(s.Global.TrustedRepos)+1)
+	for k, v := range s.Global.TrustedRepos {
+		g.TrustedRepos[k] = v
+	}
+	g.Trust(workspace)
+	merged := g
+	var (
+		proj   *settings.Project
+		projOK bool
+	)
+	if p, exists, perr := settings.LoadProject(workspace); exists {
+		if perr != nil {
+			return perr
+		}
+		m, aerr := settings.ApplyProject(g, p)
+		if aerr != nil {
+			return aerr
+		}
+		proj = &p
+		projOK = true
+		merged = m
+	}
+	if err := settings.SaveGlobal(s.Paths.ConfigDir, g); err != nil {
 		return err
 	}
+	s.Global = g
+	s.Settings = merged
 	s.Trusted = true
-	if s.ProjectOK && s.Project != nil {
-		if merged, err := settings.ApplyProject(s.Global, *s.Project); err == nil {
-			s.Settings = merged
-		}
-	}
+	s.Project = proj
+	s.ProjectOK = projOK
 	return nil
 }
 

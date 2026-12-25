@@ -300,3 +300,93 @@ func TestFinalizePreexistingModifiedFileNotSweptIntoAutoCommit(t *testing.T) {
 		t.Fatalf("pre-existing changed file not marked: %+v", r.ChangedFiles)
 	}
 }
+
+func TestContextSymlinkContainmentAndDotDotNames(t *testing.T) {
+	ws := newRepo(t)
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	if err := os.WriteFile(outside, []byte("outside secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(ws, "escape.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "inside.txt"), []byte("inside\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("inside.txt", filepath.Join(ws, "link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "..foo.txt"), []byte("dots\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := ReadContextFile(ws, "link.txt"); err != nil || string(data) != "inside\n" {
+		t.Fatalf("internal symlink: %q %v", data, err)
+	}
+	if _, err := ReadContextFile(ws, "escape.txt"); err == nil {
+		t.Fatal("symlink escaping workspace was accepted")
+	}
+	if _, err := ReadContextFiles(ws, []string{"escape.txt"}); err == nil {
+		t.Fatal("ReadContextFiles accepted escaping symlink")
+	}
+	if data, err := ReadContextFile(ws, "..foo.txt"); err != nil || string(data) != "dots\n" {
+		t.Fatalf("..foo name rejected: %q %v", data, err)
+	}
+	foundDot := false
+	for _, c := range ListContextCandidates(context.Background(), ws) {
+		if c.Path == "..foo.txt" {
+			foundDot = true
+		}
+	}
+	if !foundDot {
+		t.Fatal("..foo.txt missing from candidates")
+	}
+	dir, err := PrepareIsolatedDir(t.TempDir(), []planner.ContextFile{{Path: "..foo.txt", Content: []byte("x")}})
+	if err != nil {
+		t.Fatalf("PrepareIsolatedDir rejected ..foo.txt: %v", err)
+	}
+	defer os.RemoveAll(dir)
+}
+
+func TestTrustWorkspaceReReadsAndValidatesFreshProject(t *testing.T) {
+	paths := storage.Paths{ConfigDir: filepath.Join(t.TempDir(), "cfg"), DataDir: filepath.Join(t.TempDir(), "data")}
+	ws := newRepo(t)
+	svc, err := LoadService(paths, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if svc.ProjectOK || svc.Trusted {
+		t.Fatalf("unexpected initial project state: %+v", svc)
+	}
+	// Create the repository file after the service was loaded; trust must read
+	// and apply the current contents, not the cached absent state.
+	model, ac := "fresh/model#v", true
+	if err := settings.SaveProject(ws, svc.Global, settings.Project{Version: 1, ExecutorModel: &model, AutoCommit: &ac}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.TrustWorkspace(ws); err != nil {
+		t.Fatal(err)
+	}
+	if !svc.Trusted || !svc.ProjectOK || svc.Settings.ExecutorModel != model || !svc.Settings.AutoCommit {
+		t.Fatalf("fresh project not applied: trusted=%v projectOK=%v settings=%+v", svc.Trusted, svc.ProjectOK, svc.Settings)
+	}
+
+	// An invalid override must not record trust.
+	paths2 := storage.Paths{ConfigDir: filepath.Join(t.TempDir(), "cfg"), DataDir: filepath.Join(t.TempDir(), "data")}
+	ws2 := newRepo(t)
+	svc2, err := LoadService(paths2, ws2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws2, ".prompthelm"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(settings.ProjectPath(ws2), []byte(`{"version":1,"permissions":"bogus"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc2.TrustWorkspace(ws2); err == nil {
+		t.Fatal("invalid repository override was trusted")
+	}
+	if svc2.Trusted || svc2.Global.IsTrusted(ws2) {
+		t.Fatalf("invalid override recorded trust: %+v", svc2)
+	}
+}

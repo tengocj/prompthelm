@@ -105,7 +105,7 @@ func TestFiltersAndStatusHelpers(t *testing.T) {
 	if got := r.FilterEvents("a", "tools"); len(got) != 2 {
 		t.Fatalf("tools=%d", len(got))
 	}
-	if got := r.FilterEvents("a", "errors"); len(got) != 2 {
+	if got := r.FilterEvents("a", "errors"); len(got) != 3 {
 		t.Fatalf("errors=%d", len(got))
 	}
 	if got := r.FilterEvents("", "tests"); len(got) != 1 {

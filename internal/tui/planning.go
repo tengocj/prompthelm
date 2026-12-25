@@ -57,10 +57,33 @@ func (m *Model) updateHome(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.openPalette()
 		return m, nil
 	}
+	if (m.composer.Value() == "" || m.demoPrefill) && key == m.svc.Settings.Keys.Help {
+		m.returnMod = ModeHome
+		m.helpScroll = 0
+		m.mode = ModeHelp
+		return m, nil
+	}
+	if m.demoPrefill && key != "enter" {
+		if key == "/" || (msg.Type == tea.KeyRunes && strings.HasPrefix(key, "/")) {
+			// A leading slash replaces the demo suggestion so slash commands
+			// work without clearing the prefill first.
+			m.composer.Reset()
+			m.demoPrefill = false
+		} else if key == "esc" {
+			m.demoPrefill = false
+		} else {
+			m.demoPrefill = false
+		}
+	}
 	switch key {
 	case "esc":
 		if m.composer.Value() != "" {
 			m.composer.Reset()
+			m.composer.Focus(true)
+			return m, m.setStatus("Composer cleared — previous draft discarded")
+		}
+		if m.errMsg != "" {
+			m.errMsg = ""
 			return m, nil
 		}
 	case "ctrl+o":
@@ -83,6 +106,14 @@ func (m *Model) updateHome(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *Model) restoreTaskToComposer() {
+	if strings.TrimSpace(m.task) != "" && m.composer.Value() == "" {
+		m.composer.SetValue(m.task)
+	}
+	m.composer.Focus(true)
+	m.layoutComposers()
+}
+
 func parseSlash(val string) string {
 	f := strings.Fields(val)
 	if len(f) == 0 {
@@ -94,6 +125,7 @@ func parseSlash(val string) string {
 
 func (m *Model) startTask(task string) {
 	m.task = task
+	m.demoPrefill = false
 	m.transcript = []planner.Turn{{Role: "user", Text: task}}
 	m.questions = nil
 	m.questionsMsg = ""
@@ -164,10 +196,17 @@ func (m *Model) viewHome() string {
 	ctx := fmt.Sprintf("%d file(s) · %s", len(m.selected), humanSize(m.selectedBytes()))
 	body = append(body, m.st.Muted.Render("Context    ")+m.st.Text.Render(ctx)+m.st.Subtle.Render(" · /context to pick files copied into the isolated planner dir"))
 	body = append(body, m.st.Muted.Render("Policy     ")+m.st.Text.Render(m.svc.Settings.Permissions)+m.st.Subtle.Render(" permissions · auto-commit ")+m.st.Text.Render(onOff(m.svc.Settings.AutoCommit)))
-	if len(m.transcript) > 0 && m.brief == nil {
-		body = append(body, m.st.Muted.Render("Conversation ")+m.st.Text.Render(fmt.Sprintf("%d turn(s) · /brief resumes the brief", len(m.transcript))))
+	if len(m.transcript) > 0 {
+		if m.brief != nil {
+			body = append(body, m.st.Muted.Render("Conversation ")+m.st.Text.Render(fmt.Sprintf("%d turn(s) · /brief reopens the ready brief", len(m.transcript))))
+		} else {
+			body = append(body, m.st.Muted.Render("Conversation ")+m.st.Text.Render(fmt.Sprintf("%d turn(s) · submit a task to plan again", len(m.transcript))))
+		}
 	}
-	if m.opt.Demo {
+	if m.running && m.activeRun != nil {
+		body = append(body, m.st.Accent.Render("Active run "+redact.SanitizeLine(m.activeRun.ID)+" — /run returns · ctrl+c cancels"))
+	}
+	if m.opt.Demo || m.isDemoPlanner() {
 		body = append(body, m.st.Accent.Render("Offline guided demo — synthetic planner + executor, no network or CLI needed."))
 	}
 	if m.svc.ProjectOK && !m.svc.Trusted {
@@ -335,11 +374,12 @@ func (m *Model) updateThinking(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		if m.cancelPlan != nil {
 			m.cancelPlan()
+			m.cancelPlan = nil
 		}
 		m.planID++
 		m.mode = ModeHome
-		m.composer.Focus(true)
-		return m, m.setStatus("Planning cancelled")
+		m.restoreTaskToComposer()
+		return m, m.setStatus("Planning cancelled — task restored to composer")
 	}
 	return m, nil
 }
@@ -377,8 +417,8 @@ func (m *Model) updateQuestions(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if msg.String() == "esc" {
 		m.mode = ModeHome
 		m.answer.Focus(false)
-		m.composer.Focus(true)
-		return m, m.setStatus("Clarification cancelled — task kept in composer")
+		m.restoreTaskToComposer()
+		return m, m.setStatus("Clarification cancelled — task restored to composer")
 	}
 	if m.answer.HandleKey(msg) {
 		val := strings.TrimSpace(m.answer.Value())
@@ -388,9 +428,7 @@ func (m *Model) updateQuestions(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.answer.Reset()
 		m.answer.Focus(false)
 		m.transcript = append(m.transcript, planner.Turn{Role: "user", Text: val})
-		m.task = val
 		if m.run != nil {
-			m.run.Task = m.task
 			m.run.Planner = m.planner
 		}
 		return m, m.startPlanning(false, m.task)
@@ -514,8 +552,8 @@ func (m *Model) updateBrief(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		m.brief = nil
 		m.mode = ModeHome
-		m.composer.Focus(true)
-		return m, m.setStatus("Brief cancelled — task kept in composer")
+		m.restoreTaskToComposer()
+		return m, m.setStatus("Brief cancelled — task restored to composer")
 	}
 	return m, nil
 }
@@ -896,7 +934,7 @@ func (m *Model) updateContext(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) readPreviewSnippet(path string, maxLines int) []string {
-	data, err := os.ReadFile(filepath.Join(m.workspace, filepath.FromSlash(path)))
+	data, err := app.ReadContextFile(m.workspace, path)
 	if err != nil {
 		return []string{"(unreadable: " + err.Error() + ")"}
 	}
@@ -1086,8 +1124,6 @@ func (m *Model) enterApproval() {
 	} else if m.brief != nil {
 		m.prompt = m.brief.Render()
 	}
-	m.approvalDirty = false
-	m.approvalReason = ""
 	m.approvalScroll = 0
 	m.mode = ModeApproval
 	m.errMsg = ""
@@ -1118,6 +1154,8 @@ func (m *Model) approvalPromptLines() []string {
 
 func (m *Model) metaWrapped(label, value, note string) []string {
 	width := max(8, m.w-2)
+	value = redact.SanitizeLine(value)
+	note = redact.SanitizeLine(note)
 	plain := label + value + note
 	var out []string
 	for i, line := range wrapPlain(plain, width) {
@@ -1136,12 +1174,12 @@ func (m *Model) approvalMeta() []string {
 	if m.pendingResume != nil {
 		old := m.pendingResume
 		if old.SessionID != "" {
-			text := "Resume " + old.ID + " → session " + old.SessionID + " (continues without replaying completed mutations)"
+			text := "Resume " + redact.SanitizeLine(old.ID) + " → session " + redact.SanitizeLine(old.SessionID) + " (continues without replaying completed mutations)"
 			for _, l := range wrapPlain(text, width) {
 				out = append(out, m.st.Accent.Render(l))
 			}
 		} else {
-			text := "▲ Retry " + old.ID + " — no OpenCode session recorded; starts a fresh continuation"
+			text := "▲ Retry " + redact.SanitizeLine(old.ID) + " — no OpenCode session recorded; starts a fresh continuation"
 			for _, l := range wrapPlain(text, width) {
 				out = append(out, m.st.Warning.Render(l))
 			}
@@ -1293,6 +1331,9 @@ func (m *Model) updateWorkspace(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.workspace = abs
 		m.runBase = git.Observe(context.Background(), abs)
 		if changed {
+			// Context selections are workspace-relative; clear them so a
+			// same-named file in the new directory is never silently used.
+			m.selected = map[string]bool{}
 			// Reload repository settings/trust for the new working directory so
 			// approval and execution use its overlay, not the previous repo's.
 			if svc, err := app.LoadService(m.opt.Paths, abs); err == nil {
@@ -1368,7 +1409,15 @@ func (m *Model) startRun(tickSeq int) tea.Cmd {
 		run.SessionID = old.SessionID
 		run.ResumedSession = old.SessionID != ""
 	} else {
-		run = m.svc.NewRun(now, demo, m.task)
+		if m.run != nil && m.run.Status == state.StatusReady && !m.running && m.run.Brief != nil {
+			// Reuse the planning placeholder so /runs has one entry per task
+			// rather than a stale READY row plus the executed run.
+			run = m.run
+			run.ResumedSession = false
+			run.ResumeOf = ""
+		} else {
+			run = m.svc.NewRun(now, demo, m.task)
+		}
 		rb := m.brief.Clone()
 		run.Brief = &rb
 		run.Prompt = m.prompt
@@ -1429,6 +1478,7 @@ func (m *Model) startRun(tickSeq int) tea.Cmd {
 	m.agentIdx = 0
 	m.activityFocus = 0
 	m.timelineScroll = 0
+	m.narrowTopScroll = 0
 	m.eventFilter = "all"
 	m.fromRuns = false
 	m.mode = ModeRunning
@@ -1536,6 +1586,7 @@ func (m *Model) maybeFinalizeRun() tea.Cmd {
 		transcript = app.SanitizeTranscript(run)
 	}
 	_ = m.svc.SaveRun(run, transcript)
+	m.reloadRuns()
 	m.runEvCh = nil
 	var msg string
 	switch run.Status {
@@ -1570,6 +1621,18 @@ func (m *Model) executeCommandFrom(id string, ret Mode) (tea.Model, tea.Cmd) {
 		m.returnMod = ret
 		m.helpScroll = 0
 		m.mode = ModeHelp
+	case "run":
+		target := m.activeRun
+		if target == nil {
+			target = m.run
+		}
+		if target == nil {
+			return m, m.setError("No run yet — submit a task first")
+		}
+		m.run = target
+		m.fromRuns = false
+		m.errMsg = ""
+		m.mode = ModeRunning
 	case "home":
 		m.mode = ModeHome
 		m.composer.Focus(true)
@@ -1642,6 +1705,7 @@ func (m *Model) executeCommandFrom(id string, ret Mode) (tea.Model, tea.Cmd) {
 			return diffDoneMsg{text: text, err: err}
 		}
 	case "settings":
+		m.settingsReturn = ret
 		m.mode = ModeSettings
 		m.setIdx = 0
 		m.setScope = "global"

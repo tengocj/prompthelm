@@ -344,21 +344,52 @@ func runSettings(args []string, stdout, stderr io.Writer) int {
 		}
 		_ = dir
 		ws, _, _ := resolveWorkspace(*dirFlag)
+		if sub == "trust" {
+			svc, lerr := app.LoadService(p, ws)
+			if lerr != nil {
+				fmt.Fprintln(stderr, "✕ "+lerr.Error())
+				return 1
+			}
+			if svc.ProjectOK && svc.Project != nil {
+				fmt.Fprintf(stdout, "Repository overrides in %s:\n", settings.ProjectPath(ws))
+				pr := svc.Project
+				if pr.Planner != nil {
+					fmt.Fprintf(stdout, "  planner = %s\n", *pr.Planner)
+				}
+				if pr.ExecutorModel != nil {
+					fmt.Fprintf(stdout, "  executor_model = %s\n", *pr.ExecutorModel)
+				}
+				if pr.ExecutorAgent != nil {
+					fmt.Fprintf(stdout, "  executor_agent = %s\n", *pr.ExecutorAgent)
+				}
+				if pr.Permissions != nil {
+					fmt.Fprintf(stdout, "  permissions = %s\n", *pr.Permissions)
+				}
+				if pr.AutoCommit != nil {
+					fmt.Fprintf(stdout, "  auto_commit = %v\n", *pr.AutoCommit)
+				}
+				if pr.Concurrency != nil {
+					fmt.Fprintf(stdout, "  concurrency = %d\n", *pr.Concurrency)
+				}
+			}
+			if err := svc.TrustWorkspace(ws); err != nil {
+				fmt.Fprintln(stderr, "✕ "+err.Error())
+				return 1
+			}
+			fmt.Fprintf(stdout, "✓ trusted %s\n", ws)
+			return 0
+		}
 		g, lerr := settings.LoadGlobal(p.ConfigDir)
 		if lerr != nil {
 			fmt.Fprintln(stderr, "✕ "+lerr.Error())
 			return 1
 		}
-		if sub == "trust" {
-			g.Trust(ws)
-		} else {
-			delete(g.TrustedRepos, ws)
-		}
+		delete(g.TrustedRepos, ws)
 		if err := settings.SaveGlobal(p.ConfigDir, g); err != nil {
 			fmt.Fprintln(stderr, "✕ "+err.Error())
 			return 1
 		}
-		fmt.Fprintf(stdout, "✓ %sed %s\n", strings.TrimSuffix(sub, "trust")+"trust", ws)
+		fmt.Fprintf(stdout, "✓ untrusted %s\n", ws)
 		return 0
 	default:
 		fmt.Fprintf(stderr, "✕ unknown settings command %q\n", sub)
@@ -380,7 +411,6 @@ func printSettings(w io.Writer, s settings.Settings) {
 		{"theme", s.Display.Theme},
 		{"compact", strconv.FormatBool(s.Display.Compact)},
 		{"transcripts", strconv.FormatBool(s.Privacy.Transcripts)},
-		{"redact", strconv.FormatBool(s.Privacy.Redact)},
 		{"telemetry", strconv.FormatBool(s.Privacy.Telemetry)},
 		{"key_palette", s.Keys.Palette},
 		{"key_help", s.Keys.Help},
@@ -427,8 +457,6 @@ func settingsValue(s settings.Settings, key string) (string, error) {
 		return strconv.FormatBool(s.Display.Compact), nil
 	case "transcripts":
 		return strconv.FormatBool(s.Privacy.Transcripts), nil
-	case "redact":
-		return strconv.FormatBool(s.Privacy.Redact), nil
 	case "telemetry":
 		return strconv.FormatBool(s.Privacy.Telemetry), nil
 	case "key_palette":
@@ -507,12 +535,6 @@ func setGlobalValue(s *settings.Settings, key, value string) error {
 			return err
 		}
 		s.Privacy.Transcripts = b
-	case "redact":
-		b, err := parseBool()
-		if err != nil {
-			return err
-		}
-		s.Privacy.Redact = b
 	case "telemetry":
 		b, err := parseBool()
 		if err != nil {

@@ -170,7 +170,10 @@ func (m *Model) updateRunning(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 	if key == "esc" {
 		if m.isActiveRun(m.run) {
-			return m, m.setStatus("Run active — /stop cancels · ctrl+k palette · r runs")
+			m.fromRuns = false
+			m.mode = ModeHome
+			m.composer.Focus(true)
+			return m, m.setStatus("Run active in background — /run returns · ctrl+c cancels")
 		}
 		if m.fromRuns {
 			m.fromRuns = false
@@ -212,24 +215,41 @@ func (m *Model) updateRunning(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 	case "pgup":
-		if m.timelineScroll < 0 {
-			m.timelineScroll = m.timelineMaxScroll()
-		}
-		m.timelineScroll -= 6
-		if m.timelineScroll < 0 {
-			m.timelineScroll = 0
+		if m.activityFocus == 0 {
+			m.narrowTopScroll -= 6
+			if m.narrowTopScroll < 0 {
+				m.narrowTopScroll = 0
+			}
+		} else {
+			if m.timelineScroll < 0 {
+				m.timelineScroll = m.timelineMaxScroll()
+			}
+			m.timelineScroll -= 6
+			if m.timelineScroll < 0 {
+				m.timelineScroll = 0
+			}
 		}
 	case "pgdown", " ":
-		if m.timelineScroll >= 0 {
+		if m.activityFocus == 0 {
+			m.narrowTopScroll += 6
+		} else if m.timelineScroll >= 0 {
 			m.timelineScroll += 6
 			if m.timelineScroll >= m.timelineMaxScroll() {
 				m.timelineScroll = -1
 			}
 		}
 	case "home":
-		m.timelineScroll = 0
+		if m.activityFocus == 0 {
+			m.narrowTopScroll = 0
+		} else {
+			m.timelineScroll = 0
+		}
 	case "end":
-		m.timelineScroll = -1
+		if m.activityFocus == 0 {
+			m.narrowTopScroll = 1 << 20
+		} else {
+			m.timelineScroll = -1
+		}
 	case "f":
 		m.eventFilterCycle()
 		m.timelineScroll = -1
@@ -311,10 +331,10 @@ func (m *Model) agentLabel(id string) string {
 	}
 	if m.run != nil {
 		if a, ok := m.run.Agents[id]; ok {
-			return a.Name + " " + a.ID + " " + a.Role
+			return redact.SanitizeLine(a.Name) + " " + redact.SanitizeLine(a.ID) + " " + redact.SanitizeLine(a.Role)
 		}
 	}
-	return id
+	return redact.SanitizeLine(id)
 }
 
 func (m *Model) timelineLineCount() int {
@@ -342,13 +362,13 @@ func (m *Model) timelineMaxScroll() int {
 func (m *Model) shortAgentName(id string) string {
 	if m.run != nil {
 		if a, ok := m.run.Agents[id]; ok && a.Name != "" {
-			return a.Name
+			return redact.SanitizeLine(a.Name)
 		}
 	}
 	for _, p := range []string{"executor:", "child:", "bg:", "planner:"} {
 		id = strings.TrimPrefix(id, p)
 	}
-	return id
+	return redact.SanitizeLine(id)
 }
 
 func eventStyleKey(e event.Event) (glyph, label, kind string) {
@@ -477,7 +497,7 @@ func (m *Model) agentRowLine(a *state.Agent, selected bool, width, depth int) st
 	if selected {
 		arrow = "▸ "
 	}
-	role := a.Role
+	role := redact.SanitizeLine(a.Role)
 	if role == "" {
 		role = "agent"
 	}
@@ -597,12 +617,20 @@ func (m *Model) agentSectionLines(width int) []string {
 		}
 	}
 	if len(active) > 0 {
-		out = append(out, clipANSI(m.st.Heading.Render("Active agents · parent/child tree"), width))
+		heading := "Active agents · parent/child tree"
+		if m.activityFocus == 0 {
+			heading = "▸ " + heading
+		}
+		out = append(out, clipANSI(m.st.Heading.Render(heading), width))
 		for _, a := range active {
 			out = append(out, renderAgent(a))
 		}
 	} else {
-		out = append(out, clipANSI(m.st.Muted.Render("Active agents · none live or waiting"), width))
+		heading := "Active agents · none live or waiting"
+		if m.activityFocus == 0 {
+			heading = "▸ " + heading
+		}
+		out = append(out, clipANSI(m.st.Muted.Render(heading), width))
 	}
 	if len(bg) > 0 {
 		items := make([]string, 0, len(bg))
@@ -680,11 +708,11 @@ func (m *Model) evidenceLines(width int) []string {
 		if run.Usage.CostUSD != nil {
 			parts = append(parts, fmt.Sprintf("$%.4f", *run.Usage.CostUSD))
 		}
-		src := run.Usage.Source
+		src := redact.SanitizeLine(run.Usage.Source)
 		if src == "" {
 			src = "supplied"
 		}
-		out = append(out, clipANSI(m.st.Text.Render("Usage: "+strings.Join(parts, " · ")+" ("+src+")"), width))
+		out = append(out, clipANSI(m.st.Text.Render("Usage: "+strings.Join(parts, " · ")+" · source "+src), width))
 	} else {
 		out = append(out, clipANSI(m.st.Muted.Render("Usage: tokens unknown · cost unknown (provider supplied none)"), width))
 	}
@@ -700,7 +728,11 @@ func (m *Model) evidenceLines(width int) []string {
 			} else if strings.Contains(strings.ToLower(t.Status), "fail") {
 				glyph, st = "✕", m.st.Danger
 			}
-			out = append(out, clipANSI(st.Render(glyph)+" "+m.st.Text.Render(clipPlain(t.Name+" — "+t.Status+" (reported)", max(8, width-2))), width))
+			status := redact.SanitizeLine(t.Status)
+			if !strings.Contains(strings.ToLower(status), "reported") {
+				status += " (reported)"
+			}
+			out = append(out, clipANSI(st.Render(glyph)+" "+m.st.Text.Render(clipPlain(redact.SanitizeLine(t.Name)+" — "+status, max(8, width-2))), width))
 		}
 	}
 	// Commits (Git-verified) vs reported.
@@ -754,7 +786,7 @@ func (m *Model) evidenceLines(width int) []string {
 		}
 	}
 	if run.ResumeOf != "" {
-		out = append(out, clipANSI(m.st.Subtle.Render("Resume of "+run.ResumeOf+" · session "+orDash(run.SessionID)), width))
+		out = append(out, clipANSI(m.st.Subtle.Render("Resume of "+redact.SanitizeLine(run.ResumeOf)+" · session "+orDash(redact.SanitizeLine(run.SessionID))), width))
 	}
 	return out
 }
@@ -776,7 +808,7 @@ func (m *Model) agentPath(a *state.Agent) string {
 	cur := a
 	for cur != nil && !seen[cur.ID] {
 		seen[cur.ID] = true
-		parts = append(parts, cur.Name+" ["+cur.ID+"]")
+		parts = append(parts, redact.SanitizeLine(cur.Name)+" ["+redact.SanitizeLine(cur.ID)+"]")
 		if cur.ParentID == "" {
 			break
 		}
@@ -790,23 +822,23 @@ func (m *Model) agentPath(a *state.Agent) string {
 
 func (m *Model) agentDetailLines(a *state.Agent, width int) []string {
 	var out []string
-	status := string(a.Status)
+	status := redact.SanitizeLine(string(a.Status))
 	if status == "" {
 		status = "unknown"
 	}
-	role := a.Role
+	role := redact.SanitizeLine(a.Role)
 	if role == "" {
 		role = "agent"
 	}
-	out = append(out, clipANSI(m.st.Title.Render(clipPlain(a.Name, max(8, width-12)))+" "+m.st.Muted.Render("("+role+")"), width))
-	out = append(out, clipANSI(m.st.Muted.Render("ID ")+m.st.Text.Render(clipPlain(a.ID, max(8, width-4)))+"  "+m.styledStatus(status), width))
+	out = append(out, clipANSI(m.st.Title.Render(clipPlain(redact.SanitizeLine(a.Name), max(8, width-12)))+" "+m.st.Muted.Render("("+role+")"), width))
+	out = append(out, clipANSI(m.st.Muted.Render("ID ")+m.st.Text.Render(clipPlain(redact.SanitizeLine(a.ID), max(8, width-4)))+"  "+m.styledStatus(status), width))
 	if a.Task != "" {
 		out = append(out, clipANSI(m.st.Muted.Render("Task ")+m.st.Text.Render(clipPlain(redact.SanitizeLine(a.Task), max(8, width-6))), width))
 	}
 	if a.ParentID != "" {
-		parent := a.ParentID
+		parent := redact.SanitizeLine(a.ParentID)
 		if p, ok := m.run.Agents[a.ParentID]; ok && p != nil {
-			parent = p.Name + " (" + p.ID + ")"
+			parent = redact.SanitizeLine(p.Name) + " (" + redact.SanitizeLine(p.ID) + ")"
 		}
 		out = append(out, clipANSI(m.st.Muted.Render("Parent ")+m.st.Text.Render(clipPlain(parent, max(8, width-8))), width))
 	}
@@ -828,7 +860,7 @@ func (m *Model) agentDetailLines(a *state.Agent, width int) []string {
 	metrics += fmt.Sprintf(" · retries %d · attempts %d", a.Retries, a.Attempts)
 	out = append(out, clipANSI(m.st.Muted.Render(metrics), width))
 	if a.SessionID != "" {
-		out = append(out, clipANSI(m.st.Muted.Render("Session "+a.SessionID), width))
+		out = append(out, clipANSI(m.st.Muted.Render("Session "+redact.SanitizeLine(a.SessionID)), width))
 	}
 	if a.Error != "" {
 		out = append(out, clipANSI(m.st.Danger.Render("✕ "+clipPlain(redact.SanitizeLine(a.Error), max(8, width-2))), width))
@@ -837,12 +869,16 @@ func (m *Model) agentDetailLines(a *state.Agent, width int) []string {
 }
 
 func (m *Model) timelineHeaderLines(width int) []string {
+	return m.timelineHeaderLinesWithNote(width, "")
+}
+
+func (m *Model) timelineHeaderLinesWithNote(width int, note string) []string {
 	who := "all agents"
 	if m.selAgent != "" && m.run != nil {
 		if a, ok := m.run.Agents[m.selAgent]; ok {
-			who = a.Name
+			who = redact.SanitizeLine(a.Name)
 		} else {
-			who = m.selAgent
+			who = redact.SanitizeLine(m.selAgent)
 		}
 	}
 	events := m.timelineEvents()
@@ -850,8 +886,18 @@ func (m *Model) timelineHeaderLines(width int) []string {
 	if strings.TrimSpace(m.eventQuery) != "" {
 		query = " · search=" + quoteSearch(m.eventQuery)
 	}
+	marker := ""
+	if m.activityFocus == 1 {
+		marker = "▸ "
+	}
+	meta := "· " + redact.SanitizeLine(who) + " · filter=" + redact.SanitizeLine(m.eventFilter) + redact.SanitizeLine(query) + " · " + fmt.Sprintf("%d event(s)", len(events))
+	if note != "" {
+		meta = "· " + m.st.Accent.Render(note) + " " + m.st.Muted.Render(meta)
+		out := []string{clipANSI(m.st.Heading.Render(marker+"TIMELINE")+" "+m.st.Muted.Render("")+meta, width)}
+		return out
+	}
 	out := []string{
-		clipANSI(m.st.Heading.Render("TIMELINE")+" "+m.st.Muted.Render("· "+who+" · filter="+m.eventFilter+query+" · "+fmt.Sprintf("%d event(s)", len(events))), width),
+		clipANSI(m.st.Heading.Render(marker+"TIMELINE")+" "+m.st.Muted.Render("· "+redact.SanitizeLine(who)+" · filter="+redact.SanitizeLine(m.eventFilter)+redact.SanitizeLine(query)+" · "+fmt.Sprintf("%d event(s)", len(events))), width),
 	}
 	return out
 }
@@ -886,13 +932,13 @@ func (m *Model) viewRunning() string {
 		glyphStyle = m.st.Accent
 	}
 	headerParts := []string{
-		glyphText + " Run " + run.ID + " " + label,
-		"phase " + phase,
+		glyphText + " Run " + redact.SanitizeLine(run.ID) + " " + label,
+		"phase " + redact.SanitizeLine(phase),
 		"elapsed " + elapsed,
 		"updated " + updated,
 	}
 	if !active && m.running && m.activeRun != nil {
-		headerParts = append(headerParts, "active "+m.activeRun.ID+" continues")
+		headerParts = append(headerParts, "active "+redact.SanitizeLine(m.activeRun.ID)+" continues")
 	}
 	headerLines, _ := packSegments(headerParts, width, 2)
 	headerBlock := make([]string, 0, 6)
@@ -930,9 +976,9 @@ func (m *Model) viewRunning() string {
 		}
 	}
 	metaParts := []string{
-		"workspace " + run.Workspace,
-		"model " + orDash(run.ExecutorModel),
-		"permissions " + orDash(run.Permissions),
+		"workspace " + redact.SanitizeLine(run.Workspace),
+		"model " + orDash(redact.SanitizeLine(run.ExecutorModel)),
+		"permissions " + orDash(redact.SanitizeLine(run.Permissions)),
 		"auto-commit " + onOff(run.AutoCommit),
 	}
 	var metaLines []string
@@ -947,15 +993,20 @@ func (m *Model) viewRunning() string {
 	for _, line := range metaLines {
 		headerBlock = append(headerBlock, m.st.Muted.Render(line))
 	}
+	if run.Error != "" && run.Status != state.StatusCompleted {
+		for _, l := range wrapPlain("✕ "+redact.SanitizeLine(run.Error), width) {
+			headerBlock = append(headerBlock, m.st.Danger.Render(l))
+		}
+	}
 	mh := m.bodyHeight() - len(headerBlock)
 	if mh < 3 {
 		mh = 3
 	}
 	hints := "tab focus · ↑↓ select/scroll · enter drill · f filter · / search · x failure · d diff · r runs · esc"
 	if active {
-		hints = "ctrl+c cancel · tab focus · ↑↓ select/scroll · enter drill · f filter · / search · x failure · d diff · esc"
+		hints = "ctrl+c cancel · r runs · p payload · tab focus · ↑↓ select/scroll · enter drill · f filter · / search · x failure · d diff · esc detach"
 	} else if m.running {
-		hints = "active " + m.activeRun.ID + " · ctrl+c cancels · ↑↓ scroll · f filter · / search · x failure · d diff · r runs · esc"
+		hints = "active " + redact.SanitizeLine(m.activeRun.ID) + " · ctrl+c cancels · r runs · p payload · ↑↓ scroll · f filter · / search · x failure · d diff · esc"
 	}
 
 	w := m.w
@@ -997,11 +1048,30 @@ func (m *Model) viewRunning() string {
 	if maxTop < 1 {
 		maxTop = 1
 	}
+	summaryNote := ""
 	if len(top) > maxTop {
-		top = top[:maxTop]
+		if m.narrowTopScroll < 0 {
+			m.narrowTopScroll = 0
+		}
+		maxStart := len(top) - maxTop
+		if m.narrowTopScroll > maxStart {
+			m.narrowTopScroll = maxStart
+		}
+		start := m.narrowTopScroll
+		moreBelow := len(top) - (start + maxTop)
+		top = append([]string(nil), top[start:start+maxTop]...)
+		switch {
+		case start > 0 && moreBelow > 0:
+			summaryNote = fmt.Sprintf("↑ pgup · ↓ %d summary — pgdown", moreBelow)
+		case moreBelow > 0:
+			summaryNote = fmt.Sprintf("↓ %d summary — pgdown", moreBelow)
+		case start > 0:
+			summaryNote = "↑ pgup summary"
+		}
 	}
 	body = append(body, top...)
-	body = append(body, m.timelineHeaderLines(w)...)
+	timelineHeader := m.timelineHeaderLinesWithNote(w, summaryNote)
+	body = append(body, timelineHeader...)
 	remaining := budget - len(body)
 	if remaining < 1 {
 		remaining = 1
@@ -1078,7 +1148,11 @@ func (m *Model) eventLinesNarrow(events []event.Event, width int) []string {
 }
 
 func (m *Model) leftPaneLines(run *state.Run, width int) []string {
-	lines := []string{clipANSI(m.st.Heading.Render("AGENTS · observed"), width)}
+	heading := "AGENTS · observed"
+	if m.activityFocus == 0 {
+		heading = "▸ " + heading
+	}
+	lines := []string{clipANSI(m.st.Heading.Render(heading), width)}
 	lines = append(lines, m.agentSectionLines(width)...)
 	lines = append(lines, "")
 	lines = append(lines, m.evidenceLines(width)...)
@@ -1134,6 +1208,9 @@ func (m *Model) runPhase(run *state.Run) string {
 		if len(run.OpenApprovalWaits()) > 0 {
 			return "waiting for approval"
 		}
+		if m.pendingResult != nil {
+			return "finishing"
+		}
 		return "executing"
 	}
 	switch run.Status {
@@ -1179,9 +1256,11 @@ func (m *Model) updateRunSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "enter":
 		q := strings.TrimSpace(redact.SanitizeLine(m.searchBuf))
+		label := "Timeline search"
 		if m.searchReturn == ModeAgentDrill {
 			m.drillQuery = q
 			m.drillScroll = 0
+			label = "Agent search"
 		} else {
 			m.eventQuery = q
 			m.timelineScroll = -1
@@ -1191,9 +1270,9 @@ func (m *Model) updateRunSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.mode = ModeRunning
 		}
 		if q == "" {
-			return m, m.setStatus("Timeline search cleared")
+			return m, m.setStatus(label + " cleared")
 		}
-		return m, m.setStatus("Timeline search: " + q)
+		return m, m.setStatus(label + ": " + q)
 	case "backspace", "ctrl+h":
 		r := []rune(m.searchBuf)
 		if len(r) > 0 {
@@ -1222,16 +1301,22 @@ func (m *Model) updateRunSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 func (m *Model) viewRunSearch() string {
 	back := "timeline"
+	current := m.eventQuery
 	if m.searchReturn == ModeAgentDrill {
 		back = "agent drill-down"
+		current = m.drillQuery
 	}
-	body := []string{
-		m.st.Title.Render("Search observed events"),
-		m.st.Muted.Render("Filter matches event text, tool/name, status, type, and agent labels. Enter apply · Esc cancel."),
+	body := []string{m.st.Title.Render("Search observed events")}
+	for _, l := range wrapPlain("Filter matches event text, tool/name, status, type, and agent labels. Enter apply · Esc cancel.", max(10, m.w)) {
+		body = append(body, m.st.Muted.Render(l))
+	}
+	body = append(body,
 		"",
-		m.st.Accent.Render("⌕ ") + m.st.Text.Render(m.searchBuf) + m.st.Cursor.Render(" "),
+		m.st.Accent.Render("⌕ ")+m.st.Text.Render(m.searchBuf)+m.st.Cursor.Render(" "),
 		"",
-		m.st.Subtle.Render("Current search: " + orDash(m.eventQuery) + " · returns to " + back),
+	)
+	for _, l := range wrapPlain("Current search: "+orDash(current)+" · returns to "+back, max(10, m.w)) {
+		body = append(body, m.st.Subtle.Render(l))
 	}
 	return m.frame(body, "type to search · enter apply · ctrl+u clear · esc cancel")
 }
@@ -1750,7 +1835,7 @@ func (m *Model) viewAgents() string {
 			}
 		}
 	}
-	hints := "filter · ↑↓ select · enter choose · ctrl+r refresh · ctrl+f ★ · esc back"
+	hints := "filter · ↑↓ select · enter choose · ctrl+r refresh · esc back"
 	return m.frame(body, hints)
 }
 
@@ -1795,11 +1880,12 @@ func (m *Model) updateAgentDrill(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "x":
 		return m, m.jumpDrillFailure(agents)
 	case "pgup":
-		if m.drillScroll > 0 {
-			m.drillScroll--
+		m.drillScroll -= 6
+		if m.drillScroll < 0 {
+			m.drillScroll = 0
 		}
 	case "pgdown", " ":
-		m.drillScroll++
+		m.drillScroll += 6
 	}
 	if m.drillAgentIdx >= len(agents) {
 		m.drillAgentIdx = max(0, len(agents)-1)
@@ -1818,25 +1904,25 @@ func (m *Model) agentDrillDetailLines(a *state.Agent, width int, compact bool) [
 		return nil
 	}
 	var out []string
-	status := string(a.Status)
+	status := redact.SanitizeLine(string(a.Status))
 	if status == "" {
 		status = "unknown"
 	}
-	role := a.Role
+	role := redact.SanitizeLine(a.Role)
 	if role == "" {
 		role = "agent"
 	}
-	out = append(out, clipANSI(m.st.Title.Render(clipPlain(a.Name, max(8, width-12)))+" "+m.st.Muted.Render("("+role+")"), width))
-	out = append(out, clipANSI(m.st.Muted.Render("ID ")+m.st.Text.Render(clipPlain(a.ID, max(8, width-4)))+"  "+m.styledStatus(status), width))
+	out = append(out, clipANSI(m.st.Title.Render(clipPlain(redact.SanitizeLine(a.Name), max(8, width-12)))+" "+m.st.Muted.Render("("+role+")"), width))
+	out = append(out, clipANSI(m.st.Muted.Render("ID ")+m.st.Text.Render(clipPlain(redact.SanitizeLine(a.ID), max(8, width-4)))+"  "+m.styledStatus(status), width))
 	if a.Task != "" {
 		out = append(out, clipANSI(m.st.Muted.Render("Task ")+m.st.Text.Render(clipPlain(redact.SanitizeLine(a.Task), max(8, width-6))), width))
 	}
 	if path := m.agentPath(a); path != "" {
 		out = append(out, clipANSI(m.st.Muted.Render("Path ")+m.st.Text.Render(clipPlain(path, max(8, width-6))), width))
 	} else if a.ParentID != "" {
-		parent := a.ParentID
+		parent := redact.SanitizeLine(a.ParentID)
 		if p, ok := m.run.Agents[a.ParentID]; ok && p != nil {
-			parent = p.Name + " (" + p.ID + ")"
+			parent = redact.SanitizeLine(p.Name) + " (" + redact.SanitizeLine(p.ID) + ")"
 		}
 		out = append(out, clipANSI(m.st.Muted.Render("Parent ")+m.st.Text.Render(clipPlain(parent, max(8, width-8))), width))
 	}
@@ -1856,7 +1942,7 @@ func (m *Model) agentDrillDetailLines(a *state.Agent, width int, compact bool) [
 		out = append(out, clipANSI(m.st.Muted.Render(metrics), width))
 	}
 	if a.SessionID != "" {
-		out = append(out, clipANSI(m.st.Muted.Render("Session "+a.SessionID), width))
+		out = append(out, clipANSI(m.st.Muted.Render("Session "+redact.SanitizeLine(a.SessionID)), width))
 	}
 	if a.Error != "" {
 		out = append(out, clipANSI(m.st.Danger.Render("✕ "+clipPlain(redact.SanitizeLine(a.Error), max(8, width-2))), width))
@@ -1901,11 +1987,11 @@ func (m *Model) viewAgentDrill() string {
 		if i == m.drillAgentIdx {
 			sel = "▸ "
 		}
-		role := a.Role
+		role := redact.SanitizeLine(a.Role)
 		if role == "" {
 			role = "agent"
 		}
-		line := fmt.Sprintf("%s%s %s · %s (%s) · %s", sel, m.st.StatusLabel(status), clipPlain(a.Name, 18), role, shortDur(m.agentElapsed(a)), lastActivity(a))
+		line := fmt.Sprintf("%s%s %s · %s (%s) · %s", sel, m.st.StatusLabel(status), clipPlain(redact.SanitizeLine(a.Name), 18), role, shortDur(m.agentElapsed(a)), lastActivity(a))
 		if i == m.drillAgentIdx {
 			body = append(body, m.st.Selected.Render(clipPlain(line, max(10, m.w))))
 		} else {
@@ -2064,10 +2150,30 @@ func (m *Model) prepareResume(r *state.Run) (tea.Model, tea.Cmd) {
 	if info, err := os.Stat(ws); err != nil || !info.IsDir() {
 		ws = m.workspace
 	}
+	if ws != m.workspace {
+		// Repository overrides and trust are workspace-scoped: reload so the
+		// resume approval and execution use the target repository's policy.
+		if svc, err := app.LoadService(m.opt.Paths, ws); err == nil {
+			m.svc = svc
+			m.plannerModel = svc.Settings.PlannerModel
+			m.setProject, m.setHasProj, _ = settings.LoadProject(ws)
+			if m.setProject.Version == 0 {
+				m.setProject.Version = 1
+			}
+			m.selected = map[string]bool{}
+			m.runBase = git.Observe(context.Background(), ws)
+		} else {
+			return m, m.setError("settings for resume workspace: " + err.Error())
+		}
+	}
 	m.workspace = ws
 	m.planner = r.Planner
 	if m.planner == "" {
-		m.planner = m.plannerIndexName()
+		if r.Demo {
+			m.planner = settings.PlannerDemo
+		} else {
+			m.planner = m.plannerIndexName()
+		}
 	}
 	m.model = r.ExecutorModel
 	if m.model == "" && r.Demo {
@@ -2087,11 +2193,20 @@ func (m *Model) prepareResume(r *state.Run) (tea.Model, tea.Cmd) {
 	m.approvalScroll = 0
 	m.mode = ModeApproval
 	m.errMsg = ""
-	return m, m.setStatus("Review the resume prompt — enter approves and continues the session without replay")
+	if r.SessionID != "" {
+		return m, m.setStatus("Review the resume prompt — enter approves and continues the session without replay")
+	}
+	return m, m.setStatus("Review the retry prompt — no OpenCode session recorded; enter starts a fresh continuation")
 }
 
 func (m *Model) plannerIndexName() string {
-	return m.planner
+	if m.planner != "" {
+		return m.planner
+	}
+	if m.svc != nil && m.svc.Settings.Planner != "" {
+		return m.svc.Settings.Planner
+	}
+	return settings.PlannerDemo
 }
 
 func (m *Model) viewRuns() string {
@@ -2136,18 +2251,18 @@ func (m *Model) viewRuns() string {
 		}
 		session := ""
 		if r.SessionID != "" {
-			session = " · session " + clipPlain(r.SessionID, 18)
+			session = " · session " + clipPlain(redact.SanitizeLine(r.SessionID), 18)
 		}
 		if r.ResumeOf != "" {
-			session += " · resume of " + r.ResumeOf
+			session += " · resume of " + redact.SanitizeLine(r.ResumeOf)
 		}
-		line := fmt.Sprintf("%s%s %-10s %s  %s  %s%s", sel, g, label, r.ID, r.CreatedAt.Local().Format("01-02 15:04"), summary, session)
+		line := fmt.Sprintf("%s%s %-10s %s  %s  %s%s", sel, g, label, redact.SanitizeLine(r.ID), r.CreatedAt.Local().Format("01-02 15:04"), redact.SanitizeLine(summary), session)
 		if i == m.runIdx {
 			body = append(body, m.st.Selected.Render(clipPlain(line, max(10, m.w))))
 		} else {
 			body = append(body, st.Render(g)+m.st.Text.Render(clipPlain(line[len(sel)+len(g)+1:], max(10, m.w-len(sel)-len(g)-1))))
 		}
-		detail := "    workspace " + clipPlain(r.Workspace, 30) + " · model " + orDash(r.ExecutorModel)
+		detail := "    workspace " + clipPlain(redact.SanitizeLine(r.Workspace), 30) + " · model " + orDash(redact.SanitizeLine(r.ExecutorModel))
 		if r.EventsTotal > 0 {
 			detail += fmt.Sprintf(" · %d event(s)", r.EventsTotal)
 		}
@@ -2161,20 +2276,20 @@ func (m *Model) viewRuns() string {
 	if selected.Status == state.StatusRunning && !(m.running && m.activeRun != nil && m.activeRun.ID == selected.ID) {
 		status = "incomplete"
 	}
-	session := orDash(selected.SessionID)
+	session := orDash(redact.SanitizeLine(selected.SessionID))
 	if selected.SessionID == "" {
 		session = "unknown"
 	}
 	sessionLine := "session " + session
 	if selected.ResumeOf != "" {
-		sessionLine += " · resume of " + selected.ResumeOf
+		sessionLine += " · resume of " + redact.SanitizeLine(selected.ResumeOf)
 	}
 	if selected.ResumedSession {
 		sessionLine += " · resumed without replay"
 	}
 	body = append(body, "", clipANSI(m.st.Heading.Render("Selected ")+m.st.Text.Render(clipPlain(selected.ID+" · "+m.st.StatusLabel(mapRunStatus(status)), max(12, m.w-9))), m.w))
 	body = append(body, clipANSI(m.st.Muted.Render("  "+clipPlain(sessionLine, max(12, m.w-2))), m.w))
-	detail := "  workspace " + selected.Workspace + " · model " + orDash(selected.ExecutorModel)
+	detail := "  workspace " + redact.SanitizeLine(selected.Workspace) + " · model " + orDash(redact.SanitizeLine(selected.ExecutorModel))
 	if selected.EventsTotal > 0 {
 		detail += fmt.Sprintf(" · %d event(s)", selected.EventsTotal)
 	}

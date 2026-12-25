@@ -121,15 +121,17 @@ type settingDef struct {
 
 // Model is the Bubble Tea model for the PromptHelm terminal workspace.
 type Model struct {
-	opt       Options
-	svc       *app.Service
-	st        Styles
-	w, h      int
-	mode      Mode
-	returnMod Mode
-	status    string
-	errMsg    string
-	statusSeq int
+	opt            Options
+	svc            *app.Service
+	st             Styles
+	w, h           int
+	mode           Mode
+	returnMod      Mode
+	status         string
+	errMsg         string
+	statusSeq      int
+	demoPrefill    bool
+	settingsReturn Mode
 
 	// planning
 	planner      string
@@ -191,18 +193,19 @@ type Model struct {
 	runPersistTick int
 
 	// activity view
-	selAgent       string
-	agentIdx       int
-	activityFocus  int // 0 agents, 1 timeline
-	timelineScroll int
-	eventFilter    string
-	eventQuery     string
-	searchBuf      string
-	searchReturn   Mode
-	drillAgentIdx  int
-	drillScroll    int
-	drillFilter    string
-	drillQuery     string
+	selAgent        string
+	agentIdx        int
+	activityFocus   int // 0 agents, 1 timeline
+	timelineScroll  int
+	narrowTopScroll int
+	eventFilter     string
+	eventQuery      string
+	searchBuf       string
+	searchReturn    Mode
+	drillAgentIdx   int
+	drillScroll     int
+	drillFilter     string
+	drillQuery      string
 
 	// discovery pickers
 	models         []executor.Model
@@ -287,6 +290,7 @@ func New(opt Options) *Model {
 		m.planner = settings.PlannerDemo
 	}
 	m.plannerModel = svc.Settings.PlannerModel
+	m.caps[settings.PlannerDemo] = planner.Capabilities{Name: "demo", Installed: true, AuthOK: true, Version: "offline"}
 	if opt.Version != "" {
 		// buildinfo version is printed by the CLI; kept for tests if needed.
 	}
@@ -310,6 +314,7 @@ func New(opt Options) *Model {
 		m.model = "demo/synthetic"
 		m.task = "Add a safe divide helper to the calculator"
 		m.composer.SetValue(m.task)
+		m.demoPrefill = true
 	}
 	switch opt.InitialMode {
 	case "settings":
@@ -398,7 +403,8 @@ func (m *Model) setStatus(s string) tea.Cmd {
 func (m *Model) setError(s string) tea.Cmd {
 	m.errMsg = s
 	m.status = ""
-	return m.clearStatusSoon()
+	m.statusSeq++
+	return nil
 }
 
 // Mode returns the current screen (useful for tests).
@@ -434,7 +440,6 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case clearStatusMsg:
 		if msg.seq == m.statusSeq {
 			m.status = ""
-			m.errMsg = ""
 		}
 		return m, nil
 
@@ -618,15 +623,17 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case ModeThinking:
 			if m.cancelPlan != nil {
 				m.cancelPlan()
+				m.cancelPlan = nil
 			}
 			m.mode = ModeHome
 			m.planID++
-			return m, m.setStatus("Planning cancelled")
+			m.restoreTaskToComposer()
+			return m, m.setStatus("Planning cancelled — task restored to composer")
 		case ModeQuestions:
 			m.answer.Focus(false)
 			m.mode = ModeHome
-			m.composer.Focus(true)
-			return m, m.setStatus("Clarification cancelled — task kept in composer")
+			m.restoreTaskToComposer()
+			return m, m.setStatus("Clarification cancelled — task restored to composer")
 		case ModeWorkspace:
 			m.editor.Focus(false)
 			m.mode = ModeApproval
@@ -795,7 +802,7 @@ func (m *Model) renderHeader() string {
 	label := m.st.Accent.Render(m.modeLabel())
 	left := brand + " " + m.st.Muted.Render("│") + " " + label
 	right := m.st.Muted.Render("offline demo")
-	if !m.opt.Demo && m.mode != ModeOnboarding {
+	if !m.opt.Demo && !m.isDemoPlanner() && m.mode != ModeOnboarding {
 		ws := filepath.Base(m.workspace)
 		if ws == "" || ws == "." || ws == "/" {
 			ws = m.workspace
@@ -841,10 +848,30 @@ func prioritizeEscapeHint(parts []string) []string {
 }
 
 func (m *Model) renderFooter(hints string) []string {
+	if m.errMsg != "" {
+		// Errors stay visible until the next action or explicit dismissal.
+		// Wrap them across both footer rows so long planner/OpenCode failures
+		// are readable instead of disappearing or being cut to one line.
+		wrapped := wrapPlain("✕ "+redact.SanitizeLine(m.errMsg), max(8, m.w-2))
+		if len(wrapped) > 1 {
+			if len(wrapped) > 2 {
+				wrapped = wrapped[:2]
+				wrapped[1] = clipPlain(wrapped[1]+"…", max(8, m.w-2))
+			}
+			lines := make([]string, 0, 2)
+			for _, l := range wrapped {
+				lines = append(lines, padANSI(m.st.Danger.Render(l), m.w))
+			}
+			for len(lines) < 2 {
+				lines = append(lines, strings.Repeat(" ", m.w))
+			}
+			return lines
+		}
+	}
 	status := ""
 	switch {
 	case m.errMsg != "":
-		status = m.st.Danger.Render("✕ " + clipPlain(m.errMsg, m.w-2))
+		status = m.st.Danger.Render("✕ " + clipPlain(redact.SanitizeLine(m.errMsg), m.w-2))
 	case m.status != "":
 		status = m.st.Accent.Render("◆ " + clipPlain(m.status, m.w-2))
 	}
@@ -1013,6 +1040,7 @@ func (m *Model) choosePlanner(name string) (tea.Model, tea.Cmd) {
 		if m.task == "" {
 			m.task = "Add a safe divide helper to the calculator"
 			m.composer.SetValue(m.task)
+			m.demoPrefill = true
 		}
 	} else if m.composer.Value() == "" && m.task != "" {
 		m.composer.SetValue(m.task)
@@ -1109,13 +1137,19 @@ func (m *Model) capabilitySummary(name string) (glyph string, styleKey string, l
 		if c.AuthStatus != "" {
 			line += " (" + c.AuthStatus + ")"
 		}
-	} else if c.AuthStatus != "" {
-		line += " · ▲ " + c.AuthStatus
 	} else {
-		line += " · ▲ auth unknown"
-	}
-	if c.LoginHint != "" && !c.AuthOK {
-		line += " · run `" + c.LoginHint + "`"
+		if c.AuthStatus != "" {
+			line += " · ▲ " + c.AuthStatus
+		} else {
+			line += " · ▲ auth unknown"
+		}
+		if c.LoginHint != "" {
+			line += " · run `" + c.LoginHint + "`"
+		}
+		if c.Err != "" {
+			line += " · " + c.Err
+		}
+		return "▲", "warning", line
 	}
 	if c.Err != "" {
 		line += " · " + c.Err
@@ -1144,17 +1178,42 @@ func (m *Model) viewPlannerList(selected int) []string {
 		if c.Installed {
 			glyph = "✓"
 			st = m.st.Success
+			if !c.AuthOK {
+				glyph = "▲"
+				st = m.st.Warning
+			}
 		} else if c.Name != "" {
 			glyph = "✕"
 			st = m.st.Danger
 		}
-		row := arrow + st.Render(glyph) + " " + m.st.Title.Render(fmt.Sprintf("%-7s", name)) + " " + m.st.Muted.Render(descs[name])
+		headPlain := arrow + glyph + " " + fmt.Sprintf("%-7s", name) + " "
+		headStyled := m.st.Selected.Render(arrow) + st.Render(glyph) + " " + m.st.Title.Render(fmt.Sprintf("%-7s", name)) + " "
+		descStyle := m.st.Muted
 		if i == selected {
-			row = m.st.Selected.Render(arrow) + st.Render(glyph) + " " + m.st.Title.Render(fmt.Sprintf("%-7s", name)) + " " + m.st.Text.Render(descs[name])
+			descStyle = m.st.Text
 		}
-		lines = append(lines, clipANSI(row, m.w))
+		descW := max(10, m.w-strWidth(headPlain))
 		_, _, summary := m.capabilitySummary(name)
-		lines = append(lines, clipANSI("    "+m.st.Subtle.Render(summary), m.w))
+		if m.bodyHeight() < 20 {
+			// On short terminals keep two rows per planner so the Executor
+			// and Workspace sections remain on screen; use an ellipsis rather
+			// than cutting mid-word.
+			lines = append(lines, clipANSI(headStyled+descStyle.Render(clipPlain(descs[name], descW)), m.w))
+			lines = append(lines, clipANSI("    "+m.st.Subtle.Render(clipPlain(summary, max(10, m.w-4))), m.w))
+			continue
+		}
+		descLines := wrapPlain(descs[name], descW)
+		if len(descLines) == 0 {
+			descLines = []string{""}
+		}
+		lines = append(lines, clipANSI(headStyled+descStyle.Render(descLines[0]), m.w))
+		indent := strings.Repeat(" ", strWidth(headPlain))
+		for _, l := range descLines[1:] {
+			lines = append(lines, clipANSI(indent+descStyle.Render(l), m.w))
+		}
+		for _, l := range wrapPlain(summary, max(10, m.w-4)) {
+			lines = append(lines, clipANSI("    "+m.st.Subtle.Render(l), m.w))
+		}
 	}
 	return lines
 }
@@ -1169,6 +1228,8 @@ func (m *Model) viewOnboarding() string {
 	body = append(body, m.st.Heading.Render("Choose a planner — only one is required"))
 	body = append(body, m.viewPlannerList(m.connectIdx)...)
 	body = append(body, "")
+	ocGlyph, _, ocLine := m.openCodeSummary()
+	body = append(body, m.st.Muted.Render("Executor   ")+m.st.Text.Render("OpenCode")+m.st.Subtle.Render(" · "+clipPlain(ocGlyph+" "+ocLine, max(10, m.w-24))))
 	body = append(body, m.st.Muted.Render("Your workspace: ")+clipPlain(m.workspace, max(10, m.w-16)))
 	if m.probeErr != nil {
 		body = append(body, m.st.Warning.Render("▲ Probe: "+clipPlain(redact.SanitizeLine(m.probeErr.Error()), max(10, m.w-10))))
@@ -1180,6 +1241,21 @@ func (m *Model) viewOnboarding() string {
 	return m.frame(body, hints)
 }
 
+func (m *Model) openCodeSummary() (glyph, styleKey, line string) {
+	oc := m.openCode
+	glyph, styleKey, line = "✓", "success", "installed "+oc.Version
+	if m.opt.Demo {
+		line = "offline demo simulation (no OpenCode call)"
+	} else if oc.Name == "" {
+		glyph, styleKey, line = "○", "muted", "not probed yet — press r"
+	} else if !oc.Installed {
+		glyph, styleKey, line = "✕", "danger", "missing — "+oc.Setup
+	} else if oc.Err != "" {
+		line += " · " + oc.Err
+	}
+	return glyph, styleKey, line
+}
+
 func (m *Model) viewConnect() string {
 	body := []string{}
 	body = append(body, m.st.Title.Render("Connect a planner"))
@@ -1189,18 +1265,12 @@ func (m *Model) viewConnect() string {
 	body = append(body, "")
 	body = append(body, m.viewPlannerList(m.connectIdx)...)
 	body = append(body, "")
-	oc := m.openCode
-	ocGlyph := "✓"
+	ocGlyph, ocStyleKey, ocLine := m.openCodeSummary()
 	ocStyle := m.st.Success
-	ocLine := "installed " + oc.Version
-	if m.opt.Demo {
-		ocLine = "offline demo simulation (no OpenCode call)"
-	} else if oc.Name == "" {
-		ocGlyph, ocStyle, ocLine = "○", m.st.Muted, "not probed yet — press r"
-	} else if !oc.Installed {
-		ocGlyph, ocStyle, ocLine = "✕", m.st.Danger, "missing — "+oc.Setup
-	} else if oc.Err != "" {
-		ocLine += " · " + oc.Err
+	if ocStyleKey == "muted" {
+		ocStyle = m.st.Muted
+	} else if ocStyleKey == "danger" {
+		ocStyle = m.st.Danger
 	}
 	body = append(body, m.st.Heading.Render("Executor: OpenCode"))
 	body = append(body, ocStyle.Render(ocGlyph)+" "+m.st.Text.Render(clipPlain(ocLine, max(10, m.w-2))))
@@ -1226,6 +1296,7 @@ type paletteItem struct {
 var paletteItems = []paletteItem{
 	{"help", "/help", "Commands, keys, and status symbol legend"},
 	{"home", "/home", "Return to the task composer"},
+	{"run", "/run", "Return to the active or current run view"},
 	{"connect", "/connect", "Planner status, login, and OpenCode check"},
 	{"context", "/context", "Choose project files to copy into the planner dir"},
 	{"preview", "/preview", "Show the exact planner payload (stdin)"},
@@ -1451,11 +1522,17 @@ func (m *Model) viewHelp() string {
 			body = append(body, strings.Repeat(" ", strWidth(prefix))+l)
 		}
 	}
-	body = append(body, "  / outside a message opens the searchable palette; ctrl+k works from the composer too.")
+	add("  / outside a message opens the searchable palette; ctrl+k works from the composer too.")
 	body = append(body, "")
 	body = append(body, m.st.Heading.Render("Keys"))
 	add("  enter submit · ctrl+j or alt+enter newline in a message · esc backs out")
-	add("  ctrl+k / " + m.svc.Settings.Keys.Palette + "  command palette · " + m.svc.Settings.Keys.Help + " help")
+	paletteKey := m.svc.Settings.Keys.Palette
+	if paletteKey == "ctrl+k" {
+		paletteKey = ""
+	} else {
+		paletteKey = " / " + paletteKey
+	}
+	add("  ctrl+k" + paletteKey + " command palette · " + m.svc.Settings.Keys.Help + " help (at Home when composer is empty)")
 	add("  ctrl+c cancels active planning/run, or quits outside a run")
 	add("  brief: ↑↓ field · e edit · a approve · r revise · d diff · c copy · s save · p payload")
 	add("  approval: enter approve · m model · g agent · w dir · b brief · p payload · ↑↓/pg scroll")
@@ -1476,6 +1553,12 @@ func (m *Model) viewHelp() string {
 	add("  No telemetry is sent; transcripts are opt-in.")
 	var wrapped []string
 	for _, l := range body {
+		if strWidth(stripANSI(l)) > max(20, m.w) {
+			for _, part := range wrapPlain(stripANSI(l), max(20, m.w)) {
+				wrapped = append(wrapped, clipPlain(part, max(20, m.w)))
+			}
+			continue
+		}
 		wrapped = append(wrapped, clipANSI(l, max(20, m.w)))
 	}
 	mh := m.bodyHeight()
@@ -1494,6 +1577,10 @@ func (m *Model) viewHelp() string {
 }
 func (m *Model) openTrust(returnMod Mode) (tea.Model, tea.Cmd) {
 	m.trustReturn = returnMod
+	m.setProject, m.setHasProj, _ = settings.LoadProject(m.workspace)
+	if m.setProject.Version == 0 {
+		m.setProject.Version = 1
+	}
 	m.mode = ModeTrust
 	return m, nil
 }
@@ -1550,9 +1637,16 @@ func (m *Model) viewTrust() string {
 		body = append(body, m.st.Text.Render(l))
 	}
 	body = append(body, "")
-	if m.svc.ProjectOK {
+	// Re-read the repository file so the preview is never stale if it changed
+	// or appeared after startup.
+	p, hasProj, projErr := settings.LoadProject(m.workspace)
+	if projErr != nil {
+		for _, l := range wrapPlain("✕ Invalid repository settings: "+redact.SanitizeLine(projErr.Error()), max(10, m.w)) {
+			body = append(body, m.st.Warning.Render(l))
+		}
+		body = append(body, m.st.Muted.Render("Fix .prompthelm/config.json before trusting; trust will not be recorded."))
+	} else if hasProj {
 		body = append(body, m.st.Muted.Render("Preview of requested overrides:"))
-		p := m.setProject
 		trim := func(v string) string { return clipPlain(redact.SanitizeLine(v), max(10, m.w-20)) }
 		if p.AutoCommit != nil {
 			body = append(body, fmt.Sprintf("  auto_commit = %v", *p.AutoCommit))

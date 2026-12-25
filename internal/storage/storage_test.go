@@ -215,3 +215,78 @@ func TestResolvePathsOverrides(t *testing.T) {
 		t.Fatalf("xdg: %+v", p)
 	}
 }
+
+func TestSaveRunSanitizesAllIdentifiersAndNestedData(t *testing.T) {
+	store := NewStore(t.TempDir())
+	r := state.NewRun("run-fields", time.Now().UTC())
+	r.SessionID = "ses-\x1b[2J-secret"
+	r.Workspace = "/tmp/work\x1b[31m-red"
+	r.Branch = "main\x1b[0m"
+	r.BaseHead = "abc\x1b"
+	r.Planner = "codex\x1b"
+	r.PlannerModel = "gpt\x1b"
+	r.ExecutorModel = "p/m\x1b"
+	r.Provider = "prov\x1b"
+	r.AgentName = "build\x1b"
+	r.Permissions = "standard\x1b"
+	r.ResumeOf = "r-old\x1b"
+	r.RootAgentID = "executor:build\x1b"
+	r.Usage.Source = "provider\x1b"
+	r.Events = []event.Event{{
+		ID: "e\x1b", RunID: "run\x1b", Type: event.Info, Source: "executor\x1b",
+		AgentID: "a\x1b", ParentID: "p\x1b", Name: "n\x1b", Status: "s\x1b",
+		Text: "text",
+		Data: map[string]any{
+			"skip": "keep", // non-string value must survive
+			"nested": map[string]any{
+				"secret": "API_KEY=supersecretvalue",
+				"list":   []any{"Bearer abcdefghijklmnop", map[string]any{"x": "tok\x1b"}},
+			},
+		},
+	}}
+	r.Agents = map[string]*state.Agent{
+		"a\x1b": {
+			ID: "a\x1b", ParentID: "p\x1b", Name: "n\x1b", Role: "role\x1b",
+			Task: "task", Status: state.AgentActive, SessionID: "sess\x1b",
+			LastTool: "tool\x1b", LastAction: "act\x1b", Blocker: "blk\x1b", Error: "err\x1b",
+		},
+	}
+	r.Tests = []state.TestResult{{Name: "t\x1b", Status: "pass\x1b", Detail: "d\x1b", AgentID: "a\x1b"}}
+	r.Commits = []state.Commit{{Hash: "h\x1b", Subject: "s\x1b", Source: "git\x1b"}}
+	r.ChangedFiles = []state.FileChange{{Path: "f\x1b", Status: "M\x1b"}}
+	r.ApprovalWaits = []state.ApprovalWait{{ID: "w\x1b", AgentID: "a\x1b", Status: "waiting\x1b", Text: "perm\x1b"}}
+	if err := store.SaveRun(r, 100, nil); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(store.DataDir, "runs", "run-fields.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	if strings.ContainsRune(text, 0x1b) {
+		t.Fatalf("escape persisted:\n%s", text)
+	}
+	for _, secret := range []string{"supersecretvalue", "abcdefghijklmnop"} {
+		if strings.Contains(text, secret) {
+			t.Fatalf("nested secret %q persisted:\n%s", secret, text)
+		}
+	}
+	loaded, err := store.LoadRun("run-fields")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.SessionID == "" || strings.ContainsRune(loaded.SessionID, 0x1b) || loaded.Workspace == "" {
+		t.Fatalf("loaded fields not sanitized: %+v", loaded)
+	}
+	if got := loaded.Events[0].Data["skip"]; got != "keep" {
+		t.Fatalf("non-string nested data lost: %#v", got)
+	}
+	if len(loaded.ApprovalWaits) != 1 || loaded.ApprovalWaits[0].ID == "" || strings.ContainsRune(loaded.ApprovalWaits[0].Text, 0x1b) {
+		t.Fatalf("approval waits sanitized: %+v", loaded.ApprovalWaits)
+	}
+	for id, a := range loaded.Agents {
+		if strings.ContainsRune(id, 0x1b) || strings.ContainsRune(a.Role, 0x1b) || strings.ContainsRune(a.SessionID, 0x1b) {
+			t.Fatalf("agent not sanitized: key=%q agent=%+v", id, a)
+		}
+	}
+}

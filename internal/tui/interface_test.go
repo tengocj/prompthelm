@@ -267,6 +267,9 @@ func TestInterfaceFlowScreensGeometryAndLabels(t *testing.T) {
 
 	// Trust screen with all repository overrides populated.
 	m.setProject = settings.Project{Version: 1}
+	if err := settings.SaveProject(ws, m.svc.Global, m.setProject); err != nil {
+		t.Fatal(err)
+	}
 	m.svc.ProjectOK = true
 	m.svc.Project = &m.setProject
 	m.mode = ModeTrust
@@ -457,6 +460,9 @@ func TestInterfaceLoginErrorsAndNavigationKeys(t *testing.T) {
 	m.setProject.Permissions = &permOverride
 	m.setProject.AutoCommit = &autoCommit
 	m.setProject.Concurrency = &concurrency
+	if err := settings.SaveProject(m.workspace, m.svc.Global, m.setProject); err != nil {
+		t.Fatal(err)
+	}
 	m.svc.ProjectOK = true
 	m.svc.Project = &m.setProject
 	m.mode = ModeTrust

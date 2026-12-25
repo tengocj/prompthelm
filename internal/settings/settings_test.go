@@ -142,3 +142,21 @@ func TestFavorites(t *testing.T) {
 
 func strPtr(s string) *string { return &s }
 func intPtr(i int) *int       { return &i }
+
+func TestValidateRejectsControlCharactersAndOptionPrefixes(t *testing.T) {
+	cases := []func(*Settings){
+		func(s *Settings) { s.Workspace = "/tmp/work\x1b[2J" },
+		func(s *Settings) { s.ExecutorAgent = "build\x1b" },
+		func(s *Settings) { s.ExecutorAgent = "-auto" },
+		func(s *Settings) { s.ExecutorModel = "-auto" },
+		func(s *Settings) { s.ExecutorModel = "model\x7f" },
+		func(s *Settings) { s.PlannerModel = "model\u009b" },
+	}
+	for i, mutate := range cases {
+		s := Defaults()
+		mutate(&s)
+		if err := s.Validate(); err == nil {
+			t.Errorf("case %d: expected validation error for %+v", i, s)
+		}
+	}
+}

@@ -123,30 +123,42 @@ func validRunID(id string) bool {
 	return id != "" && !strings.ContainsAny(id, `/\`) && !strings.Contains(id, "..")
 }
 
+func cleanValue(v any) any {
+	switch x := v.(type) {
+	case string:
+		return redact.Clean(x)
+	case []any:
+		arr := make([]any, len(x))
+		for i, item := range x {
+			arr[i] = cleanValue(item)
+		}
+		return arr
+	case []string:
+		arr := make([]string, len(x))
+		for i, item := range x {
+			arr[i] = redact.Clean(item)
+		}
+		return arr
+	case map[string]any:
+		return cleanMap(x)
+	case map[string]string:
+		out := make(map[string]string, len(x))
+		for k, item := range x {
+			out[redact.SanitizeLine(k)] = redact.Clean(item)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
 func cleanMap(in map[string]any) map[string]any {
 	if in == nil {
 		return nil
 	}
 	out := make(map[string]any, len(in))
 	for k, v := range in {
-		switch x := v.(type) {
-		case string:
-			out[k] = redact.Clean(x)
-		case []any:
-			arr := make([]any, len(x))
-			for i, item := range x {
-				if str, ok := item.(string); ok {
-					arr[i] = redact.Clean(str)
-				} else {
-					arr[i] = item
-				}
-			}
-			out[k] = arr
-		case map[string]any:
-			out[k] = cleanMap(x)
-		default:
-			out[k] = v
-		}
+		out[redact.SanitizeLine(k)] = cleanValue(v)
 	}
 	return out
 }
@@ -172,10 +184,25 @@ func cleanBrief(b *brief.Brief) *brief.Brief {
 func sanitizeRunCopy(r *state.Run) *state.Run {
 	cp := *r
 	cp.Seen = nil
+	cp.ID = redact.SanitizeLine(cp.ID)
+	cp.Status = state.Status(redact.SanitizeLine(string(cp.Status)))
+	cp.Workspace = redact.SanitizeLine(cp.Workspace)
+	cp.Branch = redact.SanitizeLine(cp.Branch)
+	cp.BaseHead = redact.SanitizeLine(cp.BaseHead)
+	cp.Planner = redact.SanitizeLine(cp.Planner)
+	cp.PlannerModel = redact.SanitizeLine(cp.PlannerModel)
+	cp.ExecutorModel = redact.SanitizeLine(cp.ExecutorModel)
+	cp.Provider = redact.SanitizeLine(cp.Provider)
+	cp.AgentName = redact.SanitizeLine(cp.AgentName)
+	cp.Permissions = redact.SanitizeLine(cp.Permissions)
 	cp.Task = redact.Clean(cp.Task)
 	cp.Prompt = redact.Clean(cp.Prompt)
+	cp.PromptHash = redact.SanitizeLine(cp.PromptHash)
+	cp.SessionID = redact.SanitizeLine(cp.SessionID)
 	cp.Error = redact.SanitizeLine(cp.Error)
 	cp.StderrTail = redact.Clean(cp.StderrTail)
+	cp.ResumeOf = redact.SanitizeLine(cp.ResumeOf)
+	cp.RootAgentID = redact.SanitizeLine(cp.RootAgentID)
 	cp.Brief = cleanBrief(cp.Brief)
 	if cp.Preexisting != nil {
 		cp.Preexisting = append([]string(nil), cp.Preexisting...)
@@ -185,12 +212,24 @@ func sanitizeRunCopy(r *state.Run) *state.Run {
 	}
 	cp.Events = make([]event.Event, len(r.Events))
 	for i, e := range r.Events {
+		e.ID = redact.SanitizeLine(e.ID)
+		e.RunID = redact.SanitizeLine(e.RunID)
+		e.Type = event.Type(redact.SanitizeLine(string(e.Type)))
+		e.Source = redact.SanitizeLine(e.Source)
+		e.AgentID = redact.SanitizeLine(e.AgentID)
+		e.ParentID = redact.SanitizeLine(e.ParentID)
 		e.Name = redact.SanitizeLine(e.Name)
 		e.Status = redact.SanitizeLine(e.Status)
 		e.Text = redact.Clean(e.Text)
 		e.Data = cleanMap(e.Data)
+		if e.Usage != nil {
+			u := *e.Usage
+			u.Source = redact.SanitizeLine(u.Source)
+			e.Usage = &u
+		}
 		cp.Events[i] = e
 	}
+	cp.Usage.Source = redact.SanitizeLine(cp.Usage.Source)
 	if r.Agents != nil {
 		cp.Agents = make(map[string]*state.Agent, len(r.Agents))
 		for id, a := range r.Agents {
@@ -198,11 +237,18 @@ func sanitizeRunCopy(r *state.Run) *state.Run {
 				continue
 			}
 			ac := *a
+			ac.ID = redact.SanitizeLine(ac.ID)
+			ac.ParentID = redact.SanitizeLine(ac.ParentID)
 			ac.Name = redact.SanitizeLine(ac.Name)
+			ac.Role = redact.SanitizeLine(ac.Role)
 			ac.Task = redact.Clean(ac.Task)
+			ac.Status = state.AgentStatus(redact.SanitizeLine(string(ac.Status)))
+			ac.SessionID = redact.SanitizeLine(ac.SessionID)
 			ac.LastTool = redact.SanitizeLine(ac.LastTool)
+			ac.LastAction = redact.SanitizeLine(ac.LastAction)
+			ac.Blocker = redact.SanitizeLine(ac.Blocker)
 			ac.Error = redact.SanitizeLine(ac.Error)
-			cp.Agents[id] = &ac
+			cp.Agents[redact.SanitizeLine(id)] = &ac
 		}
 	}
 	cp.Tests = make([]state.TestResult, len(r.Tests))
@@ -210,12 +256,14 @@ func sanitizeRunCopy(r *state.Run) *state.Run {
 		t.Name = redact.SanitizeLine(t.Name)
 		t.Status = redact.SanitizeLine(t.Status)
 		t.Detail = redact.Clean(t.Detail)
+		t.AgentID = redact.SanitizeLine(t.AgentID)
 		cp.Tests[i] = t
 	}
 	cp.Commits = make([]state.Commit, len(r.Commits))
 	for i, c := range r.Commits {
 		c.Hash = redact.SanitizeLine(c.Hash)
 		c.Subject = redact.SanitizeLine(c.Subject)
+		c.Source = redact.SanitizeLine(c.Source)
 		cp.Commits[i] = c
 	}
 	cp.ChangedFiles = make([]state.FileChange, len(r.ChangedFiles))
@@ -223,6 +271,14 @@ func sanitizeRunCopy(r *state.Run) *state.Run {
 		f.Path = redact.SanitizeLine(f.Path)
 		f.Status = redact.SanitizeLine(f.Status)
 		cp.ChangedFiles[i] = f
+	}
+	cp.ApprovalWaits = make([]state.ApprovalWait, len(r.ApprovalWaits))
+	for i, w := range r.ApprovalWaits {
+		w.ID = redact.SanitizeLine(w.ID)
+		w.AgentID = redact.SanitizeLine(w.AgentID)
+		w.Status = redact.SanitizeLine(w.Status)
+		w.Text = redact.SanitizeLine(w.Text)
+		cp.ApprovalWaits[i] = w
 	}
 	return &cp
 }

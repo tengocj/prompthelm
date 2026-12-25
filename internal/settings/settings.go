@@ -32,7 +32,6 @@ const (
 // default and reserved (no network telemetry is implemented).
 type Privacy struct {
 	Transcripts bool `json:"transcripts"`
-	Redact      bool `json:"redact"`
 	Telemetry   bool `json:"telemetry"`
 }
 
@@ -85,7 +84,7 @@ func Defaults() Settings {
 		AutoCommit:   false,
 		Concurrency:  0,
 		LogLevel:     "info",
-		Privacy:      Privacy{Transcripts: false, Redact: true, Telemetry: false},
+		Privacy:      Privacy{Transcripts: false, Telemetry: false},
 		Display:      Display{Theme: "harbor", Compact: false},
 		Keys:         Keys{Palette: "ctrl+k", Help: "?"},
 		Retention:    Retention{MaxRuns: 50, MaxEvents: 2000, MaxDiskMB: 8},
@@ -96,7 +95,7 @@ func Defaults() Settings {
 
 var (
 	reKeyBinding = regexp.MustCompile(`^(ctrl\+[a-z]|alt\+[a-z]|[a-zA-Z0-9?/.:_\-])$`)
-	reModelID    = regexp.MustCompile(`^[^\s\x00-\x1f]+$`)
+	reModelID    = regexp.MustCompile(`^[^\s\x00-\x1f\x7f-\x9f]+$`)
 )
 
 // Themes lists valid display themes.
@@ -164,16 +163,31 @@ func (s Settings) Validate() error {
 	if s.ExecutorModel != "" && !validModelID(s.ExecutorModel) {
 		return fmt.Errorf("executor model ID %q contains whitespace or control characters", s.ExecutorModel)
 	}
+	if strings.HasPrefix(s.ExecutorModel, "-") {
+		return fmt.Errorf("executor model ID %q must not start with '-'", s.ExecutorModel)
+	}
 	if s.PlannerModel != "" && !validModelID(s.PlannerModel) {
 		return fmt.Errorf("planner model %q contains whitespace or control characters", s.PlannerModel)
 	}
-	if strings.ContainsAny(s.ExecutorAgent, "\r\n\x00") {
+	if hasControl(s.ExecutorAgent) {
 		return errors.New("executor agent name contains control characters")
 	}
-	if strings.ContainsAny(s.Workspace, "\x00\r\n") {
+	if strings.HasPrefix(s.ExecutorAgent, "-") {
+		return errors.New("executor agent name must not start with '-'")
+	}
+	if hasControl(s.Workspace) {
 		return errors.New("workspace path contains control characters")
 	}
 	return nil
+}
+
+func hasControl(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return true
+		}
+	}
+	return false
 }
 
 func validModelID(s string) bool {

@@ -63,13 +63,28 @@ func TestBuildRunArgsFailClosed(t *testing.T) {
 	if strings.Contains(joined, "--auto") {
 		t.Fatalf("standard must not pass --auto: %v", args)
 	}
-	if args[len(args)-1] != req.Prompt {
-		t.Fatalf("prompt must be one final argument: %q", args[len(args)-1])
+	if args[len(args)-1] != req.Prompt || args[len(args)-2] != "--" {
+		t.Fatalf("prompt must be one final argument after --: %q", args)
 	}
 	req.Permissions = "auto"
 	args, err = BuildRunArgs(req, all)
-	if err != nil || args[len(args)-2] != "--auto" {
+	if err != nil || args[len(args)-3] != "--auto" || args[len(args)-2] != "--" {
 		t.Fatalf("auto args=%v err=%v", args, err)
+	}
+	// Leading-dash option values and prompts are unambiguous.
+	req = RunRequest{Prompt: "--auto do it", Model: "-bad", Agent: "build", Permissions: "auto"}
+	if _, err := BuildRunArgs(req, all); err == nil {
+		t.Fatal("leading-dash model must fail closed")
+	}
+	req.Model, req.SessionID = "p/m", "-bad"
+	if _, err := BuildRunArgs(req, all); err == nil {
+		t.Fatal("leading-dash session must fail closed")
+	}
+	req.SessionID = "sess-1"
+	req.Prompt = "--auto do it"
+	args, err = BuildRunArgs(req, all)
+	if err != nil || args[len(args)-1] != req.Prompt || args[len(args)-2] != "--" {
+		t.Fatalf("dash prompt args=%v err=%v", args, err)
 	}
 	if _, err := BuildRunArgs(req, map[string]bool{"--format": true, "--model": true, "--agent": true, "--session": true}); err == nil {
 		t.Fatal("auto without --auto must fail closed")
@@ -410,6 +425,42 @@ func TestRunnerPendingToolUpdateDoesNotDedupeTerminalResult(t *testing.T) {
 	}
 	if len(r.Tests) != 1 || !strings.Contains(r.Tests[0].Status, "pass") {
 		t.Fatalf("terminal test output not derived: %+v", r.Tests)
+	}
+}
+
+func TestRunnerPreservesSessionIDOnMissingCLIAndFailClosed(t *testing.T) {
+	// Missing CLI (explicit path that does not exist).
+	runner := &Runner{Path: filepath.Join(t.TempDir(), "missing-opencode"), Flags: fakeCapabilities()}
+	res := runner.Run(context.Background(), RunRequest{RunID: "r", Prompt: "x", SessionID: "ses-keep"})
+	if res.Completed || res.Incomplete || res.Cancelled || res.ExitCode == 0 || res.Error == "" {
+		t.Fatalf("missing CLI result=%+v", res)
+	}
+	if res.SessionID != "ses-keep" {
+		t.Fatalf("missing CLI session=%q", res.SessionID)
+	}
+	// Missing --format capability fails closed before launch and keeps session.
+	_, path := writeFakeOpenCode(t, "exit 0\n")
+	runner = &Runner{Path: path, Flags: map[string]bool{}}
+	res = runner.Run(context.Background(), RunRequest{RunID: "r", Prompt: "x", SessionID: "ses-keep"})
+	if res.Completed || res.ExitCode != -1 || !strings.Contains(res.Error, "--format") {
+		t.Fatalf("fail-closed result=%+v", res)
+	}
+	if res.SessionID != "ses-keep" {
+		t.Fatalf("fail-closed session=%q", res.SessionID)
+	}
+	// A stream that supplies a new session overrides the supplied ID.
+	sp := filepath.Join(t.TempDir(), "stream.jsonl")
+	stream := `{"type":"step_start","timestamp":1700000000000,"sessionID":"ses-new","part":{"id":"p1"}}` + "\n" +
+		`{"type":"step_finish","timestamp":1700000000001,"sessionID":"ses-new","part":{"id":"p1"}}` + "\n"
+	if err := os.WriteFile(sp, []byte(stream), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, path = writeFakeOpenCode(t, `cat "$FAKE_STREAM"`)
+	t.Setenv("FAKE_STREAM", sp)
+	runner = &Runner{Path: path, Flags: fakeCapabilities()}
+	res = runner.Run(context.Background(), RunRequest{RunID: "r", Prompt: "x", SessionID: "ses-old"})
+	if !res.Completed || res.SessionID != "ses-new" {
+		t.Fatalf("observed session override result=%+v", res)
 	}
 }
 

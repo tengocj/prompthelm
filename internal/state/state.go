@@ -908,7 +908,8 @@ func matchKind(e event.Event, kind string) bool {
 	case "tools":
 		return e.Type == event.ToolStarted || e.Type == event.ToolCompleted || e.Type == event.ToolFailed
 	case "errors":
-		return e.Type == event.Error || e.Type == event.ToolFailed || e.Type == event.RunFailed || e.Type == event.Retry
+		return e.Type == event.Error || e.Type == event.ToolFailed || e.Type == event.RunFailed || e.Type == event.Retry ||
+			(e.Type == event.TestResult && strings.Contains(strings.ToLower(e.Status), "fail"))
 	case "text":
 		return e.Type == event.Text || e.Type == event.Reasoning || e.Type == event.Info
 	case "tests":
