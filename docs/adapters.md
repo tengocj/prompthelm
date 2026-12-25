@@ -62,7 +62,7 @@ Invocation:
 
 ```sh
 opencode run --format json [--model <provider/model[#variant]>] \
-  [--agent <agent>] [--session <session-id>] [--auto] <prompt>
+  [--agent <agent>] [--session <session-id>] [--auto] -- <prompt>
 ```
 
 - **Capability probe** inspects `opencode --version` and `opencode run --help`.
@@ -105,6 +105,10 @@ opencode run --format json [--model <provider/model[#variant]>] \
   local server is started only for an explicit query when needed and closed
   afterwards. UI attaches session totals as separate `Session (scoped)`
   evidence, never summed with streamed usage.
+- **Exact prompt delivery** — the approved execution prompt bytes are passed as
+  one argument after `--` (no shell). Fake-CLI tests assert byte equality for
+  manual, hands-free, interrupted/continuation, and resumed runs, and verify
+  repeated `enter` does not launch a duplicate process.
 - **Permissions** — OpenCode noninteractive runs cannot answer prompts in
   `standard` mode. Auto-rejected permission stderr is surfaced as a structured
   event and recovery hint to switch to `permissions=auto` in `/settings`.

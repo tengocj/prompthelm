@@ -17,6 +17,10 @@ after running the command/evidence and recording the result.
 - [ ] `gofmt -l internal cmd` prints nothing.
 - [ ] `go vet ./...` passes.
 - [ ] `go test ./... -count=1` passes.
+- [ ] `go test ./internal/tui -run TestVerification -count=1` passes
+      (fake-CLI manual/hands-free flows, exact prompt bytes, duplicate guards,
+      Git-policy conflicts, model turns vs steps, denied permissions, missing
+      data, recovery, and live interruption).
 - [ ] `go test -race ./... -count=1` passes.
 - [ ] `go build ./...` passes.
 - [ ] `go test ./cmd/prompthelm -run TestPTY -count=1` passes (80x24, 120x40,
@@ -55,7 +59,7 @@ after running the command/evidence and recording the result.
 - [ ] No personal paths, provider IDs, credentials, logs, `.env*`, `bin/`,
       `.prompthelm/`, or build artifacts tracked. Run:
 
-      git grep -nE '/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+/[A-Za-z0-9._-]|(^|[^A-Za-z0-9])sk-[A-Za-z0-9]{8,}|ghp_[A-Za-z0-9]{8,}|BEGIN [A-Z ]*PRIVATE KEY' -- ':!go.sum' || true
+      git grep -nE '/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+/[A-Za-z0-9._-]|(^|[^A-Za-z0-9])sk-[A-Za-z0-9]{8,}|ghp_[A-Za-z0-9]{8,}|BEGIN [A-Z ]*PRIVATE KEY' -- ':!go.sum' ':!internal/redact' ':!docs/research' ':!docs/release-checklist.md' ':!scripts/release-check.sh' ':!.opencode/skills/release-checks' || true
 
 - [ ] `docs/research/cli-contracts.md` and test fixtures contain only synthetic
       examples.

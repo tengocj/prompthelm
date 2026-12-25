@@ -1035,10 +1035,21 @@ go test ./cmd/prompthelm -run TestPTY -count=1 -v
 scripts/release-check.sh
 ```
 
-The PTY tests cover 64x20, 80x24, and 120x40 startup, resize, help, and terminal
-restore. Provider contract tests use fake `codex`, `claude`, and `opencode`
+The PTY tests cover startup at 64x20, 80x24, and 120x40 plus resize, help, and
+terminal restore flows. Provider contract tests use fake `codex`, `claude`, and `opencode`
 scripts with temporary workspaces; live provider accounts and paid model calls
 are not required and are not exercised by the automated suite.
+
+The end-to-end verification suite (`go test ./internal/tui -run TestVerification
+-count=1`) exercises both planner CLIs (Codex and Claude) with manual and
+hands-free flows, byte-for-byte prompt delivery to OpenCode, rapid repeated
+`enter` duplicate prevention, planner prose conflicting with the effective Git
+policy, multiple model turns inside one explicit planned step (plus model turns
+with no planned steps), denied permissions and missing provider data, recovery
+from a missing OpenCode CLI, live interruption through steering, and
+original-run preservation. Existing interface, theme, mouse, and PTY tests
+cover 64x20, 80x24, and 120x40 resize, keyboard/mouse navigation, and no-color
+terminals.
 
 ## Uninstall
 

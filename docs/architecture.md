@@ -110,6 +110,43 @@ approval, and reports only observed evidence from OpenCode and Git.
 - Usage/cost fields are pointers; unknown values are shown as unknown. No
   synthetic progress, completion, or reasoning is invented.
 
+## Verification matrix
+
+Automated tests keep the contract honest without paid provider calls:
+
+- **Provider contracts** — fake `codex`, `claude`, and `opencode` scripts in
+  `internal/tui/provider_flow_test.go` and `internal/tui/verification_test.go`
+  plus adapter contract tests in `internal/planner` and `internal/executor`.
+  They assert failure modes, capability flags, permission hints, model turns,
+  session discovery/resume, and missing data.
+- **End-to-end flows** — `TestVerification*` in `internal/tui/verification_test.go`
+  drives informal task → clarification → refinement → approval → exact
+  OpenCode delivery for both planners with manual and hands-free paths. It
+  captures OpenCode argv and prompt bytes after `--` to prove the approved
+  artifact is passed unchanged, verifies rapid repeated `enter` launches one
+  run, and checks that planner commit prose is normalized/aligned while runtime
+  Git policy is enforced independently.
+- **Git evidence** — `internal/app/git_policy_test.go`,
+  `internal/git/git_test.go`, `internal/app/overview_test.go`, and
+  `TestVerificationStepBoundaryWaitsForExplicitCompletion` cover `off`/`end`/
+  `step` policies, explicit correlated step boundaries, multiple model turns
+  inside a step without premature commits (explicit boundaries are injected
+  while CLI-driven model turns are also verified not to create steps), path
+  isolation/skip reasons, executor commit reconciliation, index rollback on
+  failure, and idempotent evidence application.
+- **Failure and recovery** — denied permission stderr, missing usage/session
+  data, missing OpenCode CLI, failed/cancelled summaries, fresh continuation
+  fallback, and persisted next actions are covered in
+  `internal/tui/verification_test.go` and `internal/state` tests.
+- **Steering** — live stop/wait barrier, read-only prompt inspection, stale
+  approval reset, cross-workspace compatibility, prompt delta, repaired legacy
+  summaries, source brief preservation, and persisted outcomes in
+  `internal/tui/steering_test.go`.
+- **Terminal UX** — `internal/tui/interface_test.go`, `steering_test.go`,
+  `overview_test.go`, `theme_test.go`, and `cmd/prompthelm/pty_test.go` cover
+  64x20, 80x24, and 120x40 layouts, frame bounds, resize/restore, keyboard and
+  mouse/wheel navigation, folding, timeline collapse, and `--no-color` output.
+
 ## Storage and retention
 
 - Global config: `<config>/config.json` (`0600`, atomic temp+fsync+rename,

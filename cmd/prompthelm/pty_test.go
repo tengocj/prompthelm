@@ -203,41 +203,57 @@ func TestPTYGuidedDemoFlowMultipleSizes(t *testing.T) {
 	for _, size := range sizes {
 		t.Run(fmt.Sprintf("%dx%d", size.cols, size.rows), func(t *testing.T) {
 			s := startPTYSession(t, size.cols, size.rows)
+			waitLabels := func(from int, timeout time.Duration, wants ...string) {
+				t.Helper()
+				for _, want := range wants {
+					s.waitForSince(want, from, timeout)
+				}
+			}
 			s.waitFor("What should we build?", 5*time.Second)
+			homeWants := []string{"Offline guided demo", "ctrl+k palette", "ctrl+o context"}
+			waitLabels(0, 5*time.Second, homeWants...)
 			home := s.output()
-			for _, want := range []string{"Offline guided demo", "ctrl+k palette", "ctrl+o context"} {
+			for _, want := range homeWants {
 				if !strings.Contains(home, want) {
 					t.Fatalf("home frame missing %q at %dx%d:\n%s", want, size.cols, size.rows, s.tail(2000))
 				}
 			}
 			s.send("\r")
 			s.waitFor("planner needs a little context", 5*time.Second)
+			questionWants := []string{"Your answer", "enter send answer", "esc cancel"}
+			waitLabels(0, 5*time.Second, questionWants...)
 			questions := s.output()
-			for _, want := range []string{"Your answer", "enter send answer", "esc cancel"} {
+			for _, want := range questionWants {
 				if !strings.Contains(questions, want) {
 					t.Fatalf("questions frame missing %q at %dx%d:\n%s", want, size.cols, size.rows, s.tail(2000))
 				}
 			}
 			s.send("Use table tests and handle division by zero.\r")
 			s.waitFor("Review the execution brief", 5*time.Second)
+			briefWants := []string{"a approve", "e edit", "esc cancel"}
+			waitLabels(0, 5*time.Second, briefWants...)
 			brief := s.output()
-			for _, want := range []string{"a approve", "e edit", "esc cancel"} {
+			for _, want := range briefWants {
 				if !strings.Contains(brief, want) {
 					t.Fatalf("brief frame missing %q at %dx%d:\n%s", want, size.cols, size.rows, s.tail(2000))
 				}
 			}
 			s.send("a")
 			s.waitFor("Approve execution", 5*time.Second)
+			approvalWants := []string{"Destination model", "Setup mode", "approval", "enter approve & run", "esc brief"}
+			waitLabels(0, 5*time.Second, approvalWants...)
 			approval := s.output()
-			for _, want := range []string{"Destination model", "Setup mode", "approval", "enter approve & run", "esc brief"} {
+			for _, want := range approvalWants {
 				if !strings.Contains(approval, want) {
 					t.Fatalf("approval frame missing %q at %dx%d:\n%s", want, size.cols, size.rows, s.tail(2000))
 				}
 			}
 			s.send("\r")
 			s.waitFor("Run completed", 6*time.Second)
+			runWants := []string{"TIMELINE", "Evidence", "synthetic"}
+			waitLabels(0, 6*time.Second, runWants...)
 			runFrame := s.output()
-			for _, want := range []string{"TIMELINE", "Evidence", "synthetic"} {
+			for _, want := range runWants {
 				if !strings.Contains(strings.ToLower(runFrame), strings.ToLower(want)) {
 					t.Fatalf("run frame missing %q at %dx%d:\n%s", want, size.cols, size.rows, s.tail(2000))
 				}
@@ -247,8 +263,10 @@ func TestPTYGuidedDemoFlowMultipleSizes(t *testing.T) {
 			from := len(s.output())
 			s.send("s")
 			s.waitForSince("Run summary", from, 4*time.Second)
+			summaryWants := []string{"Completed (observed)", "Remaining / unresolved"}
+			waitLabels(from, 4*time.Second, summaryWants...)
 			summary := s.output()[from:]
-			for _, want := range []string{"Completed (observed)", "Remaining / unresolved"} {
+			for _, want := range summaryWants {
 				if !strings.Contains(summary, want) {
 					t.Fatalf("summary frame missing %q at %dx%d:\n%s", want, size.cols, size.rows, s.tail(2000))
 				}

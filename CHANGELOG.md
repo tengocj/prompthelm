@@ -38,3 +38,26 @@ semantic versioning.
     PTY integration tests at 80x24, 120x40, and 64x20.
   - Public documentation, least-privilege CI workflow, local release checks, and
     project-local review skills.
+  - Hardened read-only planner contract: untrusted-data delimiters across task,
+    transcript, and prior brief; required objective/steps/acceptance; capped,
+    deduplicated questions; risk and final-report guidance; isolated-directory
+    validation; adapter flag probing; context-aware offline demo revisions and
+    hands-free three-round fallback.
+  - Reconcile handoff around one exact editable execution prompt: direct edits,
+    conversational refinement with delta/undo, copy/save, approval binding over
+    all material inputs, invalidation on change, resume/session binding, and
+    duplicate-start guards for manual and hands-free runs.
+  - Live run overview with stable phase/elapsed/model/token header, nested agent
+    tree and drill-down, plan/tests/changes/diffs/commits/events/logs views,
+    collapsed repeated events, sanitized retained logs, workspace-verified
+    session evidence, explicit planned step boundaries, and honest separation of
+    OpenCode model turns from planned step completion.
+  - Steering with approved-prompt inspection, explicit stop-and-wait for live
+    runs, follow-up deltas, approval reset, compatible session resume or visible
+    fresh-continuation reason, and persisted outcome summaries for cancelled and
+    failed runs.
+  - Verification matrix with fake Codex/Claude/OpenCode CLIs covering both
+    planners, manual/hands-free delivery, exact prompt bytes, duplicate
+    prevention, conflicting Git prose, multiple model turns per step, denied
+    permissions, missing data, recovery, interruption/continuation, and Git
+    policies, plus multi-size/no-color/mouse/PTY coverage.

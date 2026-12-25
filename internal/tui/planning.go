@@ -1495,7 +1495,10 @@ func (m *Model) approvalMeta() []string {
 	out = append(out, m.metaWrapped("Permissions        ", permNote, "")...)
 	policy := gitPolicyLabel(m.svc.Settings)
 	effectiveAuto := policy != settings.GitPolicyOff && !m.isDemoExecution()
-	autoNote := " (off by default; commits only changed paths after a completed run · policy " + policy + ")"
+	autoNote := " (off by default; commits changed paths after a completed run · policy " + policy + ")"
+	if policy == settings.GitPolicyStep {
+		autoNote = " (off by default; commits at explicit verified step boundaries plus trailing changes at finalization · policy step)"
+	}
 	if m.isDemoExecution() {
 		autoNote = " (off by default; offline demo writes nothing · policy off)"
 	}

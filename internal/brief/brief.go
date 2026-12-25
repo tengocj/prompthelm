@@ -67,7 +67,7 @@ func CommitPolicyText(policy string) string {
 	case GitPolicyEnd:
 		return "Leave changes uncommitted. PromptHelm creates one commit of changed paths after a completed run."
 	case GitPolicyStep:
-		return "Leave changes uncommitted. PromptHelm commits changed paths only at explicit verified step boundaries."
+		return "Leave changes uncommitted. PromptHelm commits changed paths at explicit verified step boundaries and commits trailing changes at finalization."
 	default:
 		return "Do not commit. Leave changes in the working tree for review."
 	}

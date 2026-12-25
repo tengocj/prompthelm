@@ -1824,7 +1824,7 @@ func (m *Model) viewHelp() string {
 	body = append(body, "")
 	body = append(body, m.st.Heading.Render("Evidence"))
 	add("  Test results are labelled reported unless run by Git/PromptHelm.")
-	add("  Commits and working-tree changes are Git-verified observations; step commits carry their step.")
+	add("  Commits and working-tree changes are Git-verified observations; step commits carry their step. Model turns ≠ planned steps.")
 	add("  Usage/cost show unknown when the provider supplies none; step usage and scoped session totals are separate.")
 	add("  /sessions discovers workspace-verified OpenCode sessions; attaching one records session evidence apart from streamed usage.")
 	add("  /logs shows the detailed sanitized log separately within retention/privacy limits.")
