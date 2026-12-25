@@ -462,7 +462,7 @@ func (m *Model) startPlanning(revision bool, taskForRequest string) tea.Cmd {
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancelPlan = cancel
 	m.planElapsed = m.now()
-	m.planEvents = nil
+	m.resetPlanningLifecycle()
 	m.errMsg = ""
 	m.status = ""
 	m.mode = ModeThinking
@@ -703,14 +703,13 @@ func (m *Model) viewThinking() string {
 		m.st.Text.Render(fmt.Sprintf("Elapsed %s · read-only · tool-restricted · isolated directory", elapsed)),
 		m.st.Muted.Render(fmt.Sprintf("Context: %d file(s) · %s copied into a clean temp dir", len(m.selected), humanSize(m.selectedBytes()))),
 		m.st.Muted.Render("The planner never sees your working tree unless you selected files."),
-		"",
 	}
 	if m.followUpActive() && m.pendingResume != nil {
 		target := redact.SanitizeLine(m.pendingResume.ID)
 		body = append(body, m.st.Accent.Render("Follow-up refinement uses sanitized evidence from run "+target+" (original intent, completed/remaining/failed/blocked, tests, Git paths)."))
 		body = append(body, m.st.Muted.Render("Completed work is preserved; the refined brief stays editable before approval."))
-		body = append(body, "")
 	}
+	body = append(body, m.planningLifecycleLines(max(10, m.w-2), m.now())...)
 	if m.isDemoPlanner() {
 		body = append(body, m.st.Accent.Render("Offline demo planner — deterministic scripted reply, no model call."))
 	} else {

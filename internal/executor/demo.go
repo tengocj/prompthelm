@@ -2,12 +2,32 @@ package executor
 
 import (
 	"context"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/prompthelm/prompthelm/internal/event"
 	"github.com/prompthelm/prompthelm/internal/redact"
 )
+
+// demoPace returns the delay between synthetic demo events. It defaults to the
+// historical 110ms so the interactive demo is observable, and can be tuned
+// with PROMPTHELM_DEMO_PACE (for deterministic fast tests or a slower demo).
+func demoPace() time.Duration {
+	const fallback = 110 * time.Millisecond
+	raw := strings.TrimSpace(os.Getenv("PROMPTHELM_DEMO_PACE"))
+	if raw == "" {
+		return fallback
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 {
+		return fallback
+	}
+	if d > 2*time.Second {
+		d = 2 * time.Second
+	}
+	return d
+}
 
 // DemoRun emits a scripted, clearly synthetic event stream for the offline
 // guided demo. It never spawns a process, calls a model, or touches Git.
@@ -31,11 +51,20 @@ func DemoRun(ctx context.Context, req RunRequest) RunResult {
 	}
 	rootID := "executor:" + rootName
 	res.SessionID = sessionID
+	pace := demoPace()
 	sleep := func() bool {
+		if pace <= 0 {
+			select {
+			case <-ctx.Done():
+				return false
+			default:
+				return true
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return false
-		case <-time.After(110 * time.Millisecond):
+		case <-time.After(pace):
 			return true
 		}
 	}

@@ -360,9 +360,11 @@ func TestCodexPlanQuestionsThenBrief(t *testing.T) {
 		case event.Reasoning:
 			sawReasoning = true
 		case event.Info:
-			sawInfo = true
-			if ev.Name != "todo_list" {
-				t.Errorf("info name = %q", ev.Name)
+			if ev.Name != "lifecycle" {
+				sawInfo = true
+				if ev.Name != "todo_list" {
+					t.Errorf("info name = %q", ev.Name)
+				}
 			}
 		}
 	}

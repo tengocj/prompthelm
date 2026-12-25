@@ -181,6 +181,14 @@ type Model struct {
 	planID       int
 	cancelPlan   context.CancelFunc
 	planElapsed  time.Time
+	planSignals  map[string]bool
+	planLastSig  time.Time
+	planFirstSig time.Time
+	planStage    map[string]string
+	planStageOrd []string
+	planWarnings []string
+	planRetries  int
+	planTools    int
 	tickSeq      int
 	spinnerFrame int
 
@@ -608,12 +616,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.reqID != m.planID {
 			return m, nil
 		}
-		if msg.ev.Text != "" {
-			m.planEvents = append(m.planEvents, formatClock(msg.ev.Time)+" "+string(msg.ev.Type)+" "+redact.SanitizeLine(msg.ev.Text))
-			if len(m.planEvents) > 8 {
-				m.planEvents = m.planEvents[len(m.planEvents)-8:]
-			}
+		if m.mode != ModeThinking {
+			// Late events arriving after completion/cancellation are ignored.
+			return m, nil
 		}
+		m.observePlanningEvent(msg.ev)
 		if m.planCh != nil {
 			return m, m.waitPlanEvent(m.planCh, m.planID)
 		}
@@ -625,6 +632,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.planCh = nil
 		m.cancelPlan = nil
+		// Advance the request id so late stream events from this turn cannot
+		// append to the next screen or a subsequent planning turn.
+		m.planID++
 		return m, m.handlePlanDone(msg)
 
 	case execEventMsg:

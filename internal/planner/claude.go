@@ -75,10 +75,21 @@ func (c *Claude) LoginCommand() (string, []string, bool) {
 
 // Plan runs Claude Code in non-interactive read-only mode and parses its
 // JSON/stream-json/text output into a brief reply.
-func (c *Claude) Plan(ctx context.Context, req Request) (Response, error) {
+func (c *Claude) Plan(ctx context.Context, req Request) (resp Response, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	lc := newPlannerLifecycle(req, claudeAgentID)
+	defer func() {
+		if err == nil {
+			return
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			lc.Cancel(err)
+			return
+		}
+		lc.Fail(err)
+	}()
 	caps := c.Probe(ctx)
 	if !caps.Installed || caps.Path == "" {
 		if caps.Err != "" {
@@ -98,7 +109,10 @@ func (c *Claude) Plan(ctx context.Context, req Request) (Response, error) {
 		return Response{}, err
 	}
 
-	stream := &claudeStream{req: req, mode: mode, toolNames: make(map[string]string)}
+	lc.ContextReady(len(req.Context), req.Revision, req.FollowUp != nil)
+	lc.Launching("Claude Code")
+
+	stream := &claudeStream{req: req, mode: mode, toolNames: make(map[string]string), life: lc}
 	spec := proc.Spec{
 		Path:         caps.Path,
 		Args:         args,
@@ -107,6 +121,11 @@ func (c *Claude) Plan(ctx context.Context, req Request) (Response, error) {
 		MaxLineBytes: maxStreamLine,
 		MaxTailBytes: maxStreamTail,
 		OnStdoutLine: stream.handleLine,
+		OnStderrLine: func(line string) { lc.Stderr(line) },
+		OnStart: func(pid, pgid int) {
+			lc.CLIStarted(pid, pgid)
+			lc.WaitingFirstResponse()
+		},
 	}
 
 	started := time.Now()
@@ -125,7 +144,7 @@ func (c *Claude) Plan(ctx context.Context, req Request) (Response, error) {
 	}
 
 	snap, parseErr := stream.finish()
-	resp := Response{
+	resp = Response{
 		Raw:        snap.finalText,
 		SessionID:  snap.sessionID,
 		Usage:      snap.usage,
@@ -139,6 +158,7 @@ func (c *Claude) Plan(ctx context.Context, req Request) (Response, error) {
 		if cancelErr == nil {
 			cancelErr = errors.New("planning cancelled")
 		}
+		lc.Cancel(cancelErr)
 		return resp, cancelError(cancelErr, resp.StderrTail)
 	}
 	if parseErr == nil && (res.Err != nil || !res.IsSuccess()) {
@@ -171,11 +191,16 @@ func (c *Claude) Plan(ctx context.Context, req Request) (Response, error) {
 		return resp, fmt.Errorf("claude returned no result%s", formatDetail(detail))
 	}
 
+	lc.ValidatingReply()
 	reply, err := brief.ParsePlannerReply(snap.finalText)
 	if err != nil {
 		return resp, fmt.Errorf("parse planner reply: %w", err)
 	}
 	resp.Reply = reply
+	lc.Ready(map[string]any{
+		"reply_kind":  string(reply.Kind),
+		"events_seen": resp.EventsSeen,
+	})
 	return resp, nil
 }
 
@@ -285,7 +310,8 @@ type claudeSnapshot struct {
 }
 
 type claudeStream struct {
-	mu sync.Mutex
+	mu   sync.Mutex
+	life *plannerLifecycle
 
 	req    Request
 	mode   string
@@ -347,6 +373,18 @@ func (s *claudeStream) handleLine(line string) {
 	events := s.applyEnvelopeLocked(&env)
 	s.mu.Unlock()
 
+	switch env.Type {
+	case "system":
+		if env.Subtype == "init" || env.SessionID != "" {
+			s.life.SessionStarted("Claude", env.SessionID)
+		}
+	case "assistant", "stream_event":
+		s.life.TurnStarted("Claude")
+	case "result":
+		if env.SessionID != "" {
+			s.life.SessionStarted("Claude", env.SessionID)
+		}
+	}
 	for _, out := range events {
 		s.dispatch(out)
 	}
@@ -522,10 +560,13 @@ func (s *claudeStream) dispatch(ev event.Event) {
 	ev.Time = time.Now()
 	if ev.Data == nil {
 		ev.Data = make(map[string]any)
-	} else {
-		// copy caller data map is local to this event
 	}
 	ev.Data["role"] = "planner"
+	annotateProviderEvent(&ev)
+	if s.life != nil {
+		s.life.Dispatch(ev)
+		return
+	}
 
 	s.mu.Lock()
 	s.seq++
@@ -560,6 +601,9 @@ func (s *claudeStream) finish() (claudeSnapshot, error) {
 				events = append(events, s.applyEnvelopeLocked(&env)...)
 			}
 			s.mu.Unlock()
+			if env.SessionID != "" {
+				s.life.SessionStarted("Claude", env.SessionID)
+			}
 			for _, out := range events {
 				s.dispatch(out)
 			}

@@ -87,10 +87,21 @@ func (c *Codex) LoginCommand() (string, []string, bool) {
 
 // Plan runs Codex non-interactively in read-only mode and parses its JSONL
 // event stream into a brief reply.
-func (c *Codex) Plan(ctx context.Context, req Request) (Response, error) {
+func (c *Codex) Plan(ctx context.Context, req Request) (resp Response, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	lc := newPlannerLifecycle(req, codexAgentID)
+	defer func() {
+		if err == nil {
+			return
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			lc.Cancel(err)
+			return
+		}
+		lc.Fail(err)
+	}()
 	caps := c.Probe(ctx)
 	if !caps.Installed || caps.Path == "" {
 		if caps.Err != "" {
@@ -110,7 +121,10 @@ func (c *Codex) Plan(ctx context.Context, req Request) (Response, error) {
 		return Response{}, err
 	}
 
-	stream := &codexStream{req: req}
+	lc.ContextReady(len(req.Context), req.Revision, req.FollowUp != nil)
+	lc.Launching("Codex CLI")
+
+	stream := &codexStream{req: req, life: lc}
 	spec := proc.Spec{
 		Path:         caps.Path,
 		Args:         args,
@@ -119,6 +133,11 @@ func (c *Codex) Plan(ctx context.Context, req Request) (Response, error) {
 		MaxLineBytes: maxStreamLine,
 		MaxTailBytes: maxStreamTail,
 		OnStdoutLine: stream.handleLine,
+		OnStderrLine: func(line string) { lc.Stderr(line) },
+		OnStart: func(pid, pgid int) {
+			lc.CLIStarted(pid, pgid)
+			lc.WaitingFirstResponse()
+		},
 	}
 
 	started := time.Now()
@@ -129,7 +148,7 @@ func (c *Codex) Plan(ctx context.Context, req Request) (Response, error) {
 	}
 
 	snap := stream.snapshot()
-	resp := Response{
+	resp = Response{
 		Raw:        snap.finalText,
 		SessionID:  snap.threadID,
 		Usage:      snap.usage,
@@ -155,6 +174,7 @@ func (c *Codex) Plan(ctx context.Context, req Request) (Response, error) {
 		if cancelErr == nil {
 			cancelErr = errors.New("planning cancelled")
 		}
+		lc.Cancel(cancelErr)
 		return resp, cancelError(cancelErr, resp.StderrTail)
 	}
 	if res.Err != nil || !res.IsSuccess() {
@@ -184,11 +204,16 @@ func (c *Codex) Plan(ctx context.Context, req Request) (Response, error) {
 		return resp, fmt.Errorf("codex returned no agent_message%s", formatDetail(detail))
 	}
 
+	lc.ValidatingReply()
 	reply, err := brief.ParsePlannerReply(snap.finalText)
 	if err != nil {
 		return resp, fmt.Errorf("parse planner reply: %w", err)
 	}
 	resp.Reply = reply
+	lc.Ready(map[string]any{
+		"reply_kind":  string(reply.Kind),
+		"events_seen": resp.EventsSeen,
+	})
 	return resp, nil
 }
 
@@ -284,6 +309,7 @@ type codexSnapshot struct {
 type codexStream struct {
 	mu                    sync.Mutex
 	multiAgentNoticeShown bool
+	life                  *plannerLifecycle
 
 	req        Request
 	seq        int
@@ -316,6 +342,12 @@ func (s *codexStream) handleLine(line string) {
 	events := s.applyLocked(&ev)
 	s.mu.Unlock()
 
+	switch ev.Type {
+	case "thread.started":
+		s.life.SessionStarted("Codex", ev.ThreadID)
+	case "turn.started":
+		s.life.TurnStarted("Codex")
+	}
 	for _, out := range events {
 		s.dispatch(out)
 	}
@@ -422,6 +454,11 @@ func (s *codexStream) dispatch(ev event.Event) {
 		ev.Data = make(map[string]any)
 	}
 	ev.Data["role"] = "planner"
+	annotateProviderEvent(&ev)
+	if s.life != nil {
+		s.life.Dispatch(ev)
+		return
+	}
 
 	s.mu.Lock()
 	s.seq++

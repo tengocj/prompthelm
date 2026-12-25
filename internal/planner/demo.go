@@ -2,6 +2,8 @@ package planner
 
 import (
 	"context"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -9,6 +11,8 @@ import (
 	"github.com/prompthelm/prompthelm/internal/event"
 	"github.com/prompthelm/prompthelm/internal/redact"
 )
+
+const demoAgentID = "planner:demo"
 
 // Demo is the fully offline, deterministic guided planner. It never runs a
 // subprocess or touches the network.
@@ -43,10 +47,10 @@ func (d *Demo) Plan(ctx context.Context, req Request) (Response, error) {
 		ctx = context.Background()
 	}
 	started := time.Now()
-	select {
-	case <-ctx.Done():
-		return Response{}, ctx.Err()
-	default:
+	lc := newPlannerLifecycle(req, demoAgentID)
+	if err := ctx.Err(); err != nil {
+		lc.Cancel(err)
+		return Response{}, err
 	}
 	emit := func(e event.Event) {
 		if req.OnEvent == nil {
@@ -61,7 +65,7 @@ func (d *Demo) Plan(ctx context.Context, req Request) (Response, error) {
 		e.Reported = true
 		req.OnEvent(e)
 	}
-	emit(event.Event{Type: event.AgentStarted, AgentID: "planner:demo", Name: "demo planner", Status: "active", Text: "offline planning turn", Data: map[string]any{"role": "planner"}})
+	emit(event.Event{Type: event.AgentStarted, AgentID: demoAgentID, Name: "demo planner", Status: "active", Text: "offline planning turn", Data: map[string]any{"role": "planner"}})
 
 	baseTask := req.Task
 	for _, t := range req.Transcript {
@@ -70,6 +74,74 @@ func (d *Demo) Plan(ctx context.Context, req Request) (Response, error) {
 			break
 		}
 	}
+	sessionID := "demo-" + event.Hash(baseTask)[:12]
+
+	pace := demoPaceDuration()
+	cancel := func() (Response, error) {
+		err := ctx.Err()
+		if err == nil {
+			err = context.Canceled
+		}
+		lc.Cancel(err)
+		return Response{}, err
+	}
+	waitStep := func() bool {
+		if err := ctx.Err(); err != nil {
+			return false
+		}
+		if pace <= 0 {
+			return true
+		}
+		return waitDemoPace(ctx, pace)
+	}
+
+	lc.ContextReady(len(req.Context), req.Revision, req.FollowUp != nil)
+	if !waitStep() {
+		return cancel()
+	}
+	lc.Launching("offline demo planner")
+	if !waitStep() {
+		return cancel()
+	}
+	lc.BuiltinStarted("Offline demo planner")
+	if !waitStep() {
+		return cancel()
+	}
+	lc.WaitingFirstResponse()
+	if !waitStep() {
+		return cancel()
+	}
+	lc.SessionStarted("Offline demo", sessionID)
+	if !waitStep() {
+		return cancel()
+	}
+	lc.TurnStarted("Offline demo")
+	if !waitStep() {
+		return cancel()
+	}
+	for _, tool := range []string{"inspect_context", "draft_reply"} {
+		lc.Dispatch(event.Event{
+			Type:   event.ToolStarted,
+			Name:   tool,
+			Status: "in_progress",
+			Text:   tool + " started",
+			Data:   map[string]any{"synthetic": true},
+		})
+		if !waitStep() {
+			return cancel()
+		}
+		lc.Dispatch(event.Event{
+			Type:   event.ToolCompleted,
+			Name:   tool,
+			Status: "completed",
+			Text:   tool + " completed",
+			Data:   map[string]any{"synthetic": true},
+		})
+		if !waitStep() {
+			return cancel()
+		}
+	}
+
 	var reply brief.PlannerReply
 	rawPreview := ""
 	if req.FollowUp != nil && req.Revision && req.PreviousBrief != nil {
@@ -129,7 +201,12 @@ func (d *Demo) Plan(ctx context.Context, req Request) (Response, error) {
 		reply = brief.PlannerReply{Kind: "brief", Brief: &b, Message: "Demo brief generated offline."}
 		rawPreview = "demo brief"
 	}
-	emit(event.Event{Type: event.AgentCompleted, AgentID: "planner:demo", Name: "demo planner", Status: "done", Text: "offline planning reply ready", Data: map[string]any{"role": "planner"}})
+	emit(event.Event{Type: event.AgentCompleted, AgentID: demoAgentID, Name: "demo planner", Status: "done", Text: "offline planning reply ready", Data: map[string]any{"role": "planner"}})
+	lc.ValidatingReply()
+	if !waitStep() {
+		return cancel()
+	}
+	lc.Ready(map[string]any{"reply_kind": string(reply.Kind)})
 	usage := event.Usage{
 		InputTokens:  event.Int64(420),
 		OutputTokens: event.Int64(180),
@@ -138,10 +215,52 @@ func (d *Demo) Plan(ctx context.Context, req Request) (Response, error) {
 	return Response{
 		Reply:     reply,
 		Raw:       rawPreview,
-		SessionID: "demo-" + event.Hash(baseTask)[:12],
+		SessionID: sessionID,
 		Usage:     &usage,
 		Duration:  time.Since(started),
 	}, nil
+}
+
+// demoPaceDuration reads PROMPTHELM_DEMO_PACE (a Go duration such as "250ms",
+// or a plain integer interpreted as milliseconds). It defaults to zero so
+// existing tests and interactive use stay fast unless pacing is requested.
+func demoPaceDuration() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("PROMPTHELM_DEMO_PACE"))
+	if raw == "" {
+		return 0
+	}
+	var d time.Duration
+	if parsed, err := time.ParseDuration(raw); err == nil {
+		d = parsed
+	} else if ms, err := strconv.Atoi(raw); err == nil {
+		d = time.Duration(ms) * time.Millisecond
+	} else {
+		return 0
+	}
+	if d <= 0 {
+		return 0
+	}
+	const maxDemoPace = 10 * time.Second
+	if d > maxDemoPace {
+		d = maxDemoPace
+	}
+	return d
+}
+
+// waitDemoPace sleeps for d while respecting context cancellation. It returns
+// false when the context is cancelled before the timer fires.
+func waitDemoPace(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return ctx.Err() == nil
+	}
 }
 
 func hasUserAnswer(transcript []Turn) bool {
