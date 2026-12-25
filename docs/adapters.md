@@ -45,15 +45,19 @@ Contract:
 
 Adapters:
 
-- **Codex CLI** (`codex`) — `codex exec --json --sandbox read-only ...` in a clean
-  isolated dir, adding `--ignore-user-config` when advertised; existing
+- **Codex CLI** (`codex`) — `codex exec --json` with `--sandbox read-only` (or
+  `-s read-only`) and the prompt on stdin via `-`, in a clean isolated dir. It
+  adds `--color never`, `--ignore-user-config`, `--ephemeral`,
+  `--skip-git-repo-check`, `-C`/`--cd`, and `-m`/`--model` when advertised, and
+  fails closed if `--json` or a read-only sandbox flag is missing; existing
   `codex login` auth reused; interactive login via `codex login` only on
   explicit request.
-- **Claude Code** (`claude`) — `claude -p` with `--tools Read,Glob,Grep` (required;
-  `--allowedTools` alone does not restrict write tools), plus `--permission-mode
-  plan`, `--restricted`, and `--permission-prompts none` when advertised;
-  existing auth reused; interactive login via `claude auth login` only on
-  explicit request.
+- **Claude Code** (`claude`) — `claude -p` (or `--print`) with
+  `--tools Read,Glob,Grep` (required; `--allowedTools` alone does not restrict
+  write tools), plus `--permission-mode plan`, `--restricted`,
+  `--permission-prompts none`, `--no-session-persistence`, stream JSON output,
+  and `--model` when advertised; existing auth reused; interactive login via
+  `claude auth login` only on explicit request.
 - **Demo** (`demo`) — built-in deterministic offline planner: two clarifying
   questions, context-aware brief generation, and revision support. No
   CLI/network.
@@ -98,13 +102,16 @@ opencode run --format json [--model <provider/model[#variant]>] \
 - **Stream parsing** consumes JSONL from `opencode run --format json` and
   normalizes: `step_start`, `text`, `reasoning`, `tool_use` (including delegated
   child agents and reported tests), retry/error events, background waits, and
-  `step_finish` (usage/cost). `step_start`/`step_finish` are tagged as model
-  turns (`Run.ModelTurns`), merge usage into `Run.Usage`, and never create or
-  complete planned steps (`Run.Steps`); only explicit correlated planned step
-  boundaries do. Unknown event types
-  and plain stdout are tolerated as sanitized info events. Events are deduped by
-  stable IDs/hash keys and scoped to the run ID. Callback emission is serialized
-  so stdout/stderr concurrency is race-free.
+  `step_finish` (usage/cost). Incremental `text`/`reasoning` deltas are
+  accumulated by message/part identity into one sanitized event per contiguous
+  segment instead of one row per token chunk. `step_start`/`step_finish` are
+  tagged as model turns (`Run.ModelTurns`), merge usage into `Run.Usage`, and
+  never create or complete planned steps (`Run.Steps`); only explicit correlated
+  planned step boundaries do. Unknown event types and plain stdout are tolerated
+  as sanitized info events. Events are deduped by stable IDs/hash keys
+  (including timestamp, payload data, and usage when no provider ID exists) and
+  scoped to the run ID. Callback emission is serialized so stdout/stderr
+  concurrency is race-free.
 - **Git evidence and commits** — Git observation runs against the pre-run
   snapshot regardless of policy. Policy `off` only reports; `end` commits
   remaining changed non-pre-existing paths after a completed run; `step`
@@ -116,14 +123,16 @@ opencode run --format json [--model <provider/model[#variant]>] \
   their step index/subject. Path staging is explicit; pre-existing dirty paths
   are not swept in; duplicate hashes are deduped.
 - **Session discovery and usage** — `DiscoverSessions` lists sessions whose
-  directory matches the workspace through the OpenCode session interface;
-  `FetchSession` verifies the same workspace scope and reads one session's
-  provider-reported usage/cost. Missing fields keep `Known` false so the UI
-  renders `unknown` rather than zero. Helpers are read-only, bounded, reject
-  non-loopback HTTP URLs/redirects, and never read credential files; an owned
-  local server is started only for an explicit query when needed and closed
-  afterwards. UI attaches session totals as separate `Session (scoped)`
-  evidence, never summed with streamed usage.
+  directory matches the workspace with `opencode session list --format json`;
+  `FetchSession` verifies the same workspace scope via `opencode session export
+  <id>` and reads one session's provider-reported usage/cost. Missing fields
+  keep `Known` false so the UI renders `unknown` rather than zero. Helpers are
+  read-only, bounded, reject non-loopback HTTP URLs/redirects, and never read
+  credential files; an owned local server is started only for an explicit query
+  when needed and closed afterwards, sending Basic auth when the server prints a
+  password or `OPENCODE_PASSWORD` / `OPENCODE_SERVER_PASSWORD` is set. UI
+  attaches session totals as separate `Session (scoped)` evidence, never summed
+  with streamed usage.
 - **Exact prompt delivery** — the approved execution prompt bytes are passed as
   one argument after `--` (no shell). Fake-CLI tests assert byte equality for
   manual, hands-free, interrupted/continuation, and resumed runs, and verify

@@ -49,7 +49,10 @@ approval, and reports only observed evidence from OpenCode and Git.
    the next screen; percentages and progress are never invented. In opt-in
    hands-free setup mode, clarification rounds are auto-answered (up to three)
    with explicitly logged assumptions recorded as events; the flow then moves
-   to approval automatically.
+   to approval automatically and, on a trusted workspace with a destination
+   model (or demo) and resolved Auto routing, starts immediately with the
+   approval hash still persisted. Otherwise it pauses on approval with the
+   reason visible.
 3. **Brief review** — the brief is editable (title, objective, scope,
    out-of-scope, constraints, ordered steps, acceptance criteria, tests, commit
    policy, assumptions, risks, final-report guidance) with direct edits, undo,
@@ -169,7 +172,8 @@ Automated tests keep the contract honest without paid provider calls:
   `internal/tui/provider_flow_test.go` and `internal/tui/verification_test.go`
   plus adapter contract tests in `internal/planner` and `internal/executor`.
   They assert failure modes, capability flags, permission hints, model turns,
-  session discovery/resume, and missing data.
+  streaming delta accumulation and dedup, session discovery/resume, and missing
+  data. Live provider accounts and paid model calls are not exercised.
 - **End-to-end flows** — `TestVerification*` in `internal/tui/verification_test.go`
   drives informal task → clarification → refinement → approval → exact
   OpenCode delivery for both planners with manual and hands-free paths. It
@@ -211,12 +215,17 @@ Automated tests keep the contract honest without paid provider calls:
 
 - Global config: `<config>/config.json` (`0600`, atomic temp+fsync+rename,
   directory `0700`).
-- Data: `<data>/runs/*.json` journals, `<data>/briefs/*.md` saved briefs,
-  optional `<data>/runs/*.transcript.txt`, durable per-workspace follow-up
-  queues `<data>/queues/<workspace-hash>.json` (plus a short-lived `.lock`),
-  temporary `<data>/tmp/`.
+- Data: `<data>/runs/*.json` journals, `<data>/transcripts/*.json` opt-in
+  redacted transcripts, `<data>/briefs/*.md` saved briefs (follow-ups saved as
+  `<run-id>-follow-up.md`), durable per-workspace follow-up queues
+  `<data>/queues/<workspace-hash>.json` (plus a short-lived `.lock`),
+  `<data>/draft.txt` persisted Home composer draft, and temporary
+  `<data>/tmp/` planner staging directories (`prompthelm-plan-*`, falling back
+  to the system temp directory when no data dir is available; removed after
+  planning).
 - Run journals are bounded by `retention.max_events`, pruned by
-  `retention.max_runs` and `retention.max_disk_mb`; pruning keeps the active run.
+  `retention.max_runs` and `retention.max_disk_mb`; pruning keeps the active run
+  and removes orphan transcripts.
 - Environment overrides: `PROMPTHELM_CONFIG_DIR`, `PROMPTHELM_DATA_DIR`,
   `XDG_CONFIG_HOME`, `XDG_DATA_HOME`.
 

@@ -68,6 +68,8 @@ claude -p --output-format stream-json --verbose \
 
 Prompt can be positional (after flags) or read from stdin when no positional prompt is given; stdin-prompt behavior in print mode is **[D]** here and should be confirmed by the live probe.
 
+PromptHelm's adapter requires `--tools` (failing with guidance if absent), passes the prompt on stdin, and adds `--permission-mode plan`, `--restricted`, `--permission-prompts none`, `--no-session-persistence`, and `--model` only when advertised; it uses `--output-format stream-json --verbose` (otherwise `json`, or plain text) based on advertised flags and does not pass `--allowedTools`.
+
 `stream-json` contract (NDJSON):
 
 - **System init** [B fields; D ordering]: `{"type":"system","subtype":"init","session_id":"<id>","claude_code_version":"...","cwd":"...","tools":[...],"model":"...","permissionMode":"plan","mcp_servers":[...],...}`. Use `session_id` for correlation/resume.

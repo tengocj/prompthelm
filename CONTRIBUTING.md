@@ -29,14 +29,22 @@ calls, mutate real auth, or depend on personal credentials or paths.
 - `internal/state` — bounded run model, agents, tests, evidence
 - `internal/planner` — Codex CLI, Claude Code, and offline demo adapters
 - `internal/executor` — OpenCode adapter and synthetic demo executor
+- `internal/routing` — deterministic Auto/manual executor-agent routing
+- `internal/queue` — durable per-workspace FIFO follow-up queue
+- `internal/keepawake` — optional macOS `caffeinate` controller
 - `internal/proc` — safe process-group execution and line splitting
 - `internal/git` — observed repo state, selective auto-commit, diffs
-- `internal/storage` — atomic run journals, retention, paths
+- `internal/storage` — atomic journals, transcripts, briefs, drafts, retention, paths
 - `internal/settings` — validated settings, trust, project overrides
+- `internal/redact` — sanitization, secret redaction, width/truncation helpers
 - `internal/app` — service, doctor, context isolation, demo script
 - `internal/tui` — Bubble Tea model, views, composer, theme, run activity
+- `docs`, `scripts`, `.github` — public docs, local release checks, CI workflow
 - `.opencode/skills` — project-local review skills:
   `terminal-ux-review`, `adapter-contract-testing`, `release-checks`
+
+`bin/` and `dist/` are ignored local build outputs created by
+`scripts/release-check.sh`; do not commit them.
 
 ## Before opening a change
 

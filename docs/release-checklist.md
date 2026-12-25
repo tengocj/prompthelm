@@ -40,7 +40,7 @@ after running the command/evidence and recording the result.
 ## Offline and safety smoke
 
 - [ ] `env PATH=/nonexistent ./bin/prompthelm demo` exits 0 and prints the
-      9-step offline script.
+      13-section offline script.
 - [ ] `env PATH=/nonexistent ./bin/prompthelm doctor --json` exits 0 and reports
       the built-in demo planner as installed and OpenCode missing with setup
       text.

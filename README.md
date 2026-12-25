@@ -60,8 +60,9 @@ go build -o bin/prompthelm ./cmd/prompthelm
 ./bin/prompthelm version
 ```
 
-`bin/` and dependencies are already used by the repository's local release
-checks. Upgrading is the same as installing: pull or update the checkout and run
+`bin/` and `dist/` are ignored local build outputs used by the repository's
+release checks (`scripts/release-check.sh` builds both). Upgrading is the same
+as installing: pull or update the checkout and run
 `go install ./cmd/prompthelm` again.
 
 ## Two-minute offline demo
@@ -80,13 +81,17 @@ You can also launch it with `prompthelm --demo`. In the interactive demo:
    calculator".
 2. The offline planner asks two clarifying questions. Type an answer and press
    `enter`.
-3. Review the editable brief, then press `a` to open approval.
-   Press `h` on the brief or approval screen (or run `/hands-free`) to try
-   opt-in hands-free setup: PromptHelm logs explicit assumptions for the
-   clarification round, auto-enters approval, and runs with the approval hash
-   still recorded.
-4. Press `enter` to approve and run the synthetic executor (it takes about one
-   second).
+3. Review the editable brief, then press `a` to open approval and `enter` to
+   approve and run the synthetic executor. To try opt-in hands-free setup,
+   turn it on before planning (`h` on onboarding or `/hands-free`, or set
+   `hands_free=true`; `h` also toggles it on the brief or approval screen for
+   the current session). PromptHelm logs assumptions for clarification rounds
+   and auto-enters approval; when it was on during planning, on a trusted
+   workspace with a destination model (or the demo), it starts the run
+   immediately, still recording the approval hash. Otherwise it pauses on
+   approval with the reason (untrusted workspace, missing model, or fresh Auto
+   discovery needed).
+4. The synthetic executor runs in about one second.
 5. Watch the run activity: the root task evolves as it delegates to concurrent
    `test-runner` and `reviewer` children, a background `lint: go vet` job
    waits, an approval wait (`demo-perm-1`) is resolved, the first test run
@@ -96,8 +101,10 @@ You can also launch it with `prompthelm --demo`. In the interactive demo:
    - `tab` switches focus between the Agents tree and the timeline.
    - `↑` / `↓` select an agent; `enter` opens its drill-down.
    - `f` opens the filter chooser (`all`, `tools`, `errors`, `text`, `tests`);
-     press a number or arrow then `enter`, or click a row. `esc` cancels;
-     choose `All events` (or `1`) to reset.
+     use arrows or `1`-`5` to move the highlight, then `enter`, or click a row.
+     `esc` cancels; choose `All events` to reset.
+   - `1`-`5` switch monitor tabs (Activity/Logs, Details, Tests, Changes,
+     Commits); `[` / `]` select a plan step.
    - `/` searches observed events; `x` jumps to the failed agent/event.
    - `←` / `→` (or `h` / `l`) fold and expand an agent subtree; clicking a row
      selects it and double-clicking drills in. The mouse wheel scrolls lists and
@@ -116,7 +123,8 @@ You can also launch it with `prompthelm --demo`. In the interactive demo:
    - `/logs` opens the separate sanitized run log built from the bounded
      journal (or the opt-in stored transcript when transcripts are enabled).
    - `d` opens the observed Git diff (`r` opens saved runs, `p` opens the
-     approved prompt).
+     planner payload preview; the exact approved prompt is under `u` /
+     `/steer` with `ctrl+p`, or `v` on brief/approval).
    - `esc` returns to the run or home; `ctrl+c` cancels an active run.
 
 The demo labels its evidence as synthetic: reported tests come from the demo
@@ -133,8 +141,8 @@ prompthelm
 PromptHelm uses the current directory unless you pass `--dir DIR` or set the
 `workspace` setting. On first launch, when no planner has been saved yet, the
 planner selection screen appears (the offline demo is selected by default).
-Installed versions and auth status in the frame below are examples; your probe
-reports what is actually installed:
+Installed versions and auth status in the illustrative frame below are
+examples; your probe reports what is actually installed:
 
 ```text
 ◆ PROMPTHELM │ welcome                                              offline demo
@@ -143,61 +151,80 @@ Turn a conversation into a reviewed coding brief.
 Plan read-only, edit the brief, approve the exact prompt, then run OpenCode.
 
 Choose a planner — only one is required
-  ✓ codex   Codex CLI · read-only plan mode, uses your existing `codex login`
+  ✓ codex   OpenAI via Codex · read-only plan mode, uses your existing `codex login`
     ✓ installed 0.177.3 · auth ok (Logged in using ChatGPT)
-  ✓ claude  Claude Code · read-only plan mode, uses your existing Claude auth
+  ✓ claude  Anthropic via Claude · read-only plan mode, uses your existing Claude auth
     ✓ installed 2.1.334 · auth ok (logged in (api_key))
-▸ ✓ demo    Built in · guided offline demo, no CLI, account, or network
+▸ ✓ demo    Offline demo · built in, guided, no CLI, account, or network
     ✓ installed offline · auth ok (offline demo ready)
 
 Executor   OpenCode · ✓ installed v2.6.7
+Setup      model (choose with m) · agent auto · standard permissions
+Policy     off · setup mode off · scope global · workspace untrusted
 Your workspace: ~/projects/calculator
 
-↑↓ select · enter continue · l login · r probe · t trust · ? help · q quit
+↑↓ select · enter continue · m model · s settings · h hands-free · l login · r probe · t trust · ? help · q quit
 ```
 
-Select a planner with `↑` / `↓` (or `j` / `k`) and press `enter`. On this
-screen and in `/connect`:
+Select a planner with `↑` / `↓` (or `j` / `k`) and press `enter`.
 
+Onboarding keys:
+
+- `m` chooses the destination OpenCode model (`s` opens settings; `h` toggles
+  hands-free setup for this session).
 - `l` runs the official interactive login for the selected planner (`codex
   login` or `claude auth login`). It does not run unless you press `l`.
 - `r` probes installed planners and OpenCode again.
 - `t` reviews and trusts repository overrides when `.prompthelm/config.json`
   exists and is not trusted yet.
-- `?` opens help; `q` quits.
+- `?` opens help; `q` quits; `home` / `end` jump to the first/last planner.
+
+In `/connect`, the planner list has the same `↑`/`↓`, `home`/`end`, `enter`,
+`l`, `r`, `t`, `?`, and `q` keys (without `m`, `s`, or `h`), and `esc` returns
+to Home.
 
 Once a planner is selected, the Home composer opens. The normal flow is:
 
-1. **Describe the task** at the composer. Paste works, `ctrl+j` or `alt+enter`
-   inserts a newline, and `enter` submits. A line starting with `/` runs a slash
-   command instead of a task. `ctrl+k` opens the searchable command palette.
+1. **Describe the task** at the composer. Paste works, `ctrl+j`,
+   `alt+enter`, or `shift+enter` inserts a newline, and `enter` submits. A line
+   starting with `/` runs a slash command instead of a task. `ctrl+k` opens the
+   searchable command palette. `ctrl+u` clears the composer; `esc` preserves a
+   non-empty draft (drafts also persist across restarts).
 2. **Optionally choose context** with `ctrl+o` (or `/context`). PromptHelm
    copies only the files you select (up to 24 files and 128 KiB total, each
-   file up to 128 KiB) into a clean temporary directory at the same relative
-   paths. The planner never sees the rest of your working tree.
+   file up to 128 KiB) into a clean temporary directory (under the PromptHelm
+   data dir's `tmp/`, or the system temp directory when no data dir is
+   available) at the same relative paths. The planner never sees the rest of
+   your working tree.
 3. **Answer clarifying questions** if the planner asks any. `enter` sends the
-   answer; `esc` cancels and restores your task to the composer.
-   While the planner is working, the planning screen shows an observed
+   answer; `esc` cancels and restores your task to the composer; `ctrl+c` also
+   cancels. While the planner is working, the planning screen shows an observed
    lifecycle: the exact planner profile (Codex sandbox, Claude read-only plan
    mode, or the offline demo), stages reported by the adapter, tool/retry
    counts, bounded warnings/stderr, and a silent-wait hint after several
    seconds without output. Duplicate and late events are ignored; no invented
-   percentages are shown. `esc` cancels and keeps the draft in the composer.
+   percentages are shown. `esc` cancels planning and restores the task to the
+   composer; follow-up planning preserves the steer draft and source run.
 4. **Review the brief.** It contains title, objective, scope, out-of-scope,
    constraints, ordered steps, acceptance criteria, tests, commit policy,
-   assumptions, risks/mitigations, and final-report expectations. You can edit a field (`e` or `enter`), ask the planner to
-   revise it (`r`), view the diff (`d`), undo the last edit/revision (`u`),
-   copy the exact execution prompt (`c`), save it (`s`), or view the planner
+   assumptions, risks/mitigations, and final-report expectations. You can edit
+   a field (`e` or `enter`), ask the planner to revise it (`r`), view the diff
+   (`d`), undo the last edit/revision (`u`), copy the exact execution prompt
+   (`c`), save it (`s`), view the exact prompt (`v`), or view the planner
    payload (`p`). Direct edits are preserved on failed revisions and included
    in the previous-brief comparison; a successful revision records an undo
-   snapshot. `esc` cancels planning and restores the task.
+   snapshot. `esc` cancels the brief and restores the task; when reviewing a
+   follow-up, `esc` returns to steer with the draft and source run preserved.
 5. **Approve** with `a`. The approval screen shows the exact prompt, destination
    model, agent and resolved routing decision/rationale/evidence, working
    directory, permissions, Git commit policy, setup mode, planner, selected
-   context, and a short binding hash. Press `enter` to run, or `h` to toggle
-   hands-free setup for this session (the screen then asks you to reconfirm the
-   changed configuration before approving). The same exact prompt is used for
-   approval, copy/save, and the executor input.
+   context, and a short binding hash. Press `enter` or `a` to run, `v` for the
+   exact prompt full-screen, `p` for the planner payload preview, `u` to undo
+   the last brief edit/revision, `t` to review repository trust, `m`/`g`/`w` to
+   choose the model/agent/working directory, or `b`/`esc` to return to the
+   brief. Press `h` to toggle hands-free setup for this session (the screen
+   marks approval changed and asks you to reconfirm before running). The same
+   exact prompt is used for approval, copy/save, and the executor input.
 6. **Watch and inspect the run.** See the
    [live run and agent inspector](#live-run-and-agent-inspector) below. Press
    `s` (or `/summary`) for the persisted end-of-run summary.
@@ -207,9 +234,10 @@ agent, working directory, permissions, Git policy, setup mode, planner, context,
 or trust) invalidates approval and asks you to reconfirm; the binding hash
 changes whenever any material execution input changes. If a remembered hash no
 longer matches the current configuration, approving re-binds it before the run
-starts and persists the exact approved hash on the run. `esc` backs out of screens
-without losing your task. `ctrl+c` cancels active planning or an active run, or
-quits when nothing is running.
+starts and persists the exact approved hash on the run. `esc` backs out of
+screens without losing your task. `ctrl+c` cancels active planning or an active
+run, or quits when nothing is running; on the Brief screen use `esc` instead
+(`ctrl+c` quits when no run is active).
 
 ## Connect Codex/ChatGPT, Claude Code, and OpenCode
 
@@ -230,8 +258,9 @@ always works.
 
 PromptHelm's automated suite verifies probes, argument contracts, output
 parsing, and complete end-to-end flows with fake `codex`, `claude`, and
-`opencode` CLIs in temporary workspaces. Live provider accounts and paid model
-calls are not exercised automatically; verify your own account with
+`opencode` CLIs in temporary workspaces. The live provider paths (real
+Codex/ChatGPT, Claude Code, OpenCode provider accounts, and paid model calls)
+are **not verified by the automated suite**; verify your own installation with
 `prompthelm connect <planner>` and a small task after setting it up.
 
 ### Codex CLI (ChatGPT / Codex login)
@@ -253,9 +282,13 @@ calls are not exercised automatically; verify your own account with
    ```
 
 PromptHelm runs Codex in read-only sandbox mode (`codex exec --json --sandbox
-read-only`) from the clean isolated context directory. It reuses your existing
-Codex login; `prompthelm connect codex --login` runs `codex login` for you only
-when requested.
+read-only`) from the clean isolated context directory, passing the prompt on
+stdin via `-`. It adds `--color never`, `--ignore-user-config`, `--ephemeral`,
+`--skip-git-repo-check`, `-C`/`--cd`, and `-m`/`--model` only when the
+installed CLI advertises them, and fails closed if `--json` or a read-only
+sandbox flag is missing. It reuses your existing Codex login;
+`prompthelm connect codex --login` runs `codex login` for you only when
+requested.
 
 ### Claude Code
 
@@ -275,9 +308,13 @@ when requested.
    prompthelm connect claude
    ```
 
-PromptHelm runs Claude Code in read-only plan mode (`claude -p
---permission-mode plan`) with read-only tool restrictions where supported, from
-the clean isolated context directory. It reuses your existing Claude login;
+PromptHelm runs Claude Code with `claude -p --tools Read,Glob,Grep` from the
+clean isolated context directory. The `--tools` allowlist is required (it
+actually restricts available tools; `--allowedTools` alone would not prevent
+writes). It adds `--permission-mode plan`, `--restricted`,
+`--permission-prompts none`, `--no-session-persistence`, and stream JSON output
+when the installed CLI advertises them, and fails with guidance if `--tools` is
+missing. It reuses your existing Claude login;
 `prompthelm connect claude --login` runs `claude auth login` only when
 requested.
 
@@ -361,13 +398,16 @@ tools you configure:
     `PROMPTHELM_CONFIG_DIR` or `XDG_CONFIG_HOME` as described in
     [Settings and repository overrides](#settings-and-repository-overrides).
   - Data: `~/.local/share/prompthelm` contains bounded run journals
-    (`runs/<run-id>.json`), saved briefs (`briefs/<run-id>.md`), optional
-    redacted transcripts (`transcripts/<run-id>.json`), and the durable
-    per-workspace follow-up queue (`queues/<workspace-hash>.json` plus a
-    short-lived `.lock`). Queue requests, consent snapshots, authorization
-    hashes, attempts, outcomes (summary/tests/Git/tokens), and stale-notice
-    records are sanitized and bounded. Planner context staging directories
-    (`prompthelm-plan-*`) are temporary files under the system temp directory.
+    (`runs/<run-id>.json`), saved briefs (`briefs/<run-id>.md`, or
+    `<run-id>-follow-up.md` for a saved follow-up), optional redacted
+    transcripts (`transcripts/<run-id>.json`), the persisted Home composer
+    draft (`draft.txt`), and the durable per-workspace follow-up queue
+    (`queues/<workspace-hash>.json` plus a short-lived `.lock`). Queue requests,
+    consent snapshots, authorization hashes, attempts, outcomes
+    (summary/tests/Git/tokens), and stale-notice records are sanitized and
+    bounded. Planner context staging directories (`prompthelm-plan-*`) are
+    temporary directories under `<data>/tmp/` (falling back to the system temp
+    directory when no data dir is available) and are removed after planning.
     Override the data root with `PROMPTHELM_DATA_DIR`.
   - Repository overrides: `.prompthelm/config.json` in a workspace, applied
     only after you trust that repository.
@@ -429,7 +469,7 @@ Add a safe divide helper to the calculator
 - Keep existing public behavior unless the objective requires a change.
 ↓ more below — pgdown to scroll
 ◆ Brief ready (v1) — review, edit, or approve
-enter approve & run · h hands-free · ↑↓/pgup/pgdn scroll · m model · g agent …
+enter approve & run · v exact prompt · u undo · h hands-free · t trust · ↑↓/pgup/pgdn scroll · m model · g agent · w working dir · b brief · p payload · esc brief
 ```
 
 From approval:
@@ -442,7 +482,11 @@ From approval:
   edits the working directory. The agent picker starts with `Auto (capability
   routing)` and `(default primary)`, followed by discovered OpenCode agents.
   Changing any of them invalidates approval.
-- `p` shows the exact planner payload; `b` or `esc` returns to the brief.
+- `u` undoes the last brief edit/revision and returns to approval with the
+  approval rebound; `v` opens the exact prompt full-screen (`c` copies the exact
+  bytes; `enter` or `a` approves and runs from there); `p` shows the planner
+  payload preview; `t` reviews repository trust.
+- `b` or `esc` returns to the brief.
 - `↑` / `↓` (or `j` / `k`), `pgup` / `pgdown`, and `space` scroll the prompt.
 
 Permissions:
@@ -472,10 +516,18 @@ points:
   after three rounds, PromptHelm requests a brief one last time and synthesizes
   a scoped fallback brief from the task, context, and assumptions rather than
   blocking on a question screen.
-- The brief is opened automatically in approval; pressing `enter` or letting
-  hands-free continue starts the run once approval is bound.
-- The approval hash is still computed and persisted on the run with
-  `HandsFree: true`, so provenance is never lost.
+- At the end of planning (with hands-free enabled during planning),
+  PromptHelm validates the brief and opens approval automatically. On a trusted
+  workspace with a destination model (or the demo) and resolved Auto routing,
+  it rechecks the approval fingerprint and starts the run immediately; the
+  approval hash is still computed and persisted on the run with
+  `HandsFree: true`, so provenance is never lost. If the workspace is
+  untrusted, no destination model is selected, or Auto routing asks for fresh
+  discovery, it pauses on approval with a visible reason for review. Toggling
+  `h` after the brief is already open updates setup mode and requires
+  reconfirmation, but does not retroactively auto-start that brief.
+- Interactive follow-up refinements stay editable in the brief for review;
+  queued hands-free follow-ups auto-approve through the queue consent flow.
 
 ### Auto agent routing
 
@@ -563,10 +615,12 @@ Commit messages are bounded and derived from the brief title/objective or task
 (`prompthelm: ...` / `prompthelm: step N: label — subject`). History is never
 rewritten: only explicit path staging/commit is used.
 
-Set the policy globally or per trusted repository:
+Set the policy globally or per trusted repository (`--project` writes require
+`prompthelm settings trust --dir DIR` first):
 
 ```sh
 prompthelm settings set git_policy step
+prompthelm settings trust --dir .
 prompthelm settings set git_policy end --project --dir .
 prompthelm settings set hands_free true --project --dir .
 ```
@@ -587,15 +641,18 @@ blockers. Evidence lines separate streamed model-turn usage from scoped session
 totals, list reported tests and Git-verified commits/changes, surface failures
 and skipped Git evidence, and summarize Completed versus Remaining observations.
 Repeated consecutive events collapse into one row with a `×N` count; the full
-unsanitized-free detail remains available in the separate `/logs` view.
+sanitized detail remains available in the separate `/logs` view.
 OpenCode `step_start`/`step_finish` events are model turns, not planned step
 completions; only explicitly correlated planned step boundaries can trigger
 per-step Git commits, and ambiguous/pre-existing changes are skipped with a
 visible reason.
 
-The frames in this section are real offline-demo terminal renders (synthetic
-data), abbreviated to 80 columns where the terminal is wider, with the
-workspace path shortened to `~/projects/calculator`.
+The frames in this section are illustrative, abridged offline-demo views
+(synthetic data), abbreviated to about 80 columns where the terminal is wider,
+with the workspace path shortened to `~/projects/calculator`. They are not
+byte-for-byte captures; run `prompthelm demo --interactive` to see live frames.
+The live run view also renders a clickable monitor tab strip (Activity/Logs,
+Details, Tests, Changes, Commits) omitted from these shortened frames.
 
 At 80x24 the Agents tree, detail/evidence summary, and timeline are stacked:
 
@@ -626,8 +683,8 @@ TIMELINE · ↓ 1 summary — pgdown · all agents · filter=all · 35 event(s)
 tab focus · esc · ↑↓ select/scroll · enter drill · f filter · / search …
 ```
 
-Wider terminals (for example 120x40) use split panes: Agents and evidence on
-the left, focused agent detail and scoped timeline on the right.
+Terminals 100 columns and wider (for example 120x40) use split panes: Agents and
+evidence on the left, focused agent detail and scoped timeline on the right.
 
 ```text
 ◆ PROMPTHELM │ run activity                                                                                 offline demo
@@ -686,12 +743,16 @@ What you can inspect:
   waits, planned pending steps, and observed errors. Long Unicode IDs/workspaces
   and wide rune paths are clipped by display width so labels stay visible at
   64x20; all inspected sizes match color and mono themes.
+- **Monitor tabs:** `1`-`5` (or clicking the tab strip) switch between
+  Activity/Logs, Details, Tests, Changes, and Commits. `[` / `]` select a plan
+  step. On non-activity tabs, `↑` / `↓`, `pgup` / `pgdown` / `space`, `home` /
+  `end` scroll the tab, and `x` returns to Activity while jumping to a failure.
 - **Filter chooser:** `f` (or the Filter action) opens a five-row chooser for
   All/Tools/Errors/Text/Tests with the current choice marked. Use arrows or
-  `1`-`5` then `enter`, or click a row. `esc` cancels without changing the
-  filter; choosing All resets it. Applying a filter preserves the selected
-  agent, focus pane, and scroll position. Resizing closes the chooser and
-  rebuilds click zones so stale rows cannot be hit.
+  `1`-`5` to move the highlight, then `enter`, or click a row. `esc` cancels
+  without changing the filter; choosing All resets it. Applying a filter
+  preserves the selected agent, focus pane, and scroll position. Resizing
+  closes the chooser and rebuilds click zones so stale rows cannot be hit.
 - **Separate sections:** active agents, background jobs, approval waits, and
   inactive/finished agents are shown separately (so a waiting approval or
   background job is not confused with a failed agent).
@@ -738,11 +799,11 @@ Evidence labels:
   or hidden reasoning. Provider text is sanitized and truncated to fit the
   frame.
 - **Usage vs session evidence** — streamed OpenCode `step_finish` usage is
-  shown as `Usage:`; `/sessions` (or `prompthelm` session discovery via the
-  workspace-verified OpenCode session list/export) can attach provider-supplied
-  session totals shown as `Session (scoped): ... · separate from streamed
-  usage`. The two are never summed together, so tokens are not double counted;
-  missing provider fields stay `unknown` instead of rendering as zero.
+  shown as `Usage:`; `/sessions` (workspace-verified OpenCode session
+  discovery) can attach provider-supplied session totals shown as
+  `Session (scoped): ... · separate from streamed usage`. The two are never
+  summed together, so tokens are not double counted; missing provider fields
+  stay `unknown` instead of rendering as zero.
 - **Agent folding and mouse** — `←` / `→` (or `h` / `l`) fold/expand agent
   subtrees; clicking selects, double-clicking opens/chooses, clicking a star in
   the model picker toggles a favorite, and the wheel scrolls lists and run
@@ -772,9 +833,10 @@ Evidence labels:
   by `prompthelm runs show ID`.
 
 While a run is active, `esc` detaches to Home without stopping it (Home shows
-an active-run notice and `/run returns`). `/run` brings you back to it, while
-`/runs` opens the saved-runs browser. `ctrl+c` cancels the active planning or
-run even from another screen.
+an active-run notice; `/run` returns to the active run), while `/runs` opens the
+saved-runs browser. `ctrl+c` cancels the active run even while another
+PromptHelm screen is open over it, and cancels planning or questions on their
+own screens; on the Brief screen use `esc`.
 
 ## Shortcuts
 
@@ -787,64 +849,67 @@ or still holds the untouched demo prefill; otherwise it types into the composer.
 | Key | Action |
 |---|---|
 | `enter` | Submit task / run slash command / send answer |
-| `ctrl+j`, `alt+enter` | Insert a newline in the composer (paste may contain newlines) |
+| `ctrl+j`, `alt+enter`, `shift+enter` | Insert a newline in the composer (paste may contain newlines) |
 | `ctrl+k` | Open the searchable command palette |
 | `ctrl+o` | Open the context picker |
+| `ctrl+u` | Clear the Home composer or active text filter/editor |
+| `ctrl+w` | Delete the previous word in the composer or run search |
 | `?` | Help (when Home composer is empty or demo prefill is untouched) |
 | `/` | At the Home composer: start a slash command; outside text screens: open palette (run activity and agent drill-down use `/` for event search) |
-| `esc` | Clear composer / dismiss error / cancel current screen and restore the task where applicable |
-| `ctrl+c` | Cancel active planning or active run (stops the process group); quit when nothing is running |
+| `esc` | Home: preserve a non-empty draft and dismiss an error; elsewhere: cancel/back and restore the task where applicable |
+| `ctrl+c` | Cancel active planning/questions or an active run (stops the process group); quit when nothing is running (on Brief use `esc`) |
 | `home`, `end` | Jump to start/end in lists and scrollable views |
 | `pgup`, `pgdown`, `space` | Page up/down in scrollable views |
 
 ### Onboarding and `/connect`
 
-| Key | Action |
-|---|---|
-| `↑`, `↓`, `j`, `k` | Select a planner |
-| `home`, `end` | First/last planner |
-| `enter` | Use selected planner and continue |
-| `m` | Choose the destination model |
-| `s` | Open settings |
-| `h` | Toggle hands-free setup for this session |
-| `l` | Run the official interactive login for the selected planner |
-| `r` | Probe / re-probe planners and OpenCode |
-| `t` | Review repository trust (when untrusted repo settings exist) |
-| `?` | Help |
-| `esc` | Back from `/connect` to Home |
-| `q` | Quit |
+| Key | Onboarding | `/connect` |
+|---|---|---|
+| `↑`, `↓`, `j`, `k` | Select planner | Select planner |
+| `home`, `end` | First/last planner | First/last planner |
+| `enter` | Use selected planner and continue | Use selected planner and continue |
+| `m` | Choose destination model | — |
+| `s` | Open settings | — |
+| `h` | Toggle hands-free setup for this session | — |
+| `l` | Run the official interactive login for the selected planner | Same |
+| `r` | Probe / re-probe planners and OpenCode | Same |
+| `t` | Review repository trust (when untrusted repo settings exist) | Same |
+| `?` | Help | Help |
+| `esc` | — | Back to Home |
+| `q` | Quit | Quit |
 
 ### Planning, questions, brief, and approval
 
 | Screen | Keys |
 |---|---|
-| Clarifying questions | `enter` send answer · `ctrl+j` / `alt+enter` newline · `esc` cancel (restores task) · `ctrl+c` cancel |
-| Planning in progress | `esc` or `ctrl+c` cancel planning and restore task to composer · observed lifecycle shows planner profile, stages, tool/retry counts, bounded warnings/stderr, silent-wait hint, and ignores duplicate/late events |
-| Brief review | `↑↓` / `j` / `k`, `home` / `end`, `pgup` / `pgdown` select field · `e` or `enter` edit · `u` undo · `a` approve · `h` toggle hands-free · `r` revise · `d` diff · `c` copy exact prompt · `s` save · `p` payload · `esc` cancel |
-| Brief field editor | `enter` save · `ctrl+j` / `alt+enter` newline · `esc` cancel |
-| Revise brief | `enter` request revision · `ctrl+j` / `alt+enter` newline · `esc` back |
-| Approval | `enter` or `a` approve & run · `u` undo · `h` toggle hands-free (reconfirm with `enter`) · `↑↓` / `j` / `k`, `pgup` / `pgdown`, `space` scroll · `m` model · `g` agent · `w` working directory · `b` or `esc` brief · `p` payload |
+| Clarifying questions | `enter` send answer · `ctrl+j` / `alt+enter` / `shift+enter` newline · `esc` cancel (restores task; follow-up preserves draft/source) · `ctrl+c` cancel |
+| Planning in progress | `esc` or `ctrl+c` cancel planning and restore task to composer (follow-up preserves steer draft/source) · observed lifecycle shows planner profile, stages, tool/retry counts, bounded warnings/stderr, silent-wait hint, and ignores duplicate/late events |
+| Brief review | `↑↓` / `j` / `k`, `home` / `end`, `pgup` / `pgdown` select field · `e` or `enter` edit · `u` undo · `a` approve · `h` toggle hands-free · `r` revise · `d` diff · `c` copy exact prompt · `s` save · `v` exact prompt · `p` planner payload · `esc` cancel (follow-up returns to steer preserving draft/source) |
+| Brief field editor | `enter` save · `ctrl+j` / `alt+enter` / `shift+enter` newline · `esc` cancel |
+| Revise brief | `enter` request revision · `ctrl+j` / `alt+enter` / `shift+enter` newline · `esc` back |
+| Approval | `enter` or `a` approve & run · `v` exact prompt · `u` undo · `h` toggle hands-free (reconfirm with `enter`) · `t` trust repository · `↑↓` / `j` / `k`, `pgup` / `pgdown`, `space` scroll · `m` model · `g` agent · `w` working directory · `b` or `esc` brief · `p` planner payload |
 | Working directory editor | `enter` confirm · `esc` cancel |
 | Diff or payload preview | `↑↓` / `j` / `k` scroll · `pgup` / `pgdown` / `space` page · `g` top · `G` bottom · `esc` / `q` / `enter` back |
+| Exact prompt | `↑↓` / `j` / `k`, `pgup` / `pgdown` / `space`, `home` / `g`, `end` / `G` scroll · `c` copy exact bytes · `esc` / `q` back · `enter` or `a` approve & run when opened from approval |
 
 ### Context picker, model picker, and agent picker
 
 | Screen | Keys |
 |---|---|
-| Context picker | Type to filter · `↑↓`, `pgup` / `pgdown`, `home` / `end` move · `space` toggle file · `ctrl+a` select all · `ctrl+x` clear all · `ctrl+p` preview selected files · `enter` confirm · `esc` cancel |
-| Model picker | Type to filter · `↑↓` or `ctrl+p` / `ctrl+n`, `home` / `end`, `pgup` / `pgdown` move · `enter` choose · `ctrl+r` refresh discovery · `ctrl+f` toggle favorite · `ctrl+t` favorites only · `ctrl+u` clear filter · `esc` back |
-| Agent picker | Type to filter · `↑↓` or `ctrl+p` / `ctrl+n`, `home` / `end`, `pgup` / `pgdown` move · `enter` choose · `ctrl+r` refresh discovery · `ctrl+u` clear filter · `esc` back |
+| Context picker | Type to filter · `↑↓`, `pgup` / `pgdown`, `home` / `end` move · `space` toggle file · `ctrl+a` select filtered files within limits · `ctrl+x` clear all · `ctrl+p` preview highlighted file · `backspace` / `ctrl+h` delete filter char · `ctrl+u` clear filter · `enter` confirm · `esc` cancel |
+| Model picker | Type to filter · `↑↓` or `ctrl+p` / `ctrl+n`, `home` / `end`, `pgup` / `pgdown` move · `enter` choose · `ctrl+r` refresh discovery · `ctrl+f` toggle favorite · `ctrl+t` favorites only · `ctrl+u` clear filter (or `backspace` / `ctrl+h` delete char) · `esc` back |
+| Agent picker | Type to filter · `↑↓` or `ctrl+p` / `ctrl+n`, `home` / `end`, `pgup` / `pgdown` move · `enter` choose · `ctrl+r` refresh discovery · `ctrl+u` clear filter (or `backspace` / `ctrl+h` delete char) · `esc` back |
 
 ### Run activity and agent drill-down
 
 | Screen | Keys |
 |---|---|
-| Run activity | `tab` / `shift+tab` / `a` switch focus (Agents ↔ timeline) · `↑↓` / `j` / `k` select agent or scroll · `pgup` / `pgdown` / `space` page · `home` / `end` top/end of the focused pane · `enter` open agent drill-down · `←` / `→` or `h` / `l` fold/expand agent subtree · `f` open filter chooser (arrows/`1`-`5` highlight · `enter` apply · `esc` cancel · `1`/All resets) · `/` search observed events · `x` jump to failure · `s` summary · `u` steer · `d` Git diff · `r` saved runs · `p` payload · `esc` detach/back · `ctrl+c` cancel active run |
-| Summary | `↑↓` / `j` / `k`, `pgup` / `pgdown` / `space`, `home` / `end` scroll · `enter` or `v` view run · `u` steer/follow-up · `d` Git diff · `r` saved runs · `n` new task · `c` copy summary · `esc` back |
-| Steer | Type follow-up (multi-line `ctrl+j`) · `enter` stop & wait for a live run (even with an empty draft), or prepare the continuation approval · `ctrl+p` inspect full approved prompt (read-only: typing never edits the draft; `↑↓` / `j` / `k` / `space` / `pgup` / `pgdown` / `home` / `end` scroll) · `↑↓` / `pgup` / `pgdown` / `home` / `end` / wheel scroll compose view · `esc` back (draft preserved for the same run) |
-| Sessions (`/sessions`) | `↑↓` / `j` / `k`, `home` / `end` select · `enter` attach session evidence to the current run · `r` refresh discovery · `esc` back |
-| Run logs (`/logs`) | `↑↓` / `j` / `k`, `pgup` / `pgdown` / `space`, `home` / `end` scroll · `esc` back |
-| Agent drill-down | `↑↓` / `j` / `k`, `home` / `end` select agent · `f` open filter chooser (same rows/keys; preserves selected agent) · `/` search agent events · `x` jump to failure · `pgup` / `pgdown` / `space` scroll · `esc` or `q` back to run |
+| Run activity | `1`-`5` or click tab strip switch monitor tabs (Activity/Logs, Details, Tests, Changes, Commits) · `[` / `]` select plan step · `tab` / `shift+tab` / `a` switch focus (Agents ↔ timeline) · `↑↓` / `j` / `k` select agent or scroll · `pgup` / `pgdown` / `space` page · `home` / `end` top/end of the focused pane · on other tabs scroll with `↑↓` / `pgup` / `pgdown` / `space` / `home` / `end` and click the tab strip to switch tabs · `enter` open agent drill-down · `←` / `→` or `h` / `l` fold/expand agent subtree · `f` open filter chooser (arrows/`1`-`5` move highlight · `enter` apply · `esc` cancel · choose All to reset) · `/` search observed events · `x` jump to failure · `s` summary · `u` steer · `d` Git diff · `r` saved runs · `p` planner payload preview · `esc` detach/back · `ctrl+c` cancel active run |
+| Summary | `↑↓` / `j` / `k`, `pgup` / `pgdown` / `space` scroll · `g` top · `end` / `G` bottom (pinned across resize) · `enter` or `v` view run · `u` steer/follow-up · `d` Git diff · `r` saved runs · `n` or `home` new task · `c` copy summary · `esc` / `q` back |
+| Steer | Type follow-up (multi-line `ctrl+j` / `alt+enter` / `shift+enter`) · `enter` stop & wait for a live run (even with an empty draft), or prepare the continuation approval · `ctrl+p` inspect full approved prompt (read-only: typing never edits the draft; `↑↓` / `j` / `k` / `space` / `pgup` / `pgdown` / `home` / `end` scroll) · `↑↓` / `pgup` / `pgdown` / `home` / `end` / wheel scroll compose view · `esc` back (draft preserved for the same run) |
+| Sessions (`/sessions`) | `↑↓` / `j` / `k`, `home` / `end` select · `enter` attach session evidence to the current run · `r` / `ctrl+r` refresh discovery · `esc` / `q` back |
+| Run logs (`/logs`) | `↑↓` / `j` / `k`, `pgup` / `pgdown` / `space`, `home` / `end` scroll · `esc` / `q` / `enter` back |
+| Agent drill-down | `↑↓` / `j` / `k`, `home` / `end` select agent · `f` open filter chooser (arrows/`1`-`5` move highlight · `enter` apply · `esc` cancel · choose All to reset; preserves selected agent) · `/` search agent events · `x` jump to failure · `pgup` / `pgdown` / `space` scroll · `esc` or `q` back to run |
 | Queue (`/queue`) | `a` add request · `enter` review/authorize batch consent · `e` edit · `[` / `]` reorder · `p` pause/resume item · `t` retry · `d` remove · `c` cancel item · `C` cancel batch · `x` clear scope · `space` pause/resume queue · `s` stop after current · `K` keep-awake · `r` reload · `↑↓` / `home` / `end` / `pgup` / `pgdown` select · mouse rows/actions · `esc` back |
 | Queue consent | `enter` authorize and arm exact finite batch · `K` keep-awake · `↑↓` / `j` / `k`, `pgup` / `pgdown`, `home` / `end` scroll · `esc` back |
 | Queue clear scope | `↑↓` / `j` / `k` select · `enter` clear scope · `esc` cancel |
@@ -886,7 +951,7 @@ Type these at the Home composer (or find them in the `ctrl+k` palette).
 | `/summary` | Open the persisted end-of-run summary, evidence, and action menu |
 | `/sessions` | Discover workspace-verified OpenCode sessions and attach session usage evidence |
 | `/logs` | Show the detailed sanitized run log separately from the overview |
-| `/steer` | Inspect the approved prompt and continue the current run with a follow-up/change of direction (`/followup` alias) |
+| `/steer` | Inspect the approved prompt and continue the current run with a follow-up/change of direction (`/followup` / `/follow-up` alias) |
 | `/queue` | Durable FIFO follow-up queue, hands-free batch consent, and keep-awake toggle |
 | `/trust` | Trust or untrust this repository's settings |
 | `/stop` | Cancel the active planning or execution |
@@ -981,8 +1046,11 @@ you trust the repository**:
 
 ## Stop, resume, and recovery
 
-- **Stop planning:** `esc` or `ctrl+c` during planning/questions/brief cancels
-  and restores your task to the composer. `/stop` also cancels active work.
+- **Stop planning:** `esc` cancels planning, questions, or brief and restores
+  your task to the composer (follow-up review returns to steer preserving the
+  draft/source). `ctrl+c` cancels active planning or questions; on the Brief
+  screen use `esc`, because `ctrl+c` quits when no run is active. `/stop`
+  cancels active planning or execution.
 - **Stop an active run:** `ctrl+c` cancels the active run and signals its
   process group. The run ends as cancelled and keeps its observed timeline and
   session ID when one was recorded.
@@ -1055,8 +1123,13 @@ prompthelm version
 prompthelm help
 prompthelm doctor [--json] [--dir DIR]
 prompthelm demo [--interactive] [--dir DIR]
-prompthelm settings list|get|set|path|trust|untrust [--dir DIR] [--json|--project]
-prompthelm runs list|show ID [--json]
+prompthelm settings path
+prompthelm settings list [--json] [--dir DIR]
+prompthelm settings get KEY [--project] [--dir DIR]
+prompthelm settings set KEY VALUE [--project] [--dir DIR]
+prompthelm settings trust|untrust [--dir DIR]
+prompthelm runs list [--json]
+prompthelm runs show ID [--json]
 prompthelm models [--json] [filter]
 prompthelm agents [--json]
 prompthelm connect [codex|claude|demo] [--login]
@@ -1065,7 +1138,10 @@ prompthelm ui [--dir DIR] [--demo] [--no-color] [--screen settings|connect|runs|
 
 `prompthelm` with no command launches the TUI. A leading flag such as
 `prompthelm --demo` or `prompthelm --dir ../project` also launches the TUI.
-`prompthelm demo --interactive` launches the TUI in demo mode.
+`prompthelm demo --interactive` launches the TUI in demo mode, and
+`prompthelm ui --screen settings|connect|runs|help` opens that TUI screen.
+`--project` reads or writes `.prompthelm/config.json`; writes require the
+repository to be trusted first.
 
 ## Troubleshooting
 
@@ -1149,9 +1225,11 @@ working; install the missing CLI and follow its setup hint.
   changed paths from the completed run are committed; pre-existing changes are
   preserved for your review. Check `git_policy` is `end` or `step` (the
   canonical TUI setting; legacy `auto_commit` stays synchronized).
-- **Want no approval wait for a small task:** press `h` on brief/approval or run
-  `/hands-free` (or set `hands_free=true`). Assumptions are logged; the approval
-  hash and `HandsFree` flag are still recorded on the run.
+- **Want no approval wait for a small task:** press `h` on onboarding/brief/
+  approval or run `/hands-free` (or set `hands_free=true`) before planning.
+  Assumptions are logged; the approval hash and `HandsFree` flag are still
+  recorded on the run. Auto-start requires a trusted workspace and an available
+  destination model (or the demo); otherwise approval pauses with a reason.
 
 ### Verify your installation
 
@@ -1172,16 +1250,22 @@ workspaces; live provider accounts and paid model calls are not required and
 are not exercised by the automated suite.
 
 The end-to-end verification suite (`go test ./internal/tui -run TestVerification
--count=1`) exercises both planner CLIs (Codex and Claude) with manual and
-hands-free flows, byte-for-byte prompt delivery to OpenCode, rapid repeated
-`enter` duplicate prevention, planner prose conflicting with the effective Git
-policy, multiple model turns inside one explicit planned step (plus model turns
-with no planned steps), denied permissions and missing provider data, recovery
-from a missing OpenCode CLI, live interruption through steering, and
-original-run preservation. Interface, theme, mouse, resize-matrix, Unicode,
-no-color, and PTY tests cover 64x20, 80x24, 120x40, and 250x32 layouts,
-keyboard/mouse action parity, and safe Git preservation of pre-existing user
-changes.
+-count=1`) exercises both planner adapters (Codex and Claude) through fake CLI
+scripts with manual and hands-free flows, byte-for-byte prompt delivery to
+fake OpenCode, rapid repeated `enter` duplicate prevention, planner prose
+conflicting with the effective Git policy, multiple model turns inside one
+explicit planned step (plus model turns with no planned steps), denied
+permissions and missing provider data, recovery from a missing OpenCode CLI,
+live interruption through steering, and original-run preservation. Interface,
+theme, mouse, resize-matrix, Unicode, no-color, and PTY tests cover 64x20,
+80x24, 120x40, and 250x32 layouts, keyboard/mouse action parity, and safe Git
+preservation of pre-existing user changes.
+
+| Flow | Verified automatically | Live provider status |
+|---|---|---|
+| Offline demo planner + executor | Yes (`prompthelm demo`, interactive/PTY tests) | No CLI, account, or network needed |
+| Codex / Claude planning | Yes, with fake CLI scripts | Not exercised; verify your own account |
+| OpenCode execution, resume, sessions, models/agents | Yes, with fake CLI scripts | Not exercised; verify your own OpenCode/provider |
 
 ## Uninstall
 
@@ -1198,12 +1282,13 @@ rm -rf /path/to/your/repo/.prompthelm
 
 Removing `~/.config/prompthelm` discards global settings, key bindings, trusted
 repository list, and favorites. Removing `~/.local/share/prompthelm` discards
-saved runs, briefs, journals, and optional transcripts. If you used
-`PROMPTHELM_CONFIG_DIR`, `PROMPTHELM_DATA_DIR`,
-`XDG_CONFIG_HOME`, or `XDG_DATA_HOME`, remove the corresponding PromptHelm
-subdirectory instead. `.prompthelm/` is optional per-repository overrides;
-leave it if you want to keep them. PromptHelm does not uninstall Codex CLI,
-Claude Code, OpenCode, or their auth/config; remove those separately if desired.
+saved runs, briefs, journals, queues, the Home draft, temporary staging, and
+optional transcripts. If you used `PROMPTHELM_CONFIG_DIR`,
+`PROMPTHELM_DATA_DIR`, `XDG_CONFIG_HOME`, or `XDG_DATA_HOME`, remove the
+corresponding PromptHelm subdirectory instead. `.prompthelm/` is optional
+per-repository overrides; leave it if you want to keep them. PromptHelm does
+not uninstall Codex CLI, Claude Code, OpenCode, or their auth/config; remove
+those separately if desired.
 
 ## Documentation
 

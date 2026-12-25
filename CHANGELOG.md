@@ -7,6 +7,26 @@ semantic versioning.
 ## [Unreleased]
 
 ### Changed
+- OpenCode compatibility now targets current CLI behavior: `session export` for
+  session fetch, Basic-auth/password handling and `{"data": ...}` envelopes for
+  the loopback session API, contiguous text/reasoning delta coalescing, and
+  retry metadata (`nextRetryAt`, error type) normalization.
+- Live Agents and run views now keep background waits, approval-wait
+  reconciliation, terminal cleanup, reload dedupe, and model-turn counts
+  consistent across duplicate/missing/out-of-order events and concurrent runs;
+  deterministic activity ordering, compact headings, selected-row reveal across
+  jumps/resizes, clean ellipses/wrapping, reserved scroll indicators, and
+  status-aware footers keep background/approval sections and failing agents
+  readable at 64x20, 80x24, and 120x40.
+- Run journals now sanitize step boundaries and Git evidence fields, preserve
+  approved prompt hashes across reloads when valid, escape C1 controls as ASCII
+  caret notation, cap pending provider text accumulation, and avoid racing owned
+  server password parsing against port readiness.
+- Audited public docs against current source: corrected shortcuts, hands-free
+  auto-start conditions, data paths (drafts, tmp staging, transcripts), CLI
+  flags, adapter arguments, run tabs/filter chooser wording, and the release
+  checklist's offline demo section count; docs now explicitly separate
+  fake-CLI/offline verification from unverified live provider runs.
 - Simplified planning prompts by omitting the current task's matching user turn
   from the transcript so Codex/Claude do not receive the same instruction twice.
 - Consolidated TUI settings and status around canonical `git_policy`: legacy

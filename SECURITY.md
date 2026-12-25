@@ -61,7 +61,9 @@ maintainer is available. Please allow time for a fix before public disclosure.
   session interface (or an owned loopback server for the explicit query), is
   read-only, does not read credential files, rejects non-loopback HTTP URLs and
   redirects, and attaches provider-reported totals separately from streamed
-  usage. Missing provider fields remain `unknown` instead of zero.
+  usage. For an owned server, Basic auth uses only the password it prints or
+  `OPENCODE_PASSWORD` / `OPENCODE_SERVER_PASSWORD` from the environment. Missing
+  provider fields remain `unknown` instead of zero.
 - **Resume does not replay mutations.** Resuming continues the recorded session
   without redoing completed work; sessions without an ID are labelled as a
   fresh continuation.
@@ -75,8 +77,19 @@ maintainer is available. Please allow time for a fix before public disclosure.
 
 ## Data locations
 
-- Config: `~/.config/prompthelm/config.json` (override `PROMPTHELM_CONFIG_DIR`)
-- Data: `~/.local/share/prompthelm` (override `PROMPTHELM_DATA_DIR`)
+- Config: `~/.config/prompthelm/config.json` (override `PROMPTHELM_CONFIG_DIR`
+  or `XDG_CONFIG_HOME`)
+- Data: `~/.local/share/prompthelm` (override `PROMPTHELM_DATA_DIR` or
+  `XDG_DATA_HOME`) contains:
+  - `runs/<run-id>.json` — bounded run journals
+  - `transcripts/<run-id>.json` — opt-in redacted transcripts
+  - `briefs/<run-id>.md` — saved briefs (and `<run-id>-follow-up.md` for saved
+    follow-ups)
+  - `queues/<workspace-hash>.json` plus a short-lived `.lock` — durable
+    per-workspace follow-up queues
+  - `draft.txt` — persisted Home composer draft
+  - `tmp/prompthelm-plan-*` — transient planner context staging directories
+    (falling back to the system temp directory when no data dir is available)
 - Optional per-repository file: `.prompthelm/config.json`
 
 ## Known limitations
