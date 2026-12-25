@@ -115,7 +115,12 @@ opencode run --format json [--model <provider/model[#variant]>] \
   explains setup. Session IDs are preserved when supplied for resume.
 - **Resume** — passes `--session <id>` and a continuation prompt; completed
   mutations are not replayed. Without a recorded session ID the UI labels the
-  resume as a fresh continuation.
+  resume as a fresh continuation. Steering non-demo runs resumes only for a
+  terminal source run with a valid recorded session id and unchanged workspace
+  and model; changing the destination model/workspace or missing/incompatible
+  session falls back to an explicit fresh continuation with the reason in the
+  prompt. The demo executor keeps synthetic session ids and uses fresh
+  synthetic continuations while preserving the original run.
 - **Demo executor** — used for offline guided demo; emits synthetic, clearly
   labelled events (including observed step boundaries and scoped usage) and
   never calls OpenCode or Git. Demo finalization skips Git mutations and records

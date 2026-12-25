@@ -31,9 +31,14 @@ maintainer is available. Please allow time for a fix before public disclosure.
 - **Explicit execution approval.** Execution requires approval of the exact
   prompt, destination model, agent, working directory, permissions, Git commit
   policy, setup mode, selected context paths and contents, trust state, and
-  resume target/session; any material change forces reconfirmation. Approval
+  resume target/session, and (for steering) the follow-up, continuation mode,
+  and fallback reason; any material change forces reconfirmation. Approval
   displays a binding hash of all material inputs, and the exact approved hash is
-  persisted on the run. Hands-free setup remains opt-in: it auto-answers
+  persisted on the run. A steer continuation always starts from a new approval hash;
+  stale approval is never reused. Original runs are preserved and never
+  mutated or replayed silently. Follow-up text, continuation reasons, and
+  persisted outcome/summary fields are sanitized in journals, and opt-in
+  transcripts remain redacted. Hands-free setup remains opt-in: it auto-answers
   clarifications with explicitly logged assumptions and still records the
   approval hash. Prompts are passed as one argument (no shell interpolation).
 - **Permissions are never silently widened.** `standard` omits OpenCode's

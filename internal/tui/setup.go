@@ -96,7 +96,7 @@ func (m *Model) toggleHandsFree() string {
 	} else {
 		m.handsFreeOverride = override
 	}
-	if m.run != nil && !m.running {
+	if m.run != nil && !m.running && m.pendingResume == nil {
 		m.run.HandsFree = m.handsFreeEnabled()
 		m.saveRunQuiet()
 	}
@@ -164,6 +164,7 @@ func (m *Model) approvalFingerprint() string {
 		fmt.Sprintf("trusted=%t", trusted),
 		fmt.Sprintf("project=%t", projectOK),
 		fmt.Sprintf("resume=%t", resumeFlag), resumeID, resumeSession,
+		m.steerFollowUp, m.continuationMode, m.continuationReason,
 	} {
 		h.Write([]byte(part))
 		h.Write([]byte{0})
@@ -383,6 +384,14 @@ func (m *Model) handleWheel(up bool) (tea.Model, tea.Cmd) {
 			}
 		} else {
 			m.logsScroll++
+		}
+	case ModeSteer:
+		if up {
+			if m.steerScroll > 0 {
+				m.steerScroll--
+			}
+		} else {
+			m.steerScroll++
 		}
 	case ModeRunning:
 		if up {

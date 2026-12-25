@@ -390,3 +390,36 @@ func TestTrustWorkspaceReReadsAndValidatesFreshProject(t *testing.T) {
 		t.Fatalf("invalid override recorded trust: %+v", svc2)
 	}
 }
+
+func TestSteerPromptsDistinguishSessionAndFreshAndSanitize(t *testing.T) {
+	base := "# Brief\n\nImplement safe divide."
+	follow := "Focus on zero divisor API_TOKEN=secretfollow123"
+	session := SteerPrompt(base, follow, true, "should not be used for session")
+	if !strings.HasPrefix(session, "Continue the approved brief from where the previous run stopped") {
+		t.Fatalf("session prompt prefix wrong: %q", session)
+	}
+	if !strings.Contains(session, "Follow-up: Focus on zero divisor") || !strings.Contains(session, base) {
+		t.Fatalf("session prompt missing follow-up/brief: %q", session)
+	}
+	if strings.Contains(session, "secretfollow123") || strings.Contains(session, "fresh session") {
+		t.Fatalf("session prompt leaked reason/secret: %q", session)
+	}
+	fresh := SteerPrompt(base, follow, false, "model changed API_TOKEN=secretreason123")
+	if !strings.HasPrefix(fresh, "Start a fresh continuation (no compatible OpenCode session resumed: model changed") {
+		t.Fatalf("fresh prompt prefix wrong: %q", fresh)
+	}
+	if strings.Contains(fresh, "secretfollow123") || strings.Contains(fresh, "secretreason123") {
+		t.Fatalf("fresh prompt not sanitized: %q", fresh)
+	}
+	if !strings.Contains(fresh, "[REDACTED]") {
+		t.Fatalf("fresh prompt missing redaction marker: %q", fresh)
+	}
+	cont := FreshContinuationPrompt(base, "workspace changed")
+	if !strings.HasPrefix(cont, "Continue the remaining approved work in a fresh session (no compatible OpenCode session resumed: workspace changed)") {
+		t.Fatalf("fresh continuation prompt wrong: %q", cont)
+	}
+	emptyReason := FreshContinuationPrompt(base, "")
+	if !strings.Contains(emptyReason, "no compatible session was recorded") {
+		t.Fatalf("empty reason fallback missing: %q", emptyReason)
+	}
+}

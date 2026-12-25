@@ -54,6 +54,7 @@ const (
 	ModeSummary    Mode = "summary"
 	ModeSessions   Mode = "sessions"
 	ModeLogs       Mode = "logs"
+	ModeSteer      Mode = "steer"
 )
 
 // Options configures the TUI model.
@@ -202,6 +203,7 @@ type Model struct {
 	composer         Composer
 	answer           Composer
 	revise           Composer
+	steerComposer    Composer
 
 	// approval / execution
 	model          string
@@ -307,27 +309,35 @@ type Model struct {
 	trustReturn Mode
 
 	// end summary / sessions
-	summaryReturn   Mode
-	logsReturn      Mode
-	logsText        string
-	logsScroll      int
-	sessions        []executor.SessionInfo
-	sessionsErr     string
-	sessionsLoading bool
-	sessionsReq     int
-	sessionIdx      int
-	sessionsReturn  Mode
-	sessionInfo     *executor.SessionInfo
-	sessionErr      string
-	sessionErrRunID string
-	sessionEvReq    int
-	sessionsScope   string
-	sessionZones    []clickZone
-	summaryScroll   int
-	lastClickZone   string
-	lastClickAt     time.Time
-	lastClickMode   Mode
-	lastClickKind   string
+	summaryReturn      Mode
+	logsReturn         Mode
+	logsText           string
+	logsScroll         int
+	sessions           []executor.SessionInfo
+	sessionsErr        string
+	sessionsLoading    bool
+	sessionsReq        int
+	sessionIdx         int
+	sessionsReturn     Mode
+	sessionInfo        *executor.SessionInfo
+	sessionErr         string
+	sessionErrRunID    string
+	sessionEvReq       int
+	sessionsScope      string
+	sessionZones       []clickZone
+	summaryScroll      int
+	steerTarget        *state.Run
+	steerReturn        Mode
+	steerScroll        int
+	steerShowPrompt    bool
+	steerWaitRunID     string
+	steerFollowUp      string
+	continuationMode   string
+	continuationReason string
+	lastClickZone      string
+	lastClickAt        time.Time
+	lastClickMode      Mode
+	lastClickKind      string
 
 	// async per-step Git evidence queue (serialized; never blocks Update)
 	stepQueue        []stepEvidenceTask
@@ -381,6 +391,7 @@ func New(opt Options) *Model {
 	m.composer = NewComposer("Describe the task, or type / for commands…")
 	m.answer = NewComposer("Answer the planner's questions…")
 	m.revise = NewComposer("Describe what to change in the brief…")
+	m.steerComposer = NewComposer("Follow-up or change of direction for this run…")
 	m.editor = NewComposer("")
 	m.composer.Focus(true)
 	m.layoutComposers()
@@ -723,7 +734,23 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		_ = m.svc.SaveRun(run, transcript)
 		m.reloadRuns()
-		return m, m.finishRunStatus(run)
+		steerStopped := false
+		if m.steerWaitRunID != "" && m.steerWaitRunID == run.ID {
+			m.steerWaitRunID = ""
+			steerStopped = true
+		}
+		if m.steerTarget != nil && m.steerTarget.ID == run.ID {
+			m.steerTarget = run
+		}
+		cmd := m.finishRunStatus(run)
+		if steerStopped {
+			if m.mode == ModeSteer {
+				m.steerScroll = 0
+			}
+			steerMsg := "Run " + redact.SanitizeLine(run.ID) + " stopped and finalized — review verified work, then press enter to continue"
+			return m, tea.Batch(cmd, m.setStatus(steerMsg))
+		}
+		return m, cmd
 
 	case sessionEvidenceMsg:
 		if msg.reqID != 0 && msg.reqID != m.sessionEvReq {
@@ -789,6 +816,8 @@ func (m *Model) layoutComposers() {
 	m.answer.SetMaxLines(6)
 	m.revise.SetWidth(w)
 	m.revise.SetMaxLines(5)
+	m.steerComposer.SetWidth(w)
+	m.steerComposer.SetMaxLines(4)
 	m.editor.SetWidth(w)
 	m.editor.SetMaxLines(12)
 }
@@ -825,6 +854,18 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case ModeBriefEdit, ModeSetEdit:
 			m.mode = m.parentEditMode()
 			return m, nil
+		case ModeSteer:
+			m.steerComposer.Focus(false)
+			ret := m.steerReturn
+			if ret == "" || ret == ModeSteer {
+				if m.run != nil {
+					ret = ModeRunning
+				} else {
+					ret = ModeHome
+				}
+			}
+			m.mode = ret
+			return m, nil
 		default:
 			return m, tea.Quit
 		}
@@ -835,7 +876,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.mode == ModeRevise || m.mode == ModeContext || m.mode == ModeSetEdit ||
 		m.mode == ModeWorkspace || m.mode == ModePalette || m.mode == ModeModels ||
 		m.mode == ModeAgents || m.mode == ModeOnboarding || m.mode == ModeConnect ||
-		m.mode == ModeRunSearch
+		m.mode == ModeRunSearch || m.mode == ModeSteer
 	if !typing && key == m.svc.Settings.Keys.Palette {
 		m.openPalette()
 		return m, nil
@@ -909,6 +950,8 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.updateSessions(msg)
 	case ModeLogs:
 		return m.updateLogs(msg)
+	case ModeSteer:
+		return m.updateSteer(msg)
 	}
 	return m, nil
 }
@@ -986,6 +1029,8 @@ func (m *Model) modeLabel() string {
 		return "OpenCode sessions"
 	case ModeLogs:
 		return "run logs"
+	case ModeSteer:
+		return "steer"
 	}
 	return string(m.mode)
 }
@@ -1184,6 +1229,8 @@ func (m *Model) View() string {
 		return m.viewSessions()
 	case ModeLogs:
 		return m.viewLogs()
+	case ModeSteer:
+		return m.viewSteer()
 	}
 	return ""
 }
@@ -1527,6 +1574,7 @@ var paletteItems = []paletteItem{
 	{"summary", "/summary", "End-of-run summary, evidence, and action menu"},
 	{"sessions", "/sessions", "Discover workspace-scoped OpenCode sessions and usage"},
 	{"logs", "/logs", "Detailed sanitized run log (separate from run overview)"},
+	{"steer", "/steer", "Inspect approved prompt and continue with a follow-up"},
 	{"trust", "/trust", "Trust or untrust this repository's settings"},
 	{"stop", "/stop", "Cancel the active planning or execution"},
 	{"resume", "/resume", "Open runs and resume a session without replay"},
@@ -1730,10 +1778,10 @@ func (m *Model) viewHelp() string {
 	add("  Planning: read-only isolated dir with only selected context.")
 	add("  Approval binds prompt/model/agent/dir/permissions/Git policy.")
 	add("  Any material change re-binds; hash shown on approval.")
-	add("  Hands-free setup is opt-in (h or /hands-free): auto-plan,")
-	add("  logs assumptions, auto-approves, runs.")
+	add("  Hands-free (h or /hands-free): opt-in auto-plan/approve/run.")
 	add("  Git policy: off observe-only; end after run; step per boundary.")
-	body = append(body, "")
+	add("  Steer (u on run/summary, /steer): inspect approved prompt + verified work; enter stops/waits")
+	add("  before revising (no live inject), resets approval, shows delta; resumes session only if compatible.")
 	body = append(body, m.st.Heading.Render("Slash commands (type at home composer)"))
 	for _, it := range paletteItems {
 		prefix := fmt.Sprintf("  %-10s ", it.Name)
@@ -1759,8 +1807,9 @@ func (m *Model) viewHelp() string {
 	add("  brief: ↑↓ field · e edit · u undo · a approve · h hands-free · r revise · d diff · c copy · s save · p payload")
 	add("  approval: enter approve · u undo · h hands-free · m model · g agent · w dir · b brief · p payload · ↑↓/pg scroll")
 	add("  run: tab focus · ↑↓ select/scroll · enter drill · ←→/h/l fold agents · f filter · / search · x failure")
-	add("       s summary · d git diff · r runs · p payload · ctrl+c cancel · esc back")
-	add("  summary: ↑↓/pg scroll · enter/v run · d diff · r runs · n home · c copy · esc back")
+	add("       s summary · u steer · d git diff · r runs · p payload · ctrl+c cancel · esc back")
+	add("  summary: ↑↓/pg scroll · enter/v run · u steer · d diff · r runs · n home · c copy · esc back")
+	add("  steer: follow-up · enter stop & wait/prepare · ctrl+p prompt · pgup/pgdn scroll · esc back")
 	add("  sessions: ↑↓ select · enter attach evidence to current run · r refresh · esc back")
 	add("  logs: ↑↓/pg scroll sanitized detailed log · esc back")
 	add("  lists: type to filter · ↑↓/pgup/pgdn/home/end move · enter select · esc back")
@@ -1779,8 +1828,8 @@ func (m *Model) viewHelp() string {
 	add("  Usage/cost show unknown when the provider supplies none; step usage and scoped session totals are separate.")
 	add("  /sessions discovers workspace-verified OpenCode sessions; attaching one records session evidence apart from streamed usage.")
 	add("  /logs shows the detailed sanitized log separately within retention/privacy limits.")
-	add("  Summaries separate Completed (observed) from Remaining / unresolved and persist with the run.")
-	add("  No telemetry is sent; transcripts are opt-in.")
+	add("  Summaries separate Completed (observed) from Remaining / unresolved; every finished summary")
+	add("  persists outcome + next actions (incl. failure/cancel). No telemetry; opt-in transcripts sanitized.")
 	var wrapped []string
 	for _, l := range body {
 		if strWidth(stripANSI(l)) > max(20, m.w) {

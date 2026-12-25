@@ -333,6 +333,8 @@ func (m *Model) updateRunning(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.summaryScroll = 0
 			m.mode = ModeSummary
 		}
+	case "u":
+		return m.openSteer(ModeRunning)
 	case "left", "h":
 		if m.selAgent != "" && m.hasAgentChildren(m.selAgent) {
 			if !m.agentCollapsed[m.selAgent] {
@@ -910,7 +912,16 @@ func (m *Model) evidenceLines(width int) []string {
 		wrapLine("▲ "+redact.SanitizeLine(run.StepSkipNote), m.st.Warning.Render)
 	}
 	if run.ResumeOf != "" {
-		out = append(out, clipANSI(m.st.Subtle.Render("Resume of "+redact.SanitizeLine(run.ResumeOf)+" · session "+orDash(redact.SanitizeLine(run.SessionID))), width))
+		line := "Resume of " + redact.SanitizeLine(run.ResumeOf) + " · session " + orDash(redact.SanitizeLine(run.SessionID))
+		if run.Continuation != "" {
+			line += " · " + redact.SanitizeLine(run.Continuation)
+		}
+		if run.FollowUp != "" {
+			line += " · follow-up: " + redact.Clean(run.FollowUp)
+		}
+		for _, l := range wrapPlain(line, width) {
+			out = append(out, clipANSI(m.st.Subtle.Render(l), width))
+		}
 	}
 	// Observed completions and remaining work stay explicitly separated and
 	// wrap across lines so evidence is never silently clipped.
@@ -1165,11 +1176,11 @@ func (m *Model) viewRunning() string {
 	if mh < 3 {
 		mh = 3
 	}
-	hints := "tab focus · ↑↓ select/scroll · enter drill · ←→ fold · f filter · / search · x failure · s summary · d diff · r runs · esc"
+	hints := "tab focus · ↑↓ select/scroll · enter drill · ←→ fold · f filter · / search · x failure · s summary · u steer · d diff · r runs · esc"
 	if active {
-		hints = "ctrl+c cancel · s summary · r runs · p payload · tab focus · ↑↓ select/scroll · enter drill · ←→ fold · f filter · / search · x failure · d diff · esc detach"
+		hints = "u steer · tab focus · r runs · p payload · ctrl+c cancel · esc detach · s summary · ↑↓ select/scroll · enter drill · ←→ fold · f filter · / search · x failure · d diff"
 	} else if m.running {
-		hints = "active " + redact.SanitizeLine(m.activeRun.ID) + " · ctrl+c cancels · r runs · p payload · ↑↓ scroll · ←→ fold · f filter · / search · x failure · s summary · d diff · esc"
+		hints = "active " + redact.SanitizeLine(m.activeRun.ID) + " · ctrl+c cancels · r runs · p payload · ↑↓ scroll · ←→ fold · f filter · / search · x failure · s summary · u steer · d diff · esc"
 	}
 
 	w := m.w
@@ -1833,12 +1844,16 @@ func (m *Model) chooseModel(list []executor.Model) (tea.Model, tea.Cmd) {
 		return m, m.setError("save model: " + err.Error())
 	}
 	m.model = chosen.ID
-	if m.run != nil {
+	if m.run != nil && m.pendingResume == nil {
 		m.run.ExecutorModel = chosen.ID
 		m.run.Provider = chosen.Provider
 	}
 	if m.pickerReturn == ModeApproval {
 		m.invalidateApproval("destination model changed")
+		if m.pendingResume != nil && m.steerFollowUp != "" {
+			m.syncSteeringContinuation()
+			m.prompt = m.executionPrompt()
+		}
 	}
 	m.mode = m.pickerReturn
 	return m, m.setStatus("Destination model: " + chosen.ID)
@@ -2495,6 +2510,7 @@ func (m *Model) prepareResume(r *state.Run) (tea.Model, tea.Cmd) {
 	m.prevPlannerBrief = nil
 	m.briefUndo = nil
 	m.pendingResume = r
+	m.clearSteeringState()
 	m.briefVersion++
 	m.prompt = m.executionPrompt()
 	m.approvalDirty = false

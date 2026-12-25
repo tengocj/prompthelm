@@ -633,32 +633,36 @@ func (m *Model) syncActiveFromSettings(key string) {
 		if m.opt.Demo && m.model == "" {
 			m.model = "demo/synthetic"
 		}
-		if m.run != nil && !m.running {
+		if m.run != nil && !m.running && m.pendingResume == nil {
 			m.run.ExecutorModel = m.model
 		}
 	case "executor_agent":
 		m.agent = eff.ExecutorAgent
-		if m.run != nil && !m.running {
+		if m.run != nil && !m.running && m.pendingResume == nil {
 			m.run.AgentName = m.agent
 		}
 	case "permissions":
-		if m.run != nil && !m.running {
+		if m.run != nil && !m.running && m.pendingResume == nil {
 			m.run.Permissions = eff.Permissions
 		}
 	case "auto_commit", "git_policy":
-		if m.run != nil && !m.running {
+		if m.run != nil && !m.running && m.pendingResume == nil {
 			m.run.AutoCommit = eff.AutoCommit
 			m.run.GitPolicy = eff.GitPolicy
 		}
 	case "hands_free":
-		if m.run != nil && !m.running {
+		if m.run != nil && !m.running && m.pendingResume == nil {
 			m.run.HandsFree = m.handsFreeEnabled()
 		}
 	case "theme":
 		m.st = m.stylesForTheme(eff.Display.Theme)
 	}
-	if key != "theme" && m.run != nil && !m.running {
+	if key != "theme" && m.run != nil && !m.running && m.pendingResume == nil {
 		m.saveRunQuiet()
+	}
+	if m.pendingResume != nil && m.steerFollowUp != "" && m.brief != nil {
+		m.syncSteeringContinuation()
+		m.prompt = m.executionPrompt()
 	}
 	if key != "theme" && m.brief != nil {
 		m.invalidateApproval("settings changed (" + key + ")")

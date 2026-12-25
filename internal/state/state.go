@@ -135,6 +135,9 @@ type StepBoundary struct {
 type RunSummary struct {
 	Status        string    `json:"status"`
 	Headline      string    `json:"headline"`
+	Outcome       string    `json:"outcome,omitempty"`
+	Usage         string    `json:"usage,omitempty"`
+	NextActions   []string  `json:"next_actions,omitempty"`
 	GeneratedAt   time.Time `json:"generated_at"`
 	Completed     []string  `json:"completed,omitempty"`
 	Remaining     []string  `json:"remaining,omitempty"`
@@ -159,65 +162,68 @@ type FileChange struct {
 
 // Run is the complete persisted state of one execution run.
 type Run struct {
-	ID               string              `json:"id"`
-	CreatedAt        time.Time           `json:"created_at"`
-	UpdatedAt        time.Time           `json:"updated_at"`
-	StartedAt        time.Time           `json:"started_at,omitempty"`
-	EndedAt          time.Time           `json:"ended_at,omitempty"`
-	Status           Status              `json:"status"`
-	Workspace        string              `json:"workspace"`
-	Branch           string              `json:"branch,omitempty"`
-	BaseHead         string              `json:"base_head,omitempty"`
-	Preexisting      []string            `json:"preexisting,omitempty"`
-	Planner          string              `json:"planner,omitempty"`
-	PlannerModel     string              `json:"planner_model,omitempty"`
-	ExecutorModel    string              `json:"executor_model,omitempty"`
-	Provider         string              `json:"provider,omitempty"`
-	AgentName        string              `json:"agent_name,omitempty"`
-	Permissions      string              `json:"permissions,omitempty"`
-	Concurrency      int                 `json:"concurrency,omitempty"`
-	AutoCommit       bool                `json:"auto_commit,omitempty"`
-	GitPolicy        string              `json:"git_policy,omitempty"`
-	AutoCommitted    bool                `json:"auto_committed,omitempty"`
-	HandsFree        bool                `json:"hands_free,omitempty"`
-	ApprovalHash     string              `json:"approval_hash,omitempty"`
-	Demo             bool                `json:"demo,omitempty"`
-	Task             string              `json:"task,omitempty"`
-	Brief            *brief.Brief        `json:"brief,omitempty"`
-	Prompt           string              `json:"prompt,omitempty"`
-	PromptHash       string              `json:"prompt_hash,omitempty"`
-	ApprovedAt       time.Time           `json:"approved_at,omitempty"`
-	SessionID        string              `json:"session_id,omitempty"`
-	ProcessPID       int                 `json:"process_pid,omitempty"`
-	ProcessPGID      int                 `json:"process_pgid,omitempty"`
-	StderrTail       string              `json:"stderr_tail,omitempty"`
-	Error            string              `json:"error,omitempty"`
-	ResumeOf         string              `json:"resume_of,omitempty"`
-	ResumedSession   bool                `json:"resumed_session,omitempty"`
-	ModelTurns       int                 `json:"model_turns,omitempty"`
-	ModelTurnSeen    map[int]bool        `json:"-"`
-	GitEvidenceError string              `json:"git_evidence_error,omitempty"`
-	SkippedPaths     []string            `json:"skipped_paths,omitempty"`
-	StepSkipNote     string              `json:"step_skip_note,omitempty"`
-	CollapsedAgents  []string            `json:"collapsed_agents,omitempty"`
-	Events           []event.Event       `json:"events"`
-	EventsTotal      int                 `json:"events_total"`
-	EventsDropped    int                 `json:"events_dropped,omitempty"`
-	LastSeq          int                 `json:"last_seq,omitempty"`
-	Agents           map[string]*Agent   `json:"agents,omitempty"`
-	RootAgentID      string              `json:"root_agent_id,omitempty"`
-	Usage            event.Usage         `json:"usage,omitempty"`
-	SessionUsage     *event.Usage        `json:"session_usage,omitempty"`
-	SessionSource    string              `json:"session_source,omitempty"`
-	Tests            []TestResult        `json:"tests,omitempty"`
-	Commits          []Commit            `json:"commits,omitempty"`
-	ChangedFiles     []FileChange        `json:"changed_files,omitempty"`
-	Steps            []StepBoundary      `json:"steps,omitempty"`
-	Summary          *RunSummary         `json:"summary,omitempty"`
-	ApprovalWaits    []ApprovalWait      `json:"approval_waits,omitempty"`
-	PermissionDenied bool                `json:"permission_denied,omitempty"`
-	Incomplete       bool                `json:"incomplete,omitempty"`
-	Seen             map[string]struct{} `json:"-"`
+	ID                 string              `json:"id"`
+	CreatedAt          time.Time           `json:"created_at"`
+	UpdatedAt          time.Time           `json:"updated_at"`
+	StartedAt          time.Time           `json:"started_at,omitempty"`
+	EndedAt            time.Time           `json:"ended_at,omitempty"`
+	Status             Status              `json:"status"`
+	Workspace          string              `json:"workspace"`
+	Branch             string              `json:"branch,omitempty"`
+	BaseHead           string              `json:"base_head,omitempty"`
+	Preexisting        []string            `json:"preexisting,omitempty"`
+	Planner            string              `json:"planner,omitempty"`
+	PlannerModel       string              `json:"planner_model,omitempty"`
+	ExecutorModel      string              `json:"executor_model,omitempty"`
+	Provider           string              `json:"provider,omitempty"`
+	AgentName          string              `json:"agent_name,omitempty"`
+	Permissions        string              `json:"permissions,omitempty"`
+	Concurrency        int                 `json:"concurrency,omitempty"`
+	AutoCommit         bool                `json:"auto_commit,omitempty"`
+	GitPolicy          string              `json:"git_policy,omitempty"`
+	AutoCommitted      bool                `json:"auto_committed,omitempty"`
+	HandsFree          bool                `json:"hands_free,omitempty"`
+	ApprovalHash       string              `json:"approval_hash,omitempty"`
+	Demo               bool                `json:"demo,omitempty"`
+	Task               string              `json:"task,omitempty"`
+	Brief              *brief.Brief        `json:"brief,omitempty"`
+	Prompt             string              `json:"prompt,omitempty"`
+	PromptHash         string              `json:"prompt_hash,omitempty"`
+	ApprovedAt         time.Time           `json:"approved_at,omitempty"`
+	SessionID          string              `json:"session_id,omitempty"`
+	ProcessPID         int                 `json:"process_pid,omitempty"`
+	ProcessPGID        int                 `json:"process_pgid,omitempty"`
+	StderrTail         string              `json:"stderr_tail,omitempty"`
+	Error              string              `json:"error,omitempty"`
+	ResumeOf           string              `json:"resume_of,omitempty"`
+	ResumedSession     bool                `json:"resumed_session,omitempty"`
+	FollowUp           string              `json:"follow_up,omitempty"`
+	Continuation       string              `json:"continuation,omitempty"` // session or fresh
+	ContinuationReason string              `json:"continuation_reason,omitempty"`
+	ModelTurns         int                 `json:"model_turns,omitempty"`
+	ModelTurnSeen      map[int]bool        `json:"-"`
+	GitEvidenceError   string              `json:"git_evidence_error,omitempty"`
+	SkippedPaths       []string            `json:"skipped_paths,omitempty"`
+	StepSkipNote       string              `json:"step_skip_note,omitempty"`
+	CollapsedAgents    []string            `json:"collapsed_agents,omitempty"`
+	Events             []event.Event       `json:"events"`
+	EventsTotal        int                 `json:"events_total"`
+	EventsDropped      int                 `json:"events_dropped,omitempty"`
+	LastSeq            int                 `json:"last_seq,omitempty"`
+	Agents             map[string]*Agent   `json:"agents,omitempty"`
+	RootAgentID        string              `json:"root_agent_id,omitempty"`
+	Usage              event.Usage         `json:"usage,omitempty"`
+	SessionUsage       *event.Usage        `json:"session_usage,omitempty"`
+	SessionSource      string              `json:"session_source,omitempty"`
+	Tests              []TestResult        `json:"tests,omitempty"`
+	Commits            []Commit            `json:"commits,omitempty"`
+	ChangedFiles       []FileChange        `json:"changed_files,omitempty"`
+	Steps              []StepBoundary      `json:"steps,omitempty"`
+	Summary            *RunSummary         `json:"summary,omitempty"`
+	ApprovalWaits      []ApprovalWait      `json:"approval_waits,omitempty"`
+	PermissionDenied   bool                `json:"permission_denied,omitempty"`
+	Incomplete         bool                `json:"incomplete,omitempty"`
+	Seen               map[string]struct{} `json:"-"`
 }
 
 // NewRun creates an empty run with initialized collections.
@@ -1069,7 +1075,124 @@ func (r *Run) BuildSummary(now time.Time) *RunSummary {
 		}
 		s.Headline = msg
 	}
+	s.Usage = summaryUsage(r)
+	s.NextActions = summaryNextActions(r, s)
+	s.Outcome = summaryOutcome(r, s)
 	return s
+}
+
+// summaryUsage renders a concise token/cost line for the persisted outcome.
+// Unknown provider figures stay explicitly unknown instead of reading as zero.
+func summaryUsage(r *Run) string {
+	if r == nil {
+		return "tokens unknown · cost unknown (provider supplied none)"
+	}
+	parts := make([]string, 0, 4)
+	if r.Usage.Known() {
+		if total := r.Usage.TokenTotal(); total != nil {
+			parts = append(parts, fmt.Sprintf("tokens %d", *total))
+		} else {
+			parts = append(parts, "tokens unknown")
+		}
+		if r.Usage.CostUSD != nil {
+			parts = append(parts, fmt.Sprintf("$%.4f", *r.Usage.CostUSD))
+		}
+		if src := strings.TrimSpace(r.Usage.Source); src != "" {
+			parts = append(parts, "source "+src)
+		}
+	} else {
+		parts = append(parts, "tokens unknown · cost unknown (provider supplied none)")
+	}
+	if r.SessionUsage != nil && r.SessionUsage.Known() {
+		src := strings.TrimSpace(r.SessionSource)
+		if src == "" {
+			src = "session"
+		}
+		if total := r.SessionUsage.TokenTotal(); total != nil {
+			parts = append(parts, fmt.Sprintf("session tokens %d (%s, separate)", *total, src))
+		} else if r.SessionUsage.CostUSD != nil {
+			parts = append(parts, fmt.Sprintf("session cost $%.4f (%s, separate)", *r.SessionUsage.CostUSD, src))
+		}
+	}
+	return strings.Join(parts, " · ")
+}
+
+// summaryNextActions derives concrete, status-aware next steps. These are
+// persisted with the summary so failure/cancel outcomes are never silent.
+func summaryNextActions(r *Run, s *RunSummary) []string {
+	if r == nil || s == nil {
+		return nil
+	}
+	var out []string
+	add := func(msg string) {
+		for _, existing := range out {
+			if existing == msg {
+				return
+			}
+		}
+		out = append(out, msg)
+	}
+	if r.Status != StatusCompleted {
+		if r.Status == StatusCancelled {
+			add("review the stop point, then retry or steer with a follow-up")
+		} else {
+			add("review the error, then resume or steer with a follow-up")
+		}
+	}
+	for _, rem := range s.Remaining {
+		if strings.HasPrefix(rem, "reported test failing:") {
+			add("fix reported failing tests and re-run validation")
+			break
+		}
+	}
+	if len(s.Uncommitted) > 0 {
+		add("review and commit uncommitted working-tree changes")
+	}
+	if r.PermissionDenied {
+		add("enable permissions=auto or approve tool requests")
+	}
+	if r.GitEvidenceError != "" {
+		add("verify Git evidence manually")
+	}
+	if r.Status == StatusCompleted && len(s.Remaining) > 0 {
+		if strings.HasPrefix(s.Remaining[0], "step not observed complete:") {
+			add("complete remaining planned steps and verify")
+		} else {
+			add("review remaining / unresolved items")
+		}
+	}
+	if r.Status == StatusCompleted && len(s.Remaining) == 0 && len(s.Uncommitted) == 0 {
+		add("review the diff and close out")
+	}
+	if len(out) == 0 {
+		add("review the run summary")
+	}
+	if len(out) > 4 {
+		out = out[:4]
+	}
+	return out
+}
+
+func summaryOutcome(r *Run, s *RunSummary) string {
+	status := string(r.Status)
+	if status == "" {
+		status = "unknown"
+	}
+	tokens := "tokens unknown"
+	if r.Usage.TokensKnown() {
+		if total := r.Usage.TokenTotal(); total != nil {
+			tokens = fmt.Sprintf("tokens %d", *total)
+		}
+	}
+	if r.Usage.CostUSD != nil {
+		tokens += fmt.Sprintf(" cost $%.4f", *r.Usage.CostUSD)
+	}
+	next := "(none)"
+	if len(s.NextActions) > 0 {
+		next = strings.Join(s.NextActions, "; ")
+	}
+	return fmt.Sprintf("%s · changed %d · tests %d reported (%d pass, %d fail) · commits %d · remaining %d · %s · next: %s",
+		status, s.ChangedFiles, s.TestsReported, s.TestsPassed, s.TestsFailed, len(s.Commits), len(s.Remaining), tokens, next)
 }
 
 func appendUniqueStrings(dst []string, items ...string) []string {

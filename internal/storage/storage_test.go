@@ -290,3 +290,66 @@ func TestSaveRunSanitizesAllIdentifiersAndNestedData(t *testing.T) {
 		}
 	}
 }
+
+func TestSaveRunSanitizesSteeringFieldsAndSummary(t *testing.T) {
+	store := NewStore(t.TempDir())
+	now := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	r := state.NewRun("run-steer-sanitize", now)
+	r.Status = state.StatusFailed
+	r.ResumeOf = "run\x1bprev"
+	r.FollowUp = "follow-up API_TOKEN=followsecret123\x1b"
+	r.Continuation = "fresh\x1b"
+	r.ContinuationReason = "model changed API_TOKEN=reasonsecret123"
+	r.Summary = &state.RunSummary{
+		Status:      "failed\x1b",
+		Headline:    "headline API_TOKEN=headlinesecret123\x1b",
+		Outcome:     "failed API_TOKEN=outcomesecret123\x1b",
+		Usage:       "tokens 5 API_TOKEN=usagesecret123",
+		Completed:   []string{"done API_TOKEN=completedsecret123\x1b"},
+		Remaining:   []string{"todo API_TOKEN=remainingsecret123"},
+		Evidence:    []string{"evidence API_TOKEN=evidencesecret123"},
+		Commits:     []string{"commit API_TOKEN=commitsecret123"},
+		Uncommitted: []string{"path API_TOKEN=uncommittedsecret123"},
+		NextActions: []string{"next API_TOKEN=nextsecret123\x1b"},
+	}
+	if err := store.SaveRun(r, 100, nil); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(store.DataDir, "runs", "run-steer-sanitize.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	if strings.ContainsRune(text, 0x1b) {
+		t.Fatalf("control escape persisted:\n%s", text)
+	}
+	for _, secret := range []string{"followsecret123", "reasonsecret123", "headlinesecret123", "outcomesecret123", "usagesecret123", "completedsecret123", "remainingsecret123", "evidencesecret123", "commitsecret123", "uncommittedsecret123", "nextsecret123"} {
+		if strings.Contains(text, secret) {
+			t.Fatalf("secret %q leaked:\n%s", secret, text)
+		}
+	}
+	loaded, err := store.LoadRun("run-steer-sanitize")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.FollowUp == "" || !strings.Contains(loaded.FollowUp, "[REDACTED]") || strings.ContainsRune(loaded.FollowUp, 0x1b) {
+		t.Fatalf("follow-up not cleaned: %q", loaded.FollowUp)
+	}
+	if loaded.ContinuationReason == "" || !strings.Contains(loaded.ContinuationReason, "[REDACTED]") {
+		t.Fatalf("continuation reason not cleaned: %q", loaded.ContinuationReason)
+	}
+	if loaded.Summary == nil {
+		t.Fatal("summary lost")
+	}
+	s := loaded.Summary
+	if strings.ContainsRune(s.Headline+s.Outcome+s.Usage, 0x1b) || s.Outcome == "" || len(s.NextActions) != 1 {
+		t.Fatalf("summary fields not cleaned: %+v", s)
+	}
+	for _, list := range [][]string{s.Completed, s.Remaining, s.Evidence, s.Commits, s.Uncommitted, s.NextActions} {
+		for _, v := range list {
+			if !strings.Contains(v, "[REDACTED]") || strings.ContainsRune(v, 0x1b) {
+				t.Fatalf("summary list entry not cleaned: %q", v)
+			}
+		}
+	}
+}

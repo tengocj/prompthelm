@@ -891,6 +891,33 @@ func ResumePrompt(original string, interrupted bool) string {
 	return "Continue the approved brief from where the previous run stopped. Do not redo completed work or replay file mutations. Original brief:\n\n" + original
 }
 
+// FreshContinuationPrompt is the data-only prompt for continuing a run in a
+// new provider session when no compatible recorded session can be resumed.
+// The reason is included so a fresh continuation is never silent.
+func FreshContinuationPrompt(original, reason string) string {
+	reason = redact.SanitizeLine(strings.TrimSpace(reason))
+	if reason == "" {
+		reason = "no compatible session was recorded"
+	}
+	return "Continue the remaining approved work in a fresh session (no compatible OpenCode session resumed: " + reason + "). Do not redo completed work or replay completed file mutations. Original brief:\n\n" + original
+}
+
+// SteerPrompt builds the data-only prompt for a follow-up or change of
+// direction applied to a previous run. Resume and fresh continuations are
+// distinguished explicitly so compatibility is visible to the operator and
+// the executor.
+func SteerPrompt(original, followUp string, resume bool, reason string) string {
+	followUp = redact.Clean(strings.TrimSpace(followUp))
+	if resume {
+		return "Continue the approved brief from where the previous run stopped and apply this follow-up / change of direction. Do not redo completed work or replay completed file mutations.\nFollow-up: " + followUp + "\n\nApproved brief:\n\n" + original
+	}
+	reason = redact.SanitizeLine(strings.TrimSpace(reason))
+	if reason == "" {
+		reason = "no compatible session was recorded"
+	}
+	return "Start a fresh continuation (no compatible OpenCode session resumed: " + reason + ") and apply this follow-up / change of direction. Do not silently replay completed work or file mutations.\nFollow-up: " + followUp + "\n\nApproved brief:\n\n" + original
+}
+
 // BriefPrompt builds the exact approved prompt from a brief.
 func BriefPrompt(b *brief.Brief) string {
 	if b == nil {

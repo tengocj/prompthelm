@@ -140,6 +140,7 @@ func (m *Model) startTask(task string) {
 	m.approvalReason = ""
 	m.approvalHash = ""
 	m.pendingResume = nil
+	m.clearSteeringState()
 	m.plannerUsage = nil
 	m.planEvents = nil
 	m.handsFreeRounds = 0
@@ -634,6 +635,10 @@ func (m *Model) executionPrompt() string {
 		if old.Brief == nil || m.brief.Render() != old.Brief.Render() {
 			basePrompt = base
 		}
+		if m.steerFollowUp != "" {
+			resume := m.continuationMode == "session"
+			return app.SteerPrompt(base, m.steerFollowUp, resume, m.continuationReason)
+		}
 		if strings.HasPrefix(basePrompt, "Continue the approved brief") {
 			return basePrompt
 		}
@@ -647,6 +652,9 @@ func (m *Model) executionPrompt() string {
 func (m *Model) syncBriefPrompt() {
 	if m.brief == nil {
 		return
+	}
+	if m.pendingResume != nil && m.steerFollowUp != "" {
+		m.syncSteeringContinuation()
 	}
 	m.prompt = m.executionPrompt()
 	if m.run != nil && !m.running && m.pendingResume == nil {
@@ -815,7 +823,12 @@ func (m *Model) saveBrief() tea.Cmd {
 		m.run = m.svc.NewRun(m.now(), m.isDemoPlanner(), m.task)
 	}
 	dir := filepath.Join(m.opt.Paths.DataDir, "briefs")
-	path := filepath.Join(dir, m.run.ID+".md")
+	id := m.run.ID
+	if m.pendingResume != nil {
+		// Never overwrite the source run's saved brief with continuation text.
+		id = m.pendingResume.ID + "-follow-up"
+	}
+	path := filepath.Join(dir, id+".md")
 	if err := storage.AtomicWriteFile(path, []byte(m.executionPrompt()), 0o600); err != nil {
 		return m.setError("save brief: " + err.Error())
 	}
@@ -1328,6 +1341,9 @@ func (m *Model) viewPreview() string {
 // ---- Approval ----
 
 func (m *Model) enterApproval() {
+	if m.pendingResume != nil && m.steerFollowUp != "" {
+		m.syncSteeringContinuation()
+	}
 	m.prompt = m.executionPrompt()
 	m.approvalScroll = 0
 	m.mode = ModeApproval
@@ -1387,9 +1403,66 @@ func (m *Model) metaWrapped(label, value, note string) []string {
 func (m *Model) approvalMeta() []string {
 	var out []string
 	width := max(8, m.w-2)
+	if m.approvalDirty {
+		reason := m.approvalReason
+		if reason == "" {
+			reason = "something changed"
+		}
+		for _, l := range wrapPlain("▲ Changed since last review — reconfirm ("+reason+")", width) {
+			out = append(out, m.st.Warning.Render(l))
+		}
+	}
 	if m.pendingResume != nil {
 		old := m.pendingResume
-		if old.SessionID != "" {
+		if m.steerFollowUp != "" {
+			if m.continuationMode == "session" {
+				text := "Steer " + redact.SanitizeLine(old.ID) + " → resume session " + redact.SanitizeLine(old.SessionID) + " (" + redact.SanitizeLine(m.continuationReason) + ")"
+				for _, l := range wrapPlain(text, width) {
+					out = append(out, m.st.Accent.Render(l))
+				}
+			} else {
+				text := "▲ Steer " + redact.SanitizeLine(old.ID) + " → fresh continuation (" + redact.SanitizeLine(m.continuationReason) + ")"
+				for _, l := range wrapPlain(text, width) {
+					out = append(out, m.st.Warning.Render(l))
+				}
+			}
+			for _, l := range wrapPlain("Follow-up: "+redact.Clean(m.steerFollowUp), width) {
+				out = append(out, m.st.Text.Render(l))
+			}
+			prev := old.ApprovalHash
+			if prev == "" {
+				prev = "(none recorded)"
+			} else {
+				prev = shortHash(prev)
+			}
+			reset := fmt.Sprintf("▲ Approval reset — previous approval %s is not reused; new approval binds this follow-up", prev)
+			for _, l := range wrapPlain(reset, width) {
+				out = append(out, m.st.Warning.Render(l))
+			}
+			oldPrompt := steerApprovedPrompt(old)
+			if lines, added, removed := steerDelta(oldPrompt, m.prompt); len(lines) > 0 {
+				for _, l := range wrapPlain(fmt.Sprintf("Prompt delta vs approved prompt: +%d added · -%d removed line(s)", added, removed), width) {
+					out = append(out, m.st.Muted.Render(l))
+				}
+				for i, l := range lines {
+					if i >= 8 {
+						for _, ml := range wrapPlain(fmt.Sprintf("… %d more delta line(s) in exact prompt above", len(lines)-8), width) {
+							out = append(out, m.st.Muted.Render(ml))
+						}
+						break
+					}
+					style := m.st.Text.Render
+					if strings.HasPrefix(l, "+ ") {
+						style = m.st.Success.Render
+					} else if strings.HasPrefix(l, "- ") {
+						style = m.st.Warning.Render
+					}
+					for _, wl := range wrapPlain(l, width) {
+						out = append(out, style(wl))
+					}
+				}
+			}
+		} else if old.SessionID != "" {
 			text := "Resume " + redact.SanitizeLine(old.ID) + " → session " + redact.SanitizeLine(old.SessionID) + " (continues without replaying completed mutations)"
 			for _, l := range wrapPlain(text, width) {
 				out = append(out, m.st.Accent.Render(l))
@@ -1433,15 +1506,7 @@ func (m *Model) approvalMeta() []string {
 	}
 	out = append(out, m.metaWrapped("Setup mode         ", setupNote, " (opt-in auto-plan/approve/run; hash binds config)")...)
 	out = append(out, m.metaWrapped("Planner            ", m.planner, fmt.Sprintf(" · context %d file(s)", len(m.selected)))...)
-	if m.approvalDirty {
-		reason := m.approvalReason
-		if reason == "" {
-			reason = "something changed"
-		}
-		for _, l := range wrapPlain("▲ Changed since last review — reconfirm ("+reason+")", width) {
-			out = append(out, m.st.Warning.Render(l))
-		}
-	} else {
+	if !m.approvalDirty {
 		for _, l := range wrapPlain("Exact prompt sent to OpenCode as one argument (data only, no shell):", width) {
 			out = append(out, m.st.Muted.Render(l))
 		}
@@ -1459,6 +1524,10 @@ func (m *Model) updateApproval(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "enter", "a":
 		if m.brief == nil {
 			return m, nil
+		}
+		if m.pendingResume != nil && m.steerFollowUp != "" {
+			m.syncSteeringContinuation()
+			m.prompt = m.executionPrompt()
 		}
 		if err := m.brief.Validate(); err != nil {
 			return m, m.setError(err.Error())
@@ -1594,8 +1663,12 @@ func (m *Model) updateWorkspace(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			m.invalidateApproval("working directory changed")
 		}
-		if m.run != nil {
+		if m.run != nil && m.pendingResume == nil {
 			m.run.Workspace = abs
+		}
+		if m.pendingResume != nil && m.steerFollowUp != "" {
+			m.syncSteeringContinuation()
+			m.prompt = m.executionPrompt()
 		}
 		m.editor.Focus(false)
 		m.mode = ModeApproval
@@ -1653,11 +1726,33 @@ func (m *Model) startRun(tickSeq int) tea.Cmd {
 			if base == "" && m.brief != nil {
 				base = m.brief.Render()
 			}
-			run.Prompt = app.ResumePrompt(base, true)
+			if m.steerFollowUp != "" {
+				run.Prompt = app.SteerPrompt(base, m.steerFollowUp, m.continuationMode == "session", m.continuationReason)
+			} else {
+				run.Prompt = app.ResumePrompt(base, true)
+			}
 		}
 		run.ResumeOf = old.ID
-		run.SessionID = old.SessionID
-		run.ResumedSession = old.SessionID != ""
+		if m.steerFollowUp != "" {
+			run.FollowUp = redact.Clean(m.steerFollowUp)
+			run.Continuation = m.continuationMode
+			if run.Continuation == "" {
+				run.Continuation = "fresh"
+			}
+			run.ContinuationReason = redact.Clean(m.continuationReason)
+			if m.continuationMode == "session" && old.SessionID != "" {
+				run.SessionID = old.SessionID
+				run.ResumedSession = true
+			} else {
+				// Fresh continuation: never pass the old session id, even if
+				// the source run had one that is no longer compatible.
+				run.SessionID = ""
+				run.ResumedSession = false
+			}
+		} else {
+			run.SessionID = old.SessionID
+			run.ResumedSession = old.SessionID != ""
+		}
 	} else {
 		if m.run != nil && m.run.Status == state.StatusReady && !m.running && m.run.Brief != nil {
 			// Reuse the planning placeholder so /runs has one entry per task
@@ -1701,6 +1796,7 @@ func (m *Model) startRun(tickSeq int) tea.Cmd {
 	run.StartedAt = now
 	run.Status = state.StatusRunning
 	run.UpdatedAt = now
+	steeringLaunch := m.steerFollowUp != "" || m.steerTarget != nil || m.steerWaitRunID != ""
 	m.runBase = git.Snapshot{}
 	m.stepBase = git.Snapshot{}
 	m.stepBases = map[string]git.Snapshot{}
@@ -1732,6 +1828,9 @@ func (m *Model) startRun(tickSeq int) tea.Cmd {
 	m.syncCollapsedFromRun(run)
 	m.activeRun = run
 	m.pendingResume = nil
+	if steeringLaunch {
+		m.clearSteeringState()
+	}
 	m.approvalDirty = false
 	m.approvalReason = ""
 	m.eventsClosed = false
@@ -2229,6 +2328,11 @@ func (m *Model) executeCommandFrom(id string, ret Mode) (tea.Model, tea.Cmd) {
 		m.summaryReturn = ret
 		m.summaryScroll = 0
 		m.mode = ModeSummary
+	case "steer", "follow-up", "followup":
+		if m.run == nil && m.activeRun == nil {
+			return m, m.setError("No run to steer yet — run or open a task first")
+		}
+		return m.openSteer(ret)
 	case "sessions":
 		if ret == "" || ret == ModeSessions {
 			ret = ModeHome
@@ -2276,6 +2380,8 @@ func (m *Model) executeCommandFrom(id string, ret Mode) (tea.Model, tea.Cmd) {
 		m.plannerBrief = nil
 		m.prevPlannerBrief = nil
 		m.briefUndo = nil
+		m.pendingResume = nil
+		m.clearSteeringState()
 		m.transcript = nil
 		m.questions = nil
 		m.task = ""
@@ -2296,6 +2402,7 @@ func (m *Model) executeCommandFrom(id string, ret Mode) (tea.Model, tea.Cmd) {
 		m.brief = nil
 		m.questions = nil
 		m.pendingResume = nil
+		m.clearSteeringState()
 		m.run = m.svc.NewRun(m.now(), true, m.task)
 		m.run.Planner = settings.PlannerDemo
 		m.run.ExecutorModel = m.model
@@ -2324,6 +2431,18 @@ func (m *Model) openSettings(ret Mode) {
 
 func (m *Model) executeCommand(id string, arg string) (tea.Model, tea.Cmd) {
 	return m.executeCommandFrom(id, ModeHome)
+}
+
+// saveRunSnapshot persists a run with an opt-in sanitized transcript.
+func (m *Model) saveRunSnapshot(run *state.Run) {
+	if run == nil {
+		return
+	}
+	var transcript []byte
+	if m.svc.Settings.Privacy.Transcripts {
+		transcript = app.SanitizeTranscript(run)
+	}
+	_ = m.svc.SaveRun(run, transcript)
 }
 
 func (m *Model) saveRunQuiet() {

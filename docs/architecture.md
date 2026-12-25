@@ -9,7 +9,7 @@ approval, and reports only observed evidence from OpenCode and Git.
 | Package | Responsibility |
 |---|---|
 | `cmd/prompthelm` | CLI entrypoint, flags, noninteractive commands (`doctor`, `demo`, `settings`, `runs`, `models`, `agents`, `connect`), PTY tests |
-| `internal/app` | `Service` (paths/settings/run persistence/finalization), context isolation, doctor report, offline demo script, resume prompt helpers |
+| `internal/app` | `Service` (paths/settings/run persistence/finalization), context isolation, doctor report, offline demo script, resume and steering/continuation prompt helpers |
 | `internal/brief` | Structured brief model, planner JSON reply parsing, rendering, editing, diff, validation |
 | `internal/event` | Event types, usage merge helpers, dedup keys, hash |
 | `internal/state` | Bounded persisted `Run` model: agents, events, steps, commits, changed files, usage, approval hash, setup mode, persisted end-of-run summary |
@@ -20,7 +20,7 @@ approval, and reports only observed evidence from OpenCode and Git.
 | `internal/storage` | Path resolution, atomic restrictive file writes, run journal load/save/list, retention pruning, transcript storage |
 | `internal/settings` | Validated global settings, project overrides, trust list, favorites, key bindings, atomic saves |
 | `internal/redact` | Control-sequence sanitization, ANSI stripping/width helpers, secret redaction, bounded truncation |
-| `internal/tui` | Bubble Tea model, onboarding, home, planning, brief, context, preview, approval, run, settings, runs, summary, sessions, and logs views, composer, theme, mouse/click zones, and activity rendering |
+| `internal/tui` | Bubble Tea model, onboarding, home, planning, brief, context, preview, approval, run, settings, runs, summary, steer, sessions, and logs views, composer, theme, mouse/click zones, and activity rendering |
 
 ## Lifecycle
 
@@ -68,8 +68,10 @@ approval, and reports only observed evidence from OpenCode and Git.
    restore the index and surface the error, and committed paths keep their
    evidence with `Committed` set.
    `Run.Summary` is built from observed facts (Completed vs Remaining, tests,
-   Git commits/uncommitted paths, usage) and persisted. Reported tests/usage are
-   kept distinct from verified evidence.
+   Git commits/uncommitted paths, usage) and persisted with a concise outcome,
+   explicit next actions, and token/cost usage for completed, failed,
+   cancelled, and interrupted runs. Reported tests/usage are kept distinct from
+   verified evidence.
 7. **Persistence & review** — bounded run journals are written atomically with
    retention pruning. TUI heartbeats periodically persist observed progress so
    an interrupted run keeps its timeline. `s`/`/summary` shows the persisted
@@ -79,6 +81,16 @@ approval, and reports only observed evidence from OpenCode and Git.
    OpenCode session without replaying completed mutations. `/logs` shows the
    separate sanitized detailed log within the same retention/privacy rules.
    Repeated consecutive timeline events collapse with an explicit `×N` count.
+   Steering (`u` on run/summary or `/steer`) shows the approved prompt, verified
+   work, outcome, and next actions. Because the runner has no live prompt
+   injection channel, an active run is explicitly stopped and awaited through
+   `finalizeDoneMsg` before a follow-up is prepared; repeated enter while
+   waiting cannot launch a duplicate. A continuation is a new run
+   (`ResumeOf`, `FollowUp`, `Continuation`, `ContinuationReason`) while the
+   original stays untouched. It resumes the recorded session only when the
+   source run is terminal and workspace/model match; otherwise the reason for a
+   fresh continuation is visible in the UI and exact prompt. Approval is always
+   reset and rebound to the follow-up/mode/reason; the prompt delta is shown.
 
 ## Event model and evidence
 

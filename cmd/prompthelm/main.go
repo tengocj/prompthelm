@@ -116,7 +116,7 @@ FLAGS / ENVIRONMENT
 TUI COMMANDS
   /help /home /run /connect /model /settings /agents /runs /diff /stop /resume
   /context /preview /brief /revise /approve /trust /copy /save /clear /demo /palette /quit
-  /hands-free /summary /sessions /logs
+  /hands-free /summary /sessions /logs /steer
   ctrl+k opens the searchable command palette; ctrl+c cancels active planning/execution.
   Mouse: click selects, double-click opens, wheel scrolls lists and run panes.
   Git commit policy: off (default), end (after a completed run), step (only at explicitly correlated planned step boundaries plus trailing changes).
@@ -778,6 +778,19 @@ func runRuns(args []string, stdout, stderr io.Writer) int {
 		if r.SessionID != "" {
 			fmt.Fprintf(stdout, "session: %s\n", redact.SanitizeLine(r.SessionID))
 		}
+		if r.ResumeOf != "" {
+			line := fmt.Sprintf("continuation of: %s", redact.SanitizeLine(r.ResumeOf))
+			if r.Continuation != "" {
+				line += " (" + redact.SanitizeLine(r.Continuation) + ")"
+			}
+			fmt.Fprintln(stdout, line)
+			if r.ContinuationReason != "" {
+				fmt.Fprintf(stdout, "continuation reason: %s\n", redact.SanitizeLine(r.ContinuationReason))
+			}
+			if r.FollowUp != "" {
+				fmt.Fprintf(stdout, "follow-up: %s\n", redact.SanitizeLine(r.FollowUp))
+			}
+		}
 		if r.Brief != nil {
 			fmt.Fprintln(stdout)
 			fmt.Fprintln(stdout, redact.Clean(r.Brief.Render()))
@@ -809,11 +822,20 @@ func runRuns(args []string, stdout, stderr io.Writer) int {
 		}
 		if r.Summary != nil {
 			fmt.Fprintf(stdout, "summary: %s\n", redact.SanitizeLine(r.Summary.Headline))
+			if r.Summary.Outcome != "" {
+				fmt.Fprintf(stdout, "  outcome: %s\n", redact.SanitizeLine(r.Summary.Outcome))
+			}
+			if r.Summary.Usage != "" {
+				fmt.Fprintf(stdout, "  usage: %s\n", redact.SanitizeLine(r.Summary.Usage))
+			}
 			for _, l := range r.Summary.Completed {
 				fmt.Fprintf(stdout, "  completed: %s\n", redact.SanitizeLine(l))
 			}
 			for _, l := range r.Summary.Remaining {
 				fmt.Fprintf(stdout, "  remaining: %s\n", redact.SanitizeLine(l))
+			}
+			for _, l := range r.Summary.NextActions {
+				fmt.Fprintf(stdout, "  next: %s\n", redact.SanitizeLine(l))
 			}
 			for _, l := range r.Summary.Commits {
 				fmt.Fprintf(stdout, "  commit: %s\n", redact.SanitizeLine(l))

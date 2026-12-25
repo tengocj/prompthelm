@@ -628,12 +628,29 @@ Evidence labels:
   subtrees; clicking selects, double-clicking opens/chooses, clicking a star in
   the model picker toggles a favorite, and the wheel scrolls lists and run
   panes. Mouse reporting is enabled in the TUI.
+- **Steering and follow-ups** — `u` in the run view or summary (or `/steer`)
+  opens steering for the viewed run: inspect the exact approved prompt,
+  verified completed/remaining work, changes, tests, commits, tokens, and next
+  actions. Live prompt injection is not supported by the runner, so with an
+  active run `enter` stops it and waits for process termination and
+  finalization before any revision is prepared; repeated `enter` while waiting
+  never launches early or duplicates. The follow-up/change of direction is
+  appended to the approved brief, the prompt delta is shown, and stale approval
+  is reset (a new approval hash binds the follow-up, continuation mode, and
+  reason). A continuation is a new run linked with `resume_of`; the original
+  run is preserved and never replayed silently. It resumes the recorded
+  OpenCode session only when the source run is terminal and the workspace and
+  model still match; otherwise it starts an explicitly labelled fresh
+  continuation with the visible reason. Follow-ups and persisted outcome fields
+  are sanitized; opt-in transcripts remain redacted.
 - **End-of-run summary** — `s` in the run view or `/summary` opens the persisted
-  summary: headline status, Completed (observed), Remaining / unresolved,
-  Git evidence (verified commits and uncommitted paths, or none observed),
-  Evidence notes, and actions (`enter` view run, `d` diff, `r` runs, `n` new
-  task, `c` copy). The summary is also saved in the run journal and shown by
-  `prompthelm runs show ID`.
+  summary: headline/outcome status, Completed (observed), Remaining / unresolved,
+  Next actions, Git evidence (verified commits and uncommitted paths, or none
+  observed), Evidence notes, and actions (`enter` view run, `u` steer, `d` diff,
+  `r` runs, `n` new task, `c` copy). Every finished summary persists a concise
+  outcome, token/cost usage, and next actions for completed, failed, cancelled,
+  and interrupted runs. The summary is also saved in the run journal and shown
+  by `prompthelm runs show ID`.
 
 While a run is active, `esc` detaches to Home without stopping it (Home shows
 an active-run notice and `/run returns`). `/run` brings you back to it, while
@@ -703,8 +720,9 @@ or still holds the untouched demo prefill; otherwise it types into the composer.
 
 | Screen | Keys |
 |---|---|
-| Run activity | `tab` / `shift+tab` / `a` switch focus (Agents ↔ timeline) · `↑↓` / `j` / `k` select agent or scroll · `pgup` / `pgdown` / `space` page · `home` / `end` top/end of the focused pane · `enter` open agent drill-down · `←` / `→` or `h` / `l` fold/expand agent subtree · `f` cycle filter (`all`, `tools`, `errors`, `text`, `tests`) · `/` search observed events · `x` jump to failure · `s` summary · `d` Git diff · `r` saved runs · `p` payload · `esc` detach/back · `ctrl+c` cancel active run |
-| Summary | `↑↓` / `j` / `k`, `pgup` / `pgdown` / `space`, `home` / `end` scroll · `enter` or `v` view run · `d` Git diff · `r` saved runs · `n` new task · `c` copy summary · `esc` back |
+| Run activity | `tab` / `shift+tab` / `a` switch focus (Agents ↔ timeline) · `↑↓` / `j` / `k` select agent or scroll · `pgup` / `pgdown` / `space` page · `home` / `end` top/end of the focused pane · `enter` open agent drill-down · `←` / `→` or `h` / `l` fold/expand agent subtree · `f` cycle filter (`all`, `tools`, `errors`, `text`, `tests`) · `/` search observed events · `x` jump to failure · `s` summary · `u` steer · `d` Git diff · `r` saved runs · `p` payload · `esc` detach/back · `ctrl+c` cancel active run |
+| Summary | `↑↓` / `j` / `k`, `pgup` / `pgdown` / `space`, `home` / `end` scroll · `enter` or `v` view run · `u` steer/follow-up · `d` Git diff · `r` saved runs · `n` new task · `c` copy summary · `esc` back |
+| Steer | Type follow-up (multi-line `ctrl+j`) · `enter` stop & wait for a live run (even with an empty draft), or prepare the continuation approval · `ctrl+p` inspect full approved prompt (read-only: typing never edits the draft; `↑↓` / `j` / `k` / `space` / `pgup` / `pgdown` / `home` / `end` scroll) · `↑↓` / `pgup` / `pgdown` / `home` / `end` / wheel scroll compose view · `esc` back (draft preserved for the same run) |
 | Sessions (`/sessions`) | `↑↓` / `j` / `k`, `home` / `end` select · `enter` attach session evidence to the current run · `r` refresh discovery · `esc` back |
 | Run logs (`/logs`) | `↑↓` / `j` / `k`, `pgup` / `pgdown` / `space`, `home` / `end` scroll · `esc` back |
 | Agent drill-down | `↑↓` / `j` / `k`, `home` / `end` select agent · `f` cycle filter · `/` search agent events · `x` jump to failure · `pgup` / `pgdown` / `space` scroll · `esc` or `q` back to run |
@@ -746,6 +764,7 @@ Type these at the Home composer (or find them in the `ctrl+k` palette).
 | `/summary` | Open the persisted end-of-run summary, evidence, and action menu |
 | `/sessions` | Discover workspace-verified OpenCode sessions and attach session usage evidence |
 | `/logs` | Show the detailed sanitized run log separately from the overview |
+| `/steer` | Inspect the approved prompt and continue the current run with a follow-up/change of direction |
 | `/trust` | Trust or untrust this repository's settings |
 | `/stop` | Cancel the active planning or execution |
 | `/resume` | Open saved runs to resume/retry a session |
@@ -852,6 +871,15 @@ you trust the repository**:
     run), the prompt is a fresh continuation/retry and the UI says so.
   - Review the prompt and press `enter` to approve. The new run is linked as a
     resume/retry of the earlier one.
+- **Steer or change direction:** from a run press `u` (or `/steer`), or open the
+  summary and press `u`. Review the approved prompt (`ctrl+p` full), verified
+  work, and outcome, then type a follow-up. With a live run, `enter` stops it
+  and waits for termination/finalization before revising; the original run is
+  kept as its own record. Review the delta and the new approval (the prior
+  approval is always reset). The continuation resumes the recorded session only
+  when the run status is terminal and workspace/model still match; otherwise
+  the UI and exact prompt explain the fresh fallback. The old run is never
+  mutated or replayed silently.
 - **Stale running journals:** if a saved run still says running but no live
   process is attached (for example after the terminal was killed), the runs
   browser shows a hint after two minutes; treat it as interrupted and press `r`
@@ -887,10 +915,11 @@ prompthelm runs show RUN_ID --json
 ```
 
 `runs show` prints the persisted Git policy, setup mode, observed steps with
-their commits and changed-path counts, and summary lines (headline, completed,
-remaining, commits, uncommitted paths) in addition to the brief, event count,
-and usage. `--json` includes the full schema (`steps`, `summary`, `approval_hash`,
-`git_policy`, `hands_free`, `session_usage`, etc.).
+their commits and changed-path counts, continuation provenance (`resume_of`,
+mode/reason, follow-up), and summary lines (headline, outcome, usage, completed,
+remaining, next actions, commits, uncommitted paths) in addition to the brief,
+event count, and usage. `--json` includes the full schema (`steps`, `summary`,
+`approval_hash`, `git_policy`, `hands_free`, `session_usage`, etc.).
 
 ## Noninteractive CLI reference
 

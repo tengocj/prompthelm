@@ -52,7 +52,7 @@ func TestVersionHelpAndUnknownCommand(t *testing.T) {
 	if code != 0 || !strings.Contains(out, "USAGE") || !strings.Contains(out, "No telemetry") || !strings.Contains(out, "PLANNERS") {
 		t.Fatalf("help code=%d out=%q", code, out)
 	}
-	for _, want := range []string{"/home", "/run", "--no-color", "--screen", "PROMPTHELM_DARK_BACKGROUND", "/hands-free", "/summary", "/sessions", "git_policy=end or step", "hands_free=true"} {
+	for _, want := range []string{"/home", "/run", "--no-color", "--screen", "PROMPTHELM_DARK_BACKGROUND", "/hands-free", "/summary", "/sessions", "/steer", "git_policy=end or step", "hands_free=true"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("help missing %q", want)
 		}
@@ -226,6 +226,10 @@ func TestRunsListShowCLI(t *testing.T) {
 	r.AutoCommit = true
 	r.HandsFree = true
 	r.Steps = []state.StepBoundary{{Index: 1, Label: "implement", Status: "completed", Commit: "abc1234", ChangedFiles: []state.FileChange{{Path: "a.txt", Status: "M", Verified: true, Committed: true}}}}
+	r.ResumeOf = "run-prev"
+	r.Continuation = "fresh"
+	r.ContinuationReason = "model changed API_TOKEN=clireason123"
+	r.FollowUp = "add tests API_TOKEN=clifollow123"
 	r.Summary = r.BuildSummary(now)
 	if err := store.SaveRun(r, 1000, nil); err != nil {
 		t.Fatal(err)
@@ -240,7 +244,7 @@ func TestRunsListShowCLI(t *testing.T) {
 		t.Fatalf("runs json code=%d out=%q", code, out)
 	}
 	code, out, _ = invoke("runs", "show", r.ID)
-	for _, want := range []string{"usage: unknown", "Do CLI things", "git policy: step (auto-commit true)", "setup mode: hands-free", "steps: 1 observed", "step 1 implement — completed · commit abc1234", "summary: Run completed", "completed: step completed: implement"} {
+	for _, want := range []string{"usage: unknown", "Do CLI things", "git policy: step (auto-commit true)", "setup mode: hands-free", "steps: 1 observed", "step 1 implement — completed · commit abc1234", "summary: Run completed", "completed: step completed: implement", "continuation of: run-prev (fresh)", "continuation reason: model changed", "follow-up: add tests"} {
 		if code != 0 || !strings.Contains(out, want) {
 			t.Fatalf("runs show code=%d missing %q out=%q", code, want, out)
 		}
@@ -248,6 +252,10 @@ func TestRunsListShowCLI(t *testing.T) {
 	code, out, _ = invoke("runs", "show", r.ID, "--json")
 	if code != 0 || !strings.Contains(out, `"id"`) {
 		t.Fatalf("runs show json code=%d out=%q", code, out)
+	}
+	code, out, _ = invoke("runs", "show", r.ID)
+	if strings.Contains(out, "clireason123") || strings.Contains(out, "clifollow123") || !strings.Contains(out, "[REDACTED]") {
+		t.Fatalf("runs show steering fields not sanitized: %q", out)
 	}
 	if code, _, errOut := invoke("runs", "show", "../bad"); code != 1 || !strings.Contains(errOut, "✕") {
 		t.Fatalf("bad run id code=%d err=%q", code, errOut)

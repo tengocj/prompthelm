@@ -1,6 +1,7 @@
 package state
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -384,5 +385,66 @@ func TestPrepareLoadedRebuildsModelTurnSeenAndSummaryReconcilesSkippedPaths(t *t
 		if u == "done.txt" {
 			t.Fatalf("committed path reported uncommitted: %+v", s.Uncommitted)
 		}
+	}
+}
+
+func TestBuildSummaryPersistsOutcomeNextActionsAndUsage(t *testing.T) {
+	now := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	// Cancelled run with known usage and uncommitted work still persists a
+	// concise outcome and concrete next actions.
+	cancelled := NewRun("run-cancel", now)
+	cancelled.Status = StatusCancelled
+	cancelled.Error = "cancelled by operator"
+	cancelled.Usage = event.Usage{
+		InputTokens:  event.Int64(40),
+		OutputTokens: event.Int64(5),
+		CostUSD:      event.Float64(0.0123),
+		Source:       "provider",
+	}
+	cancelled.ChangedFiles = []FileChange{{Path: "a.go", Status: "modified", Verified: true}}
+	cancelled.Tests = []TestResult{
+		{Name: "TestA", Status: "reported pass", Reported: true},
+		{Name: "TestB", Status: "reported fail", Reported: true},
+	}
+	s := cancelled.BuildSummary(now)
+	if s.Outcome == "" || !strings.Contains(s.Outcome, "cancelled") || !strings.Contains(s.Outcome, "tokens 45") || !strings.Contains(s.Outcome, "next:") {
+		t.Fatalf("cancelled outcome incomplete: %q", s.Outcome)
+	}
+	if !strings.Contains(s.Usage, "tokens 45") || !strings.Contains(s.Usage, "$0.0123") {
+		t.Fatalf("usage summary wrong: %q", s.Usage)
+	}
+	if len(s.NextActions) == 0 {
+		t.Fatal("cancelled summary missing next actions")
+	}
+	foundUncommitted := false
+	for _, a := range s.NextActions {
+		if strings.Contains(a, "uncommitted") {
+			foundUncommitted = true
+		}
+	}
+	if !foundUncommitted {
+		t.Fatalf("cancelled next actions missing uncommitted review: %v", s.NextActions)
+	}
+
+	// Failed run without provider usage says unknown, never zero.
+	failed := NewRun("run-fail", now)
+	failed.Status = StatusFailed
+	failed.Error = "tool crashed"
+	failed.PermissionDenied = true
+	fs := failed.BuildSummary(now)
+	if !strings.Contains(fs.Outcome, "failed") || !strings.Contains(fs.Outcome, "tokens unknown") {
+		t.Fatalf("failed outcome wrong: %q", fs.Outcome)
+	}
+	joined := strings.Join(fs.NextActions, "; ")
+	if !strings.Contains(joined, "review the error") || !strings.Contains(joined, "permissions=auto") {
+		t.Fatalf("failed next actions wrong: %v", fs.NextActions)
+	}
+
+	// Clean completed run still gives a next action rather than an empty list.
+	done := NewRun("run-done", now)
+	done.Status = StatusCompleted
+	ds := done.BuildSummary(now)
+	if ds.Outcome == "" || !strings.Contains(ds.Outcome, "completed") || len(ds.NextActions) == 0 {
+		t.Fatalf("completed outcome/next actions missing: %+v", ds)
 	}
 }

@@ -163,6 +163,17 @@ func cleanMap(in map[string]any) map[string]any {
 	return out
 }
 
+func cleanStringSlice(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, len(in))
+	for i, v := range in {
+		out[i] = redact.Clean(v)
+	}
+	return out
+}
+
 func cleanBrief(b *brief.Brief) *brief.Brief {
 	if b == nil {
 		return nil
@@ -202,8 +213,25 @@ func sanitizeRunCopy(r *state.Run) *state.Run {
 	cp.Error = redact.SanitizeLine(cp.Error)
 	cp.StderrTail = redact.Clean(cp.StderrTail)
 	cp.ResumeOf = redact.SanitizeLine(cp.ResumeOf)
+	cp.FollowUp = redact.Clean(cp.FollowUp)
+	cp.Continuation = redact.SanitizeLine(cp.Continuation)
+	cp.ContinuationReason = redact.Clean(cp.ContinuationReason)
 	cp.RootAgentID = redact.SanitizeLine(cp.RootAgentID)
 	cp.Brief = cleanBrief(cp.Brief)
+	if r.Summary != nil {
+		sc := *r.Summary
+		sc.Status = redact.SanitizeLine(sc.Status)
+		sc.Headline = redact.Clean(sc.Headline)
+		sc.Outcome = redact.Clean(sc.Outcome)
+		sc.Usage = redact.Clean(sc.Usage)
+		sc.Completed = cleanStringSlice(sc.Completed)
+		sc.Remaining = cleanStringSlice(sc.Remaining)
+		sc.Evidence = cleanStringSlice(sc.Evidence)
+		sc.Commits = cleanStringSlice(sc.Commits)
+		sc.Uncommitted = cleanStringSlice(sc.Uncommitted)
+		sc.NextActions = cleanStringSlice(sc.NextActions)
+		cp.Summary = &sc
+	}
 	if cp.Preexisting != nil {
 		cp.Preexisting = append([]string(nil), cp.Preexisting...)
 		for i := range cp.Preexisting {
