@@ -1645,19 +1645,60 @@ func sortedKeys(m map[string]bool) []string {
 	return out
 }
 
-// AgentList returns agents in stable order (started time, then ID).
+// agentOrderTime is the observed activity timestamp used to order agents:
+// last activity when known, otherwise the start time. Zero means unknown.
+func agentOrderTime(a *Agent) time.Time {
+	if a == nil {
+		return time.Time{}
+	}
+	if !a.LastActivityAt.IsZero() {
+		return a.LastActivityAt
+	}
+	return a.StartedAt
+}
+
+// AgentList returns agents in stable chronological activity order: oldest
+// observed activity first and newest activity last, matching the documented
+// observed-tree order. Equal timestamps fall back to start/end times, then
+// stable identity fields. Map keys are sorted first so map iteration order can
+// never leak into the result even when two agents tie on every field.
 func (r *Run) AgentList() []*Agent {
-	out := make([]*Agent, 0, len(r.Agents))
-	for _, a := range r.Agents {
+	keys := make([]string, 0, len(r.Agents))
+	for id, a := range r.Agents {
 		if a != nil {
-			out = append(out, a)
+			keys = append(keys, id)
 		}
 	}
+	sort.Strings(keys)
+	out := make([]*Agent, 0, len(keys))
+	for _, id := range keys {
+		out = append(out, r.Agents[id])
+	}
 	sort.SliceStable(out, func(i, j int) bool {
-		if !out[i].StartedAt.Equal(out[j].StartedAt) {
-			return out[i].StartedAt.Before(out[j].StartedAt)
+		ai, aj := out[i], out[j]
+		ti, tj := agentOrderTime(ai), agentOrderTime(aj)
+		if !ti.Equal(tj) {
+			return ti.Before(tj)
 		}
-		return out[i].ID < out[j].ID
+		if !ai.StartedAt.Equal(aj.StartedAt) {
+			return ai.StartedAt.Before(aj.StartedAt)
+		}
+		if !ai.EndedAt.Equal(aj.EndedAt) {
+			return ai.EndedAt.Before(aj.EndedAt)
+		}
+		if ai.ID != aj.ID {
+			return ai.ID < aj.ID
+		}
+		if ai.ParentID != aj.ParentID {
+			return ai.ParentID < aj.ParentID
+		}
+		if ai.Name != aj.Name {
+			return ai.Name < aj.Name
+		}
+		if ai.Role != aj.Role {
+			return ai.Role < aj.Role
+		}
+		return ai.Status < aj.Status
 	})
 	return out
 }

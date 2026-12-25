@@ -996,3 +996,83 @@ func TestReloadedModelTurnsWithTruncatedHistoryContinueCounting(t *testing.T) {
 		t.Fatalf("retained turn double-counted: %d", r.ModelTurns)
 	}
 }
+
+func TestAgentTreeOrderingStableByLastActivityWithEqualStartTimes(t *testing.T) {
+	base := time.Date(2026, 10, 12, 9, 0, 0, 0, time.UTC)
+	want := []string{"root", "child:demo-test-1", "grand", "child:demo-review-1", "child:demo-verify-1"}
+
+	// Repeat identical runs with equal start timestamps. The older failure must
+	// stay before the newer reviewer despite the reviewer ID sorting earlier,
+	// equal-activity siblings keep a stable ID order, and the grandchild stays
+	// nested under its parent.
+	for runIdx := 0; runIdx < 25; runIdx++ {
+		r := NewRun("run-order", base)
+		r.RootAgentID = "root"
+		agents := []Agent{
+			{ID: "root", Name: "main", Role: "executor", Status: AgentDone, StartedAt: base, EndedAt: base.Add(9 * time.Second), LastActivityAt: base.Add(9 * time.Second)},
+			{ID: "child:demo-review-1", ParentID: "root", Name: "reviewer", Role: "subagent", Status: AgentDone, StartedAt: base.Add(time.Second), EndedAt: base.Add(3 * time.Second), LastActivityAt: base.Add(3 * time.Second)},
+			{ID: "child:demo-test-1", ParentID: "root", Name: "test-runner", Role: "subagent", Status: AgentFailed, StartedAt: base.Add(time.Second), EndedAt: base.Add(2 * time.Second), LastActivityAt: base.Add(2 * time.Second)},
+			{ID: "grand", ParentID: "child:demo-test-1", Name: "helper", Role: "subagent", Status: AgentDone, StartedAt: base.Add(time.Second), EndedAt: base.Add(4 * time.Second), LastActivityAt: base.Add(4 * time.Second)},
+			{ID: "child:demo-verify-1", ParentID: "root", Name: "verifier", Role: "subagent", Status: AgentDone, StartedAt: base.Add(time.Second), EndedAt: base.Add(3 * time.Second), LastActivityAt: base.Add(3 * time.Second)},
+		}
+		// Alternate insertion order so neither map iteration nor insertion slice
+		// order can accidentally determine the result.
+		if runIdx%2 == 1 {
+			for i, j := 0, len(agents)-1; i < j; i, j = i+1, j-1 {
+				agents[i], agents[j] = agents[j], agents[i]
+			}
+		}
+		for _, a := range agents {
+			r.EnsureAgent(a, base)
+		}
+		tree := r.AgentTree()
+		if len(tree) != len(want) {
+			t.Fatalf("run %d: tree nodes=%d want=%d", runIdx, len(tree), len(want))
+		}
+		for i, node := range tree {
+			if node.Agent == nil || node.Agent.ID != want[i] {
+				t.Fatalf("run %d: tree[%d]=%+v want %q", runIdx, i, node.Agent, want[i])
+			}
+			wantDepth := 0
+			if want[i] == "child:demo-test-1" || want[i] == "child:demo-review-1" || want[i] == "child:demo-verify-1" {
+				wantDepth = 1
+			} else if want[i] == "grand" {
+				wantDepth = 2
+			}
+			if node.Depth != wantDepth {
+				t.Fatalf("run %d: %s depth=%d want=%d", runIdx, want[i], node.Depth, wantDepth)
+			}
+		}
+		wantList := []string{"child:demo-test-1", "child:demo-review-1", "child:demo-verify-1", "grand", "root"}
+		for i, a := range r.AgentList() {
+			if a.ID != wantList[i] {
+				t.Fatalf("run %d: list[%d]=%q want %q", runIdx, i, a.ID, wantList[i])
+			}
+		}
+	}
+
+	// With every timestamp tied, ordering still does not depend on map
+	// iteration: identity fields give the same deterministic order each time.
+	wantTied := []string{"a", "b", "c"}
+	for runIdx := 0; runIdx < 25; runIdx++ {
+		r := NewRun("run-tied", base)
+		ids := []string{"c", "a", "b"}
+		if runIdx%2 == 1 {
+			ids = []string{"b", "c", "a"}
+		}
+		for _, id := range ids {
+			r.EnsureAgent(Agent{ID: id, Name: "worker", Role: "subagent", Status: AgentDone, StartedAt: base, LastActivityAt: base}, base)
+		}
+		for i, a := range r.AgentList() {
+			if a.ID != wantTied[i] {
+				t.Fatalf("tied run %d: list[%d]=%q want %q", runIdx, i, a.ID, wantTied[i])
+			}
+		}
+		tree := r.AgentTree()
+		for i, n := range tree {
+			if n.Agent.ID != wantTied[i] {
+				t.Fatalf("tied run %d: tree[%d]=%q want %q", runIdx, i, n.Agent.ID, wantTied[i])
+			}
+		}
+	}
+}
