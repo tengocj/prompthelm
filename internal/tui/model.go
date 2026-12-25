@@ -245,6 +245,13 @@ type Model struct {
 	drillFilter     string
 	drillQuery      string
 
+	// monitor tabs, plan selection, and click targets
+	runTab       string // activity, details, tests, changes, commits
+	runTabScroll map[string]int
+	planIdx      int
+	runTabZones  []clickZone
+	planZones    []clickZone
+
 	// discovery pickers
 	models         []executor.Model
 	modelsErr      string

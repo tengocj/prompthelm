@@ -470,3 +470,72 @@ func TestDemoRunNilContext(t *testing.T) {
 		t.Fatalf("nil context demo failed: %+v", res)
 	}
 }
+
+func TestDetectReportedTestOnlyRecognizesRealTestRuns(t *testing.T) {
+	passOut := "=== RUN   TestX\n--- PASS: TestX (0.00s)\nPASS\nok  \tpkg\t0.001s\n"
+	failOut := "=== RUN   TestX\n--- FAIL: TestX (0.00s)\nFAIL\nFAIL\tpkg\t0.001s\n"
+
+	reads := []struct {
+		name   string
+		tool   string
+		input  string
+		title  string
+		output string
+		errMsg string
+	}{
+		{"cat test file", "bash", "cat internal/tui/tui_test.go", "read test file", passOut, ""},
+		{"grep pass lines", "bash", "grep -n '--- PASS' out.txt", "search output", passOut, ""},
+		{"echo go test", "bash", `echo "go test ./..."`, "echo", passOut, ""},
+		{"git grep", "bash", "git grep -n PASS tests/", "git grep", passOut, ""},
+		{"pipeline read", "bash", "cat out.txt | grep -E 'PASS|FAIL'", "filter output", passOut, ""},
+		{"sed read", "bash", "sed -n '1,20p' test.log", "read log", failOut, ""},
+		{"describe command", "shell", "ls -la", "list files", "--- PASS: TestX\nFAIL\n", ""},
+		{"go vet is not test", "bash", "go vet ./...", "vet", "go vet: clean", ""},
+		{"make build", "bash", "make build", "build", passOut, ""},
+		{"tool not shell", "read", "go test ./...", "go test", passOut, ""},
+	}
+	for _, tc := range reads {
+		if name, status, _, ok := detectReportedTest(tc.tool, tc.input, tc.title, tc.output, tc.errMsg, false); ok {
+			t.Errorf("%s falsely reported test: name=%q status=%q", tc.name, name, status)
+		}
+	}
+
+	cases := []struct {
+		name       string
+		input      string
+		title      string
+		output     string
+		errMsg     string
+		failed     bool
+		wantStatus string
+		wantName   string
+	}{
+		{"go test pass", "go test ./...", "", passOut, "", false, "reported pass", "go test ./..."},
+		{"go test fail", "go test ./...", "", failOut, "", false, "reported fail", "go test ./..."},
+		{"go test error", "go test ./...", "", "", "exit status 1", true, "reported fail", "go test ./..."},
+		{"go test stderr failure", "go test ./...", "", "FAIL\n", "", false, "reported fail", "go test ./..."},
+		{"cd chain", "cd internal && go test ./... 2>&1", "", passOut, "", false, "reported pass", "go test ./... 2>&1"},
+		{"env prefix", "GOFLAGS=-count=1 go test ./...", "", passOut, "", false, "reported pass", "go test ./..."},
+		{"bare env prefix", "CGO_ENABLED=0 go test ./...", "", passOut, "", false, "reported pass", "go test ./..."},
+		{"bash wrapper", `bash -c "go test ./..."`, "", passOut, "", false, "reported pass", "go test ./..."},
+		{"read then test", "cat go.mod && go test ./...", "", passOut, "", false, "reported pass", "go test ./..."},
+		{"pytest", "pytest -q", "", "3 passed\n", "", false, "reported pass", "pytest -q"},
+		{"python pytest", "python -m pytest tests/", "", failOut, "", false, "reported fail", "python -m pytest tests/"},
+		{"npm test", "npm test -- --run", "", "Tests: 2 passed\n", "", false, "reported pass", "npm test -- --run"},
+		{"jest", "npx jest", "", failOut, "", false, "reported fail", "npx jest"},
+		{"title fallback", "", "go test ./...", passOut, "", false, "reported pass", "go test ./..."},
+	}
+	for _, tc := range cases {
+		name, status, detail, ok := detectReportedTest("bash", tc.input, tc.title, tc.output, tc.errMsg, tc.failed)
+		if !ok {
+			t.Errorf("%s: not reported", tc.name)
+			continue
+		}
+		if status != tc.wantStatus || name != tc.wantName {
+			t.Errorf("%s: name=%q status=%q, want %q/%q", tc.name, name, status, tc.wantName, tc.wantStatus)
+		}
+		if detail == "" {
+			t.Errorf("%s: empty detail", tc.name)
+		}
+	}
+}

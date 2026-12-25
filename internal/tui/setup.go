@@ -194,6 +194,8 @@ func (m *Model) resetPointerState() {
 	m.rowZones = nil
 	m.modelZones = nil
 	m.agentZones = nil
+	m.runTabZones = nil
+	m.planZones = nil
 	m.agentPickZones = nil
 	m.settingsZones = nil
 	m.runsZones = nil
@@ -215,7 +217,7 @@ func (m *Model) handleMouse(mm tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if mm.Button == tea.MouseButtonWheelUp || mm.Button == tea.MouseButtonWheelDown {
-		if m.mode == ModeRunning && m.w >= 100 {
+		if m.mode == ModeRunning && m.effectiveRunTab() == "activity" && m.w >= 100 {
 			m.activityFocus = 0
 			if mm.X >= runPaneWidth(m.w)+3 {
 				m.activityFocus = 1
@@ -337,7 +339,22 @@ func (m *Model) handleMouse(mm tea.MouseMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 	case ModeRunning:
+		if z := hit(m.runTabZones); z != nil && z.ID != "" {
+			clearClick()
+			m.setRunTab(z.ID)
+			return m, nil
+		}
+		if z := hit(m.planZones); z != nil && z.Index >= 0 && m.run != nil && z.Index < len(m.runPlan(m.run)) {
+			tracked = true
+			m.planIdx = z.Index
+			return m, nil
+		}
 		if z := hit(m.agentZones); z != nil {
+			if z.Kind == "agent-all" {
+				clearClick()
+				m.selectAgentByIndex(0)
+				return m, nil
+			}
 			if z.Kind == "agent-toggle" && z.ID != "" {
 				clearClick()
 				m.toggleAgentCollapsed(z.ID)
@@ -491,6 +508,16 @@ func (m *Model) handleWheel(up bool) (tea.Model, tea.Cmd) {
 			m.steerScroll++
 		}
 	case ModeRunning:
+		if tab := m.effectiveRunTab(); tab != "activity" {
+			sc := m.runTabScrollValue(tab)
+			if up {
+				sc--
+			} else {
+				sc++
+			}
+			m.setRunTabScroll(tab, sc)
+			return m, nil
+		}
 		if m.activityFocus == 1 {
 			if up {
 				return m.activateButton("up")

@@ -225,7 +225,53 @@ func (m *Model) updateRunning(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.composer.Focus(true)
 		return m, nil
 	}
+	if tab := m.effectiveRunTab(); tab != "activity" {
+		sc := m.runTabScrollValue(tab)
+		switch key {
+		case "up", "k":
+			m.setRunTabScroll(tab, sc-1)
+			return m, nil
+		case "down", "j":
+			m.setRunTabScroll(tab, sc+1)
+			return m, nil
+		case "pgup":
+			m.setRunTabScroll(tab, max(0, sc-6))
+			return m, nil
+		case "pgdown", " ":
+			m.setRunTabScroll(tab, sc+6)
+			return m, nil
+		case "home":
+			m.setRunTabScroll(tab, 0)
+			return m, nil
+		case "end":
+			m.setRunTabScroll(tab, 1<<20)
+			return m, nil
+		case "x":
+			m.setRunTab("activity")
+			return m, m.jumpToFailure()
+		}
+	}
 	switch key {
+	case "1", "2", "3", "4", "5":
+		idx := int(key[0] - '1')
+		if idx >= 0 && idx < len(runTabDefs) {
+			m.setRunTab(runTabDefs[idx].id)
+			return m, nil
+		}
+	case "[", "]":
+		plan := m.runPlan(m.run)
+		if len(plan) == 0 {
+			return m, m.setStatus("No planned or observed step boundaries yet")
+		}
+		if m.planIdx >= len(plan) || m.planIdx < 0 {
+			m.planIdx = 0
+		}
+		if key == "]" {
+			m.planIdx = (m.planIdx + 1) % len(plan)
+		} else {
+			m.planIdx = (m.planIdx - 1 + len(plan)) % len(plan)
+		}
+		return m, m.setStatus(fmt.Sprintf("Plan step %d/%d selected", m.planIdx+1, len(plan)))
 	case "tab", "shift+tab", "a":
 		m.activityFocus = 1 - m.activityFocus
 	case "up", "k":
@@ -581,6 +627,10 @@ func (m *Model) agentRowLine(a *state.Agent, selected bool, width, depth int) st
 	}
 	var parts []string
 	parts = append(parts, fmt.Sprintf("%s [%s] (%s)", redact.SanitizeLine(a.Name), redact.SanitizeLine(a.ID), role))
+	if m.hasAgentChildren(a.ID) {
+		live, spawned := descendantCounts(m.run, a.ID)
+		parts = append(parts, fmt.Sprintf("descendants live %d · spawned %d", live, spawned))
+	}
 	// Blockers come immediately after identity so a blocked/failed row stays
 	// readable in narrow terminals; elapsed, task, and last-action values
 	// follow and remain available in drill-down detail.
@@ -671,21 +721,17 @@ func (m *Model) agentSectionLinesAt(width, baseY int) []string {
 	if m.run == nil {
 		return []string{m.st.Muted.Render("No run loaded.")}
 	}
+	m.runTabZones = nil
+	m.planZones = nil
 	var out []string
 	depths := m.agentDepthMap()
 	rows := m.agentRows()
-	allSelected := m.selAgent == ""
-	arrow := "  "
-	if allSelected {
-		arrow = "▸ "
+	// Clickable tab strip replaces the old visual all-agents row; selection
+	// semantics (row 0 = all agents) are preserved for keyboard and detail.
+	out = append(out, m.tabStripLine(width, baseY))
+	if planLine := m.planSummaryLine(m.run, width, baseY+len(out)); planLine != "" {
+		out = append(out, planLine)
 	}
-	allText := arrow + "All agents · observed tree (newest activity last)"
-	if allSelected {
-		allText = m.st.Selected.Render(clipPlain(allText, width))
-	} else {
-		allText = clipANSI(m.st.Muted.Render(allText), width)
-	}
-	out = append(out, allText)
 
 	renderAgent := func(a *state.Agent) string {
 		return m.agentRowLine(a, m.selAgent == a.ID, width, depths[a.ID])
@@ -1019,6 +1065,11 @@ func (m *Model) agentDetailLines(a *state.Agent, width int) []string {
 	}
 	detail := fmt.Sprintf("Elapsed %s · %s", elapsedClock(m.agentElapsed(a)), lastActivity(a))
 	out = append(out, clipANSI(m.st.Muted.Render(detail), width))
+	if m.hasAgentChildren(a.ID) {
+		live, spawned := descendantCounts(m.run, a.ID)
+		dline := fmt.Sprintf("Descendants live %d · spawned %d (unique, all depths)", live, spawned)
+		out = append(out, clipANSI(m.st.Muted.Render(dline), width))
+	}
 	if a.LastAction != "" {
 		out = append(out, clipANSI(m.st.Muted.Render("Last action ")+m.st.Text.Render(clipPlain(redact.SanitizeLine(a.LastAction), max(8, width-13))), width))
 	}
@@ -1137,7 +1188,7 @@ func (m *Model) viewRunning() string {
 	} else if len(run.ApprovalWaits) > 0 {
 		countParts = append(countParts, fmt.Sprintf("approval waits %d", len(run.ApprovalWaits)))
 	}
-	demoMarker := "offline demo (synthetic events)"
+	demoMarker := "demo"
 	if run.Demo {
 		countParts = append(countParts, demoMarker)
 	}
@@ -1159,14 +1210,21 @@ func (m *Model) viewRunning() string {
 		"model " + orDash(redact.SanitizeLine(run.ExecutorModel)),
 		"permissions " + orDash(redact.SanitizeLine(run.Permissions)),
 		"auto-commit " + onOff(run.AutoCommit),
-		tokenSummary,
 	}
 	var metaLines []string
-	if w := m.w; w >= 100 || strWidth(metaParts[0])+3+strWidth(metaParts[1]) > width {
-		// When the full workspace path alone crowds out the model (or there is
-		// room in the wide layout), wrap metadata so workspace, model,
+	if w := m.w; w >= 100 {
+		// Wide layouts have room to wrap metadata so workspace, model,
 		// permissions, and auto-commit all stay visible instead of clipping.
 		metaLines, _ = packSegments(metaParts, width, 2)
+	} else if strWidth(metaParts[0])+3+strWidth(metaParts[1]) > width {
+		// Keep model visible on one line by trimming only the workspace path;
+		// the full path remains reachable in Details.
+		wsW := width - strWidth(metaParts[1]) - 3
+		if wsW < 12 {
+			wsW = 12
+		}
+		metaParts[0] = clipPlain(metaParts[0], wsW)
+		metaLines, _ = packSegments(metaParts, width, 1)
 	} else {
 		metaLines, _ = packSegments(metaParts, width, 1)
 	}
@@ -1175,6 +1233,37 @@ func (m *Model) viewRunning() string {
 	}
 	blockerLine := "blockers: " + redact.SanitizeLine(m.runBlockerSummary(run))
 	for _, l := range wrapPlain(blockerLine, width) {
+		headerBlock = append(headerBlock, m.st.Muted.Render(l))
+	}
+	// Current task, current planned/observed step, and observed tokens stay on
+	// one stable line right below the blockers so they are read first without
+	// inventing progress.
+	taskText := strings.TrimSpace(run.Task)
+	if taskText == "" {
+		if root := run.Agents[run.RootAgentID]; root != nil {
+			taskText = strings.TrimSpace(root.Task)
+		}
+	}
+	if taskText == "" {
+		taskText = "none observed"
+	}
+	stepSummary := m.currentStepSummary(run)
+	avail := width - strWidth(tokenSummary) - 16
+	if avail < 16 {
+		avail = 16
+	}
+	taskW := avail / 2
+	if taskW < 8 {
+		taskW = 8
+	}
+	stepW := avail - taskW
+	if stepW < 8 {
+		stepW = 8
+	}
+	taskSeg := clipPlain("task "+redact.SanitizeLine(taskText), 5+taskW)
+	stepSeg := clipPlain(stepSummary, stepW)
+	priorityLines, _ := packSegments([]string{taskSeg, stepSeg, tokenSummary}, width, 1)
+	for _, l := range priorityLines {
 		headerBlock = append(headerBlock, m.st.Muted.Render(l))
 	}
 	if run.Error != "" {
@@ -1194,6 +1283,47 @@ func (m *Model) viewRunning() string {
 	}
 
 	w := m.w
+	if tab := m.effectiveRunTab(); tab != "activity" {
+		m.agentZones = nil
+		m.runTabZones = nil
+		m.planZones = nil
+		baseY := 2 + len(headerBlock)
+		body := append([]string{}, headerBlock...)
+		body = append(body, m.tabStripLine(w, baseY))
+		content, planRows := m.runTabPanelLines(run, tab, w)
+		panelH := m.bodyHeight() - len(headerBlock) - 2
+		if panelH < 1 {
+			panelH = 1
+		}
+		maxScroll := len(content) - panelH
+		if maxScroll < 0 {
+			maxScroll = 0
+		}
+		sc := m.runTabScrollValue(tab)
+		if sc > maxScroll {
+			sc = maxScroll
+		}
+		m.setRunTabScroll(tab, sc)
+		start := sc
+		end := min(len(content), start+panelH)
+		note := ""
+		if maxScroll > 0 {
+			note = fmt.Sprintf("lines %d-%d of %d · ↑↓ pgup/pgdn", start+1, end, len(content))
+		}
+		body = append(body, m.runTabHeading(tab, note, w))
+		for i := start; i < end; i++ {
+			body = append(body, clipANSI(content[i], w))
+		}
+		for itemIdx, ln := range planRows {
+			y := baseY + 2 + ln - start
+			if y < baseY+2 || y >= baseY+2+panelH {
+				continue
+			}
+			m.planZones = append(m.planZones, clickZone{Y0: y, Y1: y, X0: 0, X1: max(4, w-1), Kind: "plan", Index: itemIdx, ID: "plan"})
+		}
+		tabHints := "1-5 tabs · click tabs above · ↑↓ scroll · pgup/pgdn · [ ] select plan · esc back"
+		return m.frame(body, tabHints)
+	}
 	if w >= 100 {
 		leftW := runPaneWidth(w)
 		rightW := w - leftW - 3
@@ -1211,18 +1341,9 @@ func (m *Model) viewRunning() string {
 			}
 			start := m.narrowTopScroll
 			left = append([]string(nil), left[start:start+mh]...)
-			if len(m.agentZones) > 0 {
-				visible := make([]clickZone, 0, len(m.agentZones))
-				for _, z := range m.agentZones {
-					y0, y1 := z.Y0-start, z.Y1-start
-					if y1 < 2+len(headerBlock) || y0 >= 2+len(headerBlock)+mh {
-						continue
-					}
-					z.Y0, z.Y1 = y0, y1
-					visible = append(visible, z)
-				}
-				m.agentZones = visible
-			}
+			m.agentZones = clipZoneRows(m.agentZones, start, mh, 2+len(headerBlock))
+			m.runTabZones = clipZoneRows(m.runTabZones, start, mh, 2+len(headerBlock))
+			m.planZones = clipZoneRows(m.planZones, start, mh, 2+len(headerBlock))
 		} else if m.narrowTopScroll > 0 {
 			m.narrowTopScroll = 0
 		}
@@ -1271,18 +1392,9 @@ func (m *Model) viewRunning() string {
 		m.narrowTopScroll = start
 		moreBelow := len(top) - (start + maxTop)
 		top = append([]string(nil), top[start:start+maxTop]...)
-		if len(m.agentZones) > 0 {
-			visible := make([]clickZone, 0, len(m.agentZones))
-			for _, z := range m.agentZones {
-				y0, y1 := z.Y0-start, z.Y1-start
-				if y1 < 2+len(headerBlock) || y0 >= 2+len(headerBlock)+len(top) {
-					continue
-				}
-				z.Y0, z.Y1 = y0, y1
-				visible = append(visible, z)
-			}
-			m.agentZones = visible
-		}
+		m.agentZones = clipZoneRows(m.agentZones, start, len(top), 2+len(headerBlock))
+		m.runTabZones = clipZoneRows(m.runTabZones, start, len(top), 2+len(headerBlock))
+		m.planZones = clipZoneRows(m.planZones, start, len(top), 2+len(headerBlock))
 		switch {
 		case start > 0 && moreBelow > 0:
 			summaryNote = fmt.Sprintf("↑ pgup · ↓%d pgdown", moreBelow)
@@ -1381,13 +1493,8 @@ func (m *Model) eventLinesNarrow(events []event.Event, width int) []string {
 }
 
 func (m *Model) leftPaneLines(run *state.Run, width, baseY int) []string {
-	heading := "AGENTS · observed"
-	if m.activityFocus == 0 {
-		heading = "▸ " + heading
-	}
-	lines := []string{clipANSI(m.st.Heading.Render(heading), width)}
 	m.agentZones = nil
-	lines = append(lines, m.agentSectionLinesAt(width, baseY+1)...)
+	lines := m.agentSectionLinesAt(width, baseY)
 	lines = append(lines, "")
 	lines = append(lines, m.evidenceLines(width)...)
 	return lines
@@ -1665,7 +1772,7 @@ func (m *Model) runBlockerSummary(run *state.Run) string {
 	}
 	var parts []string
 	if n := len(run.OpenApprovalWaits()); n > 0 {
-		parts = append(parts, fmt.Sprintf("%d approval wait(s)", n))
+		parts = append(parts, fmt.Sprintf("%d approval wait", n))
 	}
 	waiting, failed := 0, 0
 	for _, a := range run.AgentList() {
@@ -1677,10 +1784,10 @@ func (m *Model) runBlockerSummary(run *state.Run) string {
 		}
 	}
 	if waiting > 0 {
-		parts = append(parts, fmt.Sprintf("%d waiting agent(s)", waiting))
+		parts = append(parts, fmt.Sprintf("%d waiting", waiting))
 	}
 	if failed > 0 {
-		parts = append(parts, fmt.Sprintf("%d failed agent(s)", failed))
+		parts = append(parts, fmt.Sprintf("%d failed", failed))
 	}
 	if run.PermissionDenied {
 		parts = append(parts, "permission auto-rejected")

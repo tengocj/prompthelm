@@ -295,7 +295,13 @@ func displayWorkspacePath(path string) string {
 
 func (m *Model) viewHome() string {
 	compact := m.w < 76 || m.h < 24
-	body := []string{m.st.Title.Render("What should we build?")}
+	title := m.st.Title.Render("What should we build?")
+	if compact && (m.opt.Demo || m.isDemoPlanner()) {
+		// Keep the guided-demo notice visible at 64x20 without spending a
+		// separate body row and pushing the composer below the fold.
+		title += m.st.Accent.Render(" · Offline guided demo")
+	}
+	body := []string{title}
 	if !compact {
 		body = append(body, "")
 	}
@@ -2667,6 +2673,18 @@ func (m *Model) executeCommandFrom(id string, ret Mode) (tea.Model, tea.Cmd) {
 		m.fromRuns = false
 		m.errMsg = ""
 		m.mode = ModeRunning
+	case "live":
+		target := m.activeRun
+		if target == nil {
+			return m, m.setError("No live run is attached")
+		}
+		m.run = target
+		m.syncCollapsedFromRun(target)
+		m.fromRuns = false
+		m.errMsg = ""
+		m.runTab = "activity"
+		m.mode = ModeRunning
+		return m, m.setStatus("Returned to live run " + redact.SanitizeLine(target.ID))
 	case "home":
 		m.mode = ModeHome
 		m.composer.Focus(true)

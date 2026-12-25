@@ -141,6 +141,8 @@ func (m *Model) actions() []action {
 		}
 		if m.isActiveRun(m.run) {
 			controls = append(controls, destructiveAction("Stop", "/stop"))
+		} else if m.running && m.activeRun != nil && m.run != nil && m.activeRun.ID != m.run.ID {
+			controls = append(controls, primaryAction("Live", "/live"))
 		}
 		return append(controls,
 			secondaryAction("Back", "esc"),

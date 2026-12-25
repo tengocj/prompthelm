@@ -1149,40 +1149,242 @@ func firstNonEmptyLine(s string) string {
 	return ""
 }
 
-func detectReportedTest(tool, input, title, output, errMsg string, failed bool) (name, status, detail string, ok bool) {
-	lowerTool := strings.ToLower(tool)
-	combined := strings.ToLower(input + "\n" + title + "\n" + output)
-	testTool := lowerTool == "bash" || lowerTool == "shell" || lowerTool == "execute" || lowerTool == "terminal" || strings.Contains(lowerTool, "bash") || strings.Contains(lowerTool, "shell")
-	testHint := false
-	for _, hint := range []string{"go test", "pytest", "npm test", "npm run test", "cargo test", "make test", "bun test", "vitest", "jest", "ctest", "rspec", "dotnet test", "mvn test", "gradle test"} {
-		if strings.Contains(combined, hint) {
-			testHint = true
+// isTestRunnerCommand reports whether a shell command segment actually runs a
+// recognized test runner. It deliberately rejects read-only commands (cat,
+// grep, echo, ...) that merely mention test names or the words "go test" in
+// their arguments or output, so ordinary shell reads never become false pass
+// labels.
+func isTestRunnerCommand(command string) (string, bool) {
+	cmd := strings.TrimSpace(redact.StripANSI(command))
+	if cmd == "" {
+		return "", false
+	}
+	// Split into simple shell command segments on common separators.
+	segs := splitShellSegments(cmd)
+	for _, raw := range segs {
+		seg := strings.TrimSpace(raw)
+		if seg == "" {
+			continue
+		}
+		// Unwrap simple `sh -c "..."` / `bash -c '...'`.
+		lower := strings.ToLower(seg)
+		for _, prefix := range []string{"sh -c ", "bash -c ", "/bin/sh -c ", "/bin/bash -c ", "zsh -c "} {
+			if strings.HasPrefix(lower, prefix) {
+				inner := strings.TrimSpace(seg[len(prefix):])
+				inner = strings.Trim(inner, `"'`)
+				if inner != "" {
+					if name, ok := isTestRunnerCommand(inner); ok {
+						return name, true
+					}
+				}
+			}
+		}
+		// Strip leading key=value env assignments and common wrappers.
+		fields := strings.Fields(seg)
+		for len(fields) > 0 {
+			f := fields[0]
+			if strings.Contains(f, "=") && !strings.HasPrefix(f, "-") && !strings.HasPrefix(f, "=") {
+				fields = fields[1:]
+				continue
+			}
+			switch strings.ToLower(f) {
+			case "sudo", "env", "time", "command", "nohup", "nice", "stdbuf", "xvfb-run":
+				fields = fields[1:]
+				continue
+			}
 			break
 		}
+		if len(fields) == 0 {
+			continue
+		}
+		norm := strings.Join(fields, " ")
+		lower = strings.ToLower(norm)
+		if strings.HasPrefix(lower, "command=") {
+			lower = strings.TrimPrefix(lower, "command=")
+			norm = strings.TrimPrefix(norm, "command=")
+		}
+		if strings.HasPrefix(lower, "cmd=") {
+			lower = strings.TrimPrefix(lower, "cmd=")
+			norm = strings.TrimPrefix(norm, "cmd=")
+		}
+		if isTestRunnerSegment(lower) {
+			return redact.SanitizeLine(norm), true
+		}
 	}
-	if !testHint {
-		for _, l := range strings.Split(output, "\n") {
-			t := strings.TrimSpace(l)
-			if strings.HasPrefix(t, "--- PASS") || strings.HasPrefix(t, "--- FAIL") || strings.HasPrefix(t, "ok  ") || t == "PASS" || t == "FAIL" || strings.HasPrefix(t, "FAIL\t") {
-				testHint = true
+	return "", false
+}
+
+func splitShellSegments(cmd string) []string {
+	var out []string
+	var cur strings.Builder
+	inSingle, inDouble := false, false
+	for i := 0; i < len(cmd); i++ {
+		c := cmd[i]
+		switch c {
+		case '\'':
+			if !inDouble {
+				inSingle = !inSingle
+			}
+		case '"':
+			if !inSingle {
+				inDouble = !inDouble
+			}
+		case '\n', ';':
+			if !inSingle && !inDouble {
+				out = append(out, cur.String())
+				cur.Reset()
+				continue
+			}
+		case '&', '|':
+			if !inSingle && !inDouble {
+				// Keep `2>&1` and file redirections attached to the segment.
+				if c == '&' && i > 0 && (cmd[i-1] == '>' || cmd[i-1] == '<') {
+					cur.WriteByte(c)
+					continue
+				}
+				if i+1 < len(cmd) && cmd[i+1] == c {
+					i++
+				}
+				out = append(out, cur.String())
+				cur.Reset()
+				continue
+			}
+		}
+		cur.WriteByte(c)
+	}
+	if cur.Len() > 0 {
+		out = append(out, cur.String())
+	}
+	return out
+}
+
+func isTestRunnerSegment(lower string) bool {
+	if lower == "" {
+		return false
+	}
+	// Reject explicit file-reading commands even when their argument mentions
+	// a test command. (Chains like `cat x && go test` are split above.)
+	first := lower
+	if i := strings.IndexAny(first, " \t"); i >= 0 {
+		first = first[:i]
+	}
+	switch first {
+	case "cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg", "ag", "sed", "awk", "echo", "printf", "ls", "find", "file", "wc", "strings", "diff", "tree", "bat":
+		return false
+	case "git":
+		rest := strings.TrimSpace(strings.TrimPrefix(lower, "git"))
+		for _, sub := range []string{"grep", "show", "log", "diff", "status", "blame", "grep"} {
+			if strings.HasPrefix(rest, sub) {
+				return false
+			}
+		}
+	}
+	hasWord := func(word string) bool {
+		for _, f := range strings.FieldsFunc(lower, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9') && r != '_' && r != '-' && r != '/' && r != '.'
+		}) {
+			if f == word {
+				return true
+			}
+		}
+		return false
+	}
+	// Command-position patterns (after wrappers already stripped).
+	switch {
+	case strings.HasPrefix(lower, "go test "), lower == "go test", strings.HasPrefix(lower, "go test\t"):
+		return true
+	case strings.HasPrefix(lower, "gotestsum"):
+		return true
+	case strings.HasPrefix(lower, "pytest"), strings.HasPrefix(lower, "py.test"),
+		strings.Contains(lower, " -m pytest"), strings.Contains(lower, " -m unittest"):
+		return true
+	case strings.HasPrefix(lower, "npm test"), strings.HasPrefix(lower, "npm t "), strings.HasPrefix(lower, "npm run test"),
+		strings.HasPrefix(lower, "npm run test:"), strings.HasPrefix(lower, "yarn test"), strings.HasPrefix(lower, "yarn run test"),
+		strings.HasPrefix(lower, "pnpm test"), strings.HasPrefix(lower, "pnpm run test"), strings.HasPrefix(lower, "bun test"),
+		strings.HasPrefix(lower, "npx jest"), strings.HasPrefix(lower, "npx vitest"), strings.HasPrefix(lower, "jest"),
+		strings.HasPrefix(lower, "vitest"):
+		return true
+	case strings.HasPrefix(lower, "cargo test"), strings.HasPrefix(lower, "make test"), strings.HasPrefix(lower, "ctest"),
+		strings.HasPrefix(lower, "rspec"), strings.HasPrefix(lower, "dotnet test"), strings.HasPrefix(lower, "mix test"),
+		strings.HasPrefix(lower, "swift test"), strings.HasPrefix(lower, "phpunit"), strings.HasPrefix(lower, "bats "):
+		return true
+	case hasWord("mvn") && hasWord("test"), hasWord("gradle") && hasWord("test"), hasWord("gradlew") && hasWord("test"):
+		return true
+	case hasWord("go") && hasWord("test") && strings.HasPrefix(lower, "go "):
+		return true
+	}
+	return false
+}
+
+func testOutputFailed(output, errMsg string, failed bool) bool {
+	if failed || strings.TrimSpace(errMsg) != "" {
+		return true
+	}
+	for _, line := range strings.Split(output, "\n") {
+		t := strings.TrimSpace(strings.ToLower(redact.StripANSI(line)))
+		if t == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(t, "--- fail"), strings.HasPrefix(t, "--- error"):
+			return true
+		case strings.HasPrefix(t, "fail"), strings.HasPrefix(t, "failed"):
+			// Covers `FAIL`, `FAIL\tpkg`, `FAILED tests/x.py`, `failed ...`.
+			if t == "fail" || strings.HasPrefix(t, "fail\t") || strings.HasPrefix(t, "fail ") ||
+				strings.HasPrefix(t, "fail:") || strings.HasPrefix(t, "failed") {
+				return true
+			}
+		case strings.HasPrefix(t, "not ok "), strings.HasPrefix(t, "✗"), strings.HasPrefix(t, "✕"):
+			return true
+		case strings.Contains(t, " failed") && (strings.Contains(t, " passed") || strings.Contains(t, "tests:") || strings.Contains(t, "failures")):
+			return true
+		case strings.Contains(t, "tests failed") || strings.Contains(t, "test failed") || strings.Contains(t, "assertion failed") || strings.Contains(t, "snapshot failed"):
+			return true
+		case strings.HasPrefix(t, "failures:"):
+			return true
+		}
+	}
+	return false
+}
+
+func detectReportedTest(tool, input, title, output, errMsg string, failed bool) (name, status, detail string, ok bool) {
+	lowerTool := strings.ToLower(tool)
+	testTool := lowerTool == "bash" || lowerTool == "shell" || lowerTool == "execute" || lowerTool == "terminal" || strings.Contains(lowerTool, "bash") || strings.Contains(lowerTool, "shell")
+	if !testTool {
+		return "", "", "", false
+	}
+	// Only an actual test-runner command (from the command input or, when
+	// absent, the tool title) counts as a reported test. Output text alone is
+	// never enough: ordinary saves/reads routinely mention tests and PASS.
+	cmd, hasCmd := isTestRunnerCommand(input)
+	if !hasCmd {
+		// Input summary may concatenate command with other description fields;
+		// try each ` · ` part before falling back to title.
+		for _, part := range strings.Split(input, " · ") {
+			if c, ok := isTestRunnerCommand(part); ok {
+				cmd, hasCmd = c, true
 				break
 			}
 		}
 	}
-	if !testTool || !testHint {
+	if !hasCmd {
+		if c, ok := isTestRunnerCommand(title); ok {
+			cmd, hasCmd = c, true
+		}
+	}
+	if !hasCmd {
 		return "", "", "", false
 	}
-	name = redact.SanitizeLine(title)
+	name = redact.SanitizeLine(cmd)
 	if name == "" {
-		name = redact.SanitizeLine(input)
+		name = redact.SanitizeLine(title)
 	}
 	if name == "" {
 		name = "test command"
 	}
 	name = redact.Truncate(name, 100)
 	status = "reported pass"
-	lowerOut := strings.ToLower(output)
-	if failed || errMsg != "" || strings.Contains(output, "--- FAIL") || strings.Contains(lowerOut, "\nfail") || strings.HasPrefix(lowerOut, "fail") || strings.Contains(output, "FAIL\t") || strings.Contains(output, "FAILED") {
+	if testOutputFailed(output, errMsg, failed) {
 		status = "reported fail"
 	}
 	return name, status, output + "\n" + errMsg, true
