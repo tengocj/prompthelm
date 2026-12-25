@@ -185,6 +185,12 @@ func (m *Model) handleMouse(mm tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if mm.Button == tea.MouseButtonWheelUp || mm.Button == tea.MouseButtonWheelDown {
+		if m.mode == ModeRunning && m.w >= 100 {
+			m.activityFocus = 0
+			if mm.X >= runPaneWidth(m.w)+3 {
+				m.activityFocus = 1
+			}
+		}
 		return m.handleWheel(mm.Button == tea.MouseButtonWheelUp)
 	}
 	if mm.Button != tea.MouseButtonLeft || mm.Action != tea.MouseActionPress {
@@ -214,6 +220,33 @@ func (m *Model) handleMouse(mm tea.MouseMsg) (tea.Model, tea.Cmd) {
 	clearClick := func() {
 		m.lastClickKind = ""
 		m.lastClickAt = time.Time{}
+	}
+	if m.mode == m.actionMode {
+		if z := hit(m.actionZones); z != nil {
+			// A second press on a newly drawn screen must not trigger another action.
+			sensitive := z.ID == "/stop" || m.mode == ModeApproval || m.mode == ModeTrust || m.mode == ModeHome
+			if sensitive && m.lastClickKind == "button" && m.mode != m.lastClickMode && mm.X == m.lastButtonX && mm.Y == m.lastClickY && m.now().Sub(m.lastClickAt) < 400*time.Millisecond {
+				clearClick()
+				return m, nil
+			}
+			m.lastClickMode, m.lastClickKind, m.lastButtonX, m.lastClickY, m.lastClickAt = m.mode, "button", mm.X, mm.Y, m.now()
+			return m.activateButton(z.ID)
+		}
+		if z := hit(m.rowZones); z != nil {
+			switch m.mode {
+			case ModeOnboarding, ModeConnect:
+				m.connectIdx = z.Index
+			case ModeBrief:
+				m.fieldIdx = z.Index
+				if isDouble("field", z.Index) {
+					return m.activateButton("e")
+				}
+			case ModeContext:
+				m.ctxIdx = z.Index
+				return m.updateContext(tea.KeyMsg{Type: tea.KeySpace})
+			}
+			return m, nil
+		}
 	}
 	tracked := false
 	switch m.mode {
@@ -296,6 +329,11 @@ func (m *Model) handleMouse(mm tea.MouseMsg) (tea.Model, tea.Cmd) {
 
 func (m *Model) handleWheel(up bool) (tea.Model, tea.Cmd) {
 	switch m.mode {
+	case ModeBrief, ModeApproval, ModePreview, ModeContext, ModeOnboarding, ModeConnect:
+		if up {
+			return m.activateButton("up")
+		}
+		return m.activateButton("down")
 	case ModeModels:
 		list := m.filteredModels()
 		if len(list) == 0 {
@@ -394,14 +432,14 @@ func (m *Model) handleWheel(up bool) (tea.Model, tea.Cmd) {
 			m.steerScroll++
 		}
 	case ModeRunning:
-		if up {
-			if m.activityFocus == 1 && m.timelineScroll > 0 {
-				m.timelineScroll--
-			} else if m.activityFocus == 0 && m.narrowTopScroll > 0 {
-				m.narrowTopScroll--
+		if m.activityFocus == 1 {
+			if up {
+				return m.activateButton("up")
 			}
-		} else if m.activityFocus == 1 {
-			m.timelineScroll++
+			return m.activateButton("down")
+		}
+		if up {
+			m.narrowTopScroll = max(0, m.narrowTopScroll-1)
 		} else {
 			m.narrowTopScroll++
 		}

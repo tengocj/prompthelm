@@ -850,8 +850,10 @@ func (m *Model) viewBrief() string {
 	fields := m.briefFields()
 	changed := !equalBrief(m.brief, m.plannerBrief)
 	var fieldLines []string
+	var fieldRows []int
 	selStart, selEnd := 0, 0
 	for i, f := range fields {
+		first := len(fieldLines)
 		label := brief.Label(f)
 		val := m.brief.Get(f)
 		if f == brief.FieldCommitPolicy && val == "" {
@@ -878,6 +880,9 @@ func (m *Model) viewBrief() string {
 			}
 			fieldLines = append(fieldLines, "  "+m.st.Muted.Render(fmt.Sprintf("%-17s ", label))+m.st.Subtle.Render(clipPlain(one, max(8, m.w-22))))
 		}
+		for row := first; row < len(fieldLines); row++ {
+			fieldRows = append(fieldRows, i)
+		}
 	}
 	// Window the field list around the selected field so every field stays
 	// reachable on narrow/short terminals.
@@ -903,6 +908,10 @@ func (m *Model) viewBrief() string {
 	end := start + avail
 	if end > len(fieldLines) {
 		end = len(fieldLines)
+	}
+	for row, index := range fieldRows[start:end] {
+		y := 2 + len(body) + row
+		m.rowZones = append(m.rowZones, clickZone{X1: m.w - 1, Y0: y, Y1: y, Index: index})
 	}
 	body = append(body, fieldLines[start:end]...)
 	body = append(body, "")
@@ -1201,6 +1210,8 @@ func (m *Model) viewContext() string {
 	}
 	for i := start; i < len(filtered) && i < start+avail; i++ {
 		c := filtered[i]
+		y := 2 + len(body)
+		m.rowZones = append(m.rowZones, clickZone{X1: m.w - 1, Y0: y, Y1: y, Index: i})
 		box := "[ ]"
 		if m.selected[c.Path] {
 			box = "[x]"

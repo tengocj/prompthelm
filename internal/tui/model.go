@@ -251,6 +251,9 @@ type Model struct {
 	modelFilter    string
 	modelIdx       int
 	modelFavOnly   bool
+	actionZones    []clickZone
+	actionMode     Mode
+	rowZones       []clickZone
 	modelZones     []clickZone
 	agents         []executor.AgentInfo
 	agentsErr      string
@@ -334,7 +337,7 @@ type Model struct {
 	steerFollowUp      string
 	continuationMode   string
 	continuationReason string
-	lastClickZone      string
+	lastButtonX        int
 	lastClickAt        time.Time
 	lastClickMode      Mode
 	lastClickKind      string
@@ -1145,6 +1148,7 @@ func (m *Model) renderFooter(hints string) []string {
 // bodyHeight reserves 1 header + 1 rule + 2 footer lines.
 func (m *Model) bodyHeight() int {
 	h := m.h - 4
+
 	if h < 3 {
 		h = 3
 	}
@@ -1155,13 +1159,19 @@ func (m *Model) frame(body []string, hints string) string {
 	mh := m.bodyHeight()
 	win, _ := viewport(body, 0, mh)
 	lines := make([]string, 0, m.h)
-	lines = append(lines, m.renderHeader(), m.renderRule())
+	lines = append(lines, m.renderHeader())
+	if buttons := m.actions(); len(buttons) > 0 {
+		lines = append(lines, m.actionBar(buttons))
+	} else {
+		lines = append(lines, m.renderRule())
+	}
 	for _, l := range win {
 		lines = append(lines, padANSI(l, m.w))
 	}
 	for len(lines) < m.h-2 {
 		lines = append(lines, strings.Repeat(" ", m.w))
 	}
+
 	lines = append(lines, m.renderFooter(hints)...)
 	if len(lines) > m.h {
 		lines = lines[:m.h]
@@ -1171,6 +1181,8 @@ func (m *Model) frame(body []string, hints string) string {
 
 // View implements tea.Model.
 func (m *Model) View() string {
+	m.rowZones = nil
+	m.actionZones = nil
 	if m.w == 0 {
 		m.w, m.h = 80, 24
 	}
@@ -1413,7 +1425,7 @@ func (m *Model) capabilitySummary(name string) (glyph string, styleKey string, l
 	return "✓", "success", line
 }
 
-func (m *Model) viewPlannerList(selected int) []string {
+func (m *Model) viewPlannerList(selected, baseY int) []string {
 	var lines []string
 	descs := map[string]string{
 		settings.PlannerCodex:  "Codex CLI · read-only plan mode, uses your existing `codex login`",
@@ -1421,6 +1433,8 @@ func (m *Model) viewPlannerList(selected int) []string {
 		settings.PlannerDemo:   "Built in · guided offline demo, no CLI, account, or network",
 	}
 	for i, name := range plannerOrder {
+		y := baseY + len(lines)
+		m.rowZones = append(m.rowZones, clickZone{X1: m.w - 1, Y0: y, Y1: y + 1, Index: i})
 		arrow := "  "
 		if i == selected {
 			arrow = "▸ "
@@ -1482,7 +1496,7 @@ func (m *Model) viewOnboarding() string {
 	}
 	body = append(body, "")
 	body = append(body, m.st.Heading.Render("Choose a planner — only one is required"))
-	body = append(body, m.viewPlannerList(m.connectIdx)...)
+	body = append(body, m.viewPlannerList(m.connectIdx, 2+len(body))...)
 	body = append(body, "")
 	ocGlyph, _, ocLine := m.openCodeSummary()
 	body = append(body, m.st.Muted.Render("Executor   ")+m.st.Text.Render("OpenCode")+m.st.Subtle.Render(" · "+clipPlain(ocGlyph+" "+ocLine, max(10, m.w-24))))
@@ -1525,7 +1539,7 @@ func (m *Model) viewConnect() string {
 		body = append(body, m.st.Muted.Render(l))
 	}
 	body = append(body, "")
-	body = append(body, m.viewPlannerList(m.connectIdx)...)
+	body = append(body, m.viewPlannerList(m.connectIdx, 2+len(body))...)
 	body = append(body, "")
 	ocGlyph, ocStyleKey, ocLine := m.openCodeSummary()
 	ocStyle := m.st.Success

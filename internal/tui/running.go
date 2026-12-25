@@ -523,7 +523,7 @@ func (m *Model) eventLines(events []event.Event, withAgent bool) []string {
 			agent = m.shortAgentName(e.AgentID) + " "
 		}
 		prefix := fmt.Sprintf("%s %-9s %6s %s", glyph, label, offset, agent)
-		plain := prefix + clipPlain(text, max(8, m.w-len(prefix)-3))
+
 		styledPrefix := prefix
 		switch kind {
 		case "success":
@@ -539,10 +539,8 @@ func (m *Model) eventLines(events []event.Event, withAgent bool) []string {
 		default:
 			styledPrefix = m.st.Muted.Render(prefix)
 		}
-		line := styledPrefix + m.st.Text.Render(clipPlain(text, max(8, m.w-len(prefix)-3)))
-		if strWidth(plain) < 0 {
-			line = plain
-		}
+		line := styledPrefix + m.st.Text.Render(clipPlain(text, max(8, m.w-strWidth(prefix)-3)))
+
 		out = append(out, line)
 	}
 	return out
@@ -1075,6 +1073,10 @@ func (m *Model) timelineHeaderLinesWithNote(width int, note string) []string {
 	return out
 }
 
+func runPaneWidth(width int) int {
+	return min(52, width/2)
+}
+
 func (m *Model) viewRunning() string {
 	run := m.run
 	if run == nil {
@@ -1193,7 +1195,7 @@ func (m *Model) viewRunning() string {
 
 	w := m.w
 	if w >= 100 {
-		leftW := min(52, w/2)
+		leftW := runPaneWidth(w)
 		rightW := w - leftW - 3
 		if rightW < 30 {
 			rightW = 30
@@ -1238,7 +1240,7 @@ func (m *Model) viewRunning() string {
 			if i < len(right) {
 				r = right[i]
 			}
-			body = append(body, padANSI(clipANSI(l, leftW), leftW)+m.st.Subtle.Render(" │ ")+padANSI(clipANSI(r, rightW), rightW))
+			body = append(body, padANSI(l, leftW)+m.st.Subtle.Render(" │ ")+padANSI(r, rightW))
 		}
 		return m.frame(body, hints)
 	}
@@ -1293,7 +1295,7 @@ func (m *Model) viewRunning() string {
 	body = append(body, top...)
 	timelineHeader := m.timelineHeaderLinesWithNote(w, summaryNote)
 	body = append(body, timelineHeader...)
-	remaining := budget - len(body)
+	remaining := m.bodyHeight() - len(body)
 	if remaining < 1 {
 		remaining = 1
 	}
@@ -1355,7 +1357,7 @@ func (m *Model) eventLinesNarrow(events []event.Event, width int) []string {
 			agent = m.shortAgentName(e.AgentID) + " "
 		}
 		prefix := fmt.Sprintf("%s %-9s %6s %s", glyph, label, offset, agent)
-		bodyW := max(8, width-len(prefix))
+		bodyW := max(8, width-strWidth(prefix))
 		wrapped := wrapPlain(text, bodyW)
 		first := prefix + wrapped[0]
 		style := m.st.Text
@@ -1372,7 +1374,7 @@ func (m *Model) eventLinesNarrow(events []event.Event, width int) []string {
 		}
 		out = append(out, gStyle.Render(glyph)+first[len(glyph):])
 		for _, l := range wrapped[1:] {
-			out = append(out, strings.Repeat(" ", len(prefix))+style.Render(l))
+			out = append(out, strings.Repeat(" ", strWidth(prefix))+style.Render(l))
 		}
 	}
 	return out
