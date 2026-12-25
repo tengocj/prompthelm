@@ -1550,7 +1550,7 @@ func (m *Model) viewOnboarding() string {
 	if model == "" {
 		model = "(choose with m)"
 	}
-	body = append(body, m.st.Muted.Render("Setup      ")+m.st.Text.Render(clipPlain("model "+model+" · agent "+orDash(m.agent), max(10, m.w-11)))+m.st.Subtle.Render(" · "+m.svc.Settings.Permissions+" permissions · auto-commit "+onOff(m.svc.Settings.AutoCommit)))
+	body = append(body, m.st.Muted.Render("Setup      ")+m.st.Text.Render(clipPlain("model "+model+" · agent "+orDash(m.agent), max(10, m.w-11)))+m.st.Subtle.Render(" · "+m.svc.Settings.Permissions+" permissions"))
 	body = append(body, m.st.Muted.Render("Policy     ")+m.st.Text.Render(gitPolicyLabel(m.svc.Settings))+m.st.Subtle.Render(" · setup mode "+m.handsFreeSummary()))
 	body = append(body, m.st.Muted.Render("Your workspace: ")+clipPlain(m.workspace, max(10, m.w-16)))
 	if m.probeErr != nil {
@@ -1635,10 +1635,8 @@ var paletteItems = []paletteItem{
 	{"sessions", "/sessions", "Discover workspace-scoped OpenCode sessions and usage"},
 	{"logs", "/logs", "Detailed sanitized run log (separate from run overview)"},
 	{"steer", "/steer", "Follow up on a run: inspect verified work and refine a continuation"},
-	{"followup", "/followup", "Follow up on a run: alias for /steer with planner refinement"},
 	{"trust", "/trust", "Trust or untrust this repository's settings"},
 	{"stop", "/stop", "Cancel the active planning or execution"},
-	{"resume", "/resume", "Open runs and resume a session without replay"},
 	{"copy", "/copy", "Copy the current brief prompt to the clipboard"},
 	{"save", "/save", "Save the current brief into PromptHelm data"},
 	{"clear", "/clear", "Clear the current planning state"},
@@ -1841,7 +1839,7 @@ func (m *Model) viewHelp() string {
 	add("  Any material change re-binds; hash shown on approval.")
 	add("  Hands-free (h or /hands-free): opt-in auto-plan/approve/run.")
 	add("  Git policy: off observe-only; end after run; step per boundary.")
-	add("  Follow up: u on run/summary/runs, /followup or /steer.")
+	add("  Follow up: u on run/summary/runs or /steer (/followup alias).")
 	add("  Enter stops/waits live runs; planner refines an editable brief; approval resets.")
 	add("  Resume session only if compatible (same workspace/model consent).")
 	body = append(body, m.st.Heading.Render("Slash commands (type at home composer)"))

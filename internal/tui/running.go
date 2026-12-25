@@ -1214,12 +1214,12 @@ func (m *Model) viewRunning() string {
 		"workspace " + redact.SanitizeLine(run.Workspace),
 		"model " + orDash(redact.SanitizeLine(run.ExecutorModel)),
 		"permissions " + orDash(redact.SanitizeLine(run.Permissions)),
-		"auto-commit " + onOff(run.AutoCommit),
+		"git policy " + orDash(redact.SanitizeLine(runGitPolicy(run))),
 	}
 	var metaLines []string
 	if w := m.w; w >= 100 {
 		// Wide layouts have room to wrap metadata so workspace, model,
-		// permissions, and auto-commit all stay visible instead of clipping.
+		// permissions, and Git policy all stay visible instead of clipping.
 		metaLines, _ = packSegments(metaParts, width, 2)
 	} else if strWidth(metaParts[0])+3+strWidth(metaParts[1]) > width {
 		// Keep model visible on one line by trimming only the workspace path;

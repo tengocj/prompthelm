@@ -328,7 +328,7 @@ func (m *Model) viewHome() string {
 		agent = "(default)"
 	}
 	ctx := fmt.Sprintf("%d file(s) · %s", len(m.selected), humanSize(m.selectedBytes()))
-	policy := "permissions " + m.svc.Settings.Permissions + " · Git mode " + gitModeSummary(gitPolicyLabel(m.svc.Settings)) + " · auto-commit " + onOff(m.svc.Settings.AutoCommit)
+	policy := "permissions " + m.svc.Settings.Permissions + " · Git mode " + gitModeSummary(gitPolicyLabel(m.svc.Settings))
 	if compact {
 		// Compact rows keep every required fact plus the composer visible at
 		// 64x20. Secondary hints are available through /model, /agents and
@@ -2062,15 +2062,18 @@ func (m *Model) approvalMeta() []string {
 	out = append(out, m.metaWrapped("Working directory  ", m.workspace, "")...)
 	out = append(out, m.metaWrapped("Permissions        ", permNote, "")...)
 	policy := gitPolicyLabel(m.svc.Settings)
-	effectiveAuto := policy != settings.GitPolicyOff && !m.isDemoExecution()
-	autoNote := " (off by default; commits changed paths after a completed run · policy " + policy + ")"
-	if policy == settings.GitPolicyStep {
-		autoNote = " (off by default; commits at explicit verified step boundaries plus trailing changes at finalization · policy step)"
+	policyNote := " (off by default; observe only — leaves changes uncommitted)"
+	switch policy {
+	case settings.GitPolicyEnd:
+		policyNote = " (commits Git-observed changed paths after a completed run)"
+	case settings.GitPolicyStep:
+		policyNote = " (commits at explicit verified step boundaries plus trailing changes)"
 	}
 	if m.isDemoExecution() {
-		autoNote = " (off by default; offline demo writes nothing · policy off)"
+		policy = settings.GitPolicyOff
+		policyNote = " (off by default; offline demo writes nothing)"
 	}
-	out = append(out, m.metaWrapped("Auto-commit        ", onOff(effectiveAuto), autoNote)...)
+	out = append(out, m.metaWrapped("Git policy         ", policy, policyNote)...)
 	setupNote := m.handsFreeSummary()
 	if m.approvalHash != "" {
 		setupNote += " · approval " + m.shortApprovalHash(m.approvalHash)
@@ -2601,7 +2604,7 @@ func (m *Model) startNextStepEvidence() tea.Cmd {
 		Workspace: run.Workspace,
 		BaseHead:  run.BaseHead,
 		Subject:   runSubjectForUI(run),
-		Policy:    runGitPolicyForUI(run),
+		Policy:    runGitPolicy(run),
 		StepIndex: step.Index,
 		StepLabel: step.Label,
 		Explicit:  step.Explicit,
@@ -2631,19 +2634,6 @@ func runSubjectForUI(r *state.Run) string {
 		return r.Task
 	}
 	return ""
-}
-
-func runGitPolicyForUI(r *state.Run) string {
-	if r == nil {
-		return settings.GitPolicyOff
-	}
-	if r.GitPolicy == settings.GitPolicyStep || r.GitPolicy == settings.GitPolicyEnd {
-		return r.GitPolicy
-	}
-	if r.AutoCommit {
-		return settings.GitPolicyEnd
-	}
-	return settings.GitPolicyOff
 }
 
 func (m *Model) applyStepEvidenceMsg(msg stepEvidenceMsg) tea.Cmd {

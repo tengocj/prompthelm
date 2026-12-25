@@ -216,12 +216,12 @@ func TestInterfaceFlowScreensGeometryAndLabels(t *testing.T) {
 	m.agent = "build"
 	m.model = "demo/synthetic"
 	m.invalidateApproval("")
-	checkAtSizes(t, "approval", m, "Approve execution", "Destination model", "Agent", "Working directory", "Permissions", "Auto-commit", "Planner", "enter approve", "scroll")
+	checkAtSizes(t, "approval", m, "Approve execution", "Destination model", "Agent", "Working directory", "Permissions", "Git policy", "Planner", "enter approve", "scroll")
 	// Metadata notes keep a separating space after sanitization/trimming.
 	for _, size := range interfaceSizes {
 		m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
 		view := plainView(m)
-		for _, want := range []string{"Auto-commit off (off by default", "Planner demo · context 0 file(s)"} {
+		for _, want := range []string{"Git policy off (off by default", "Planner demo · context 0 file(s)"} {
 			if !strings.Contains(view, want) {
 				t.Errorf("approval metadata %dx%d missing %q:\n%s", size[0], size[1], want, view)
 			}
@@ -261,7 +261,7 @@ func TestInterfaceFlowScreensGeometryAndLabels(t *testing.T) {
 	m.mode = ModeSettings
 	m.setScope = "global"
 	m.setIdx = len(m.settingDefs()) - 1
-	checkAtSizes(t, "settings", m, "Settings", "Global", "Favorite models", "u clear", "esc back")
+	checkAtSizes(t, "settings", m, "Settings", "Global", "Retention: max disk MB", "u clear", "esc back")
 	m.setIdx = 0
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	if v := plainView(m); !strings.Contains(v, "Theme") {

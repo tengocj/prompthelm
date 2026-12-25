@@ -6,6 +6,16 @@ semantic versioning.
 
 ## [Unreleased]
 
+### Changed
+- Simplified planning prompts by omitting the current task's matching user turn
+  from the transcript so Codex/Claude do not receive the same instruction twice.
+- Consolidated TUI settings and status around canonical `git_policy`: legacy
+  and reserved compatibility keys remain accepted by config files and the CLI,
+  while the TUI hides redundant/inert rows and approval/run views show one Git
+  policy instead of repeating auto-commit state.
+- Removed duplicate palette/help entries for `/followup` and `/resume` while
+  keeping both slash aliases working.
+
 ### Added
 - Initial public-ready 0.1.0 implementation:
   - Read-only planning adapters for Codex CLI, Claude Code, and a fully offline

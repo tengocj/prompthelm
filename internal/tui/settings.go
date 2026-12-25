@@ -10,6 +10,9 @@ import (
 	"github.com/prompthelm/prompthelm/internal/settings"
 )
 
+// globalSettingDefs defines the TUI settings rows. Legacy and reserved keys
+// (auto_commit, concurrency, log_level, compact, telemetry) remain accepted by
+// the CLI and config files for compatibility without cluttering this list.
 func globalSettingDefs() []settingDef {
 	return []settingDef{
 		{Key: "planner", Label: "Planner", Kind: "cycle", Cycle: []string{"codex", "claude", "demo", ""}, Hint: "Planning adapter (empty auto-selects demo). Only one planner is required."},
@@ -17,22 +20,17 @@ func globalSettingDefs() []settingDef {
 		{Key: "executor_model", Label: "Destination model", Kind: "model", Hint: "OpenCode provider/model (IDs with multiple slashes are kept verbatim; #variant supported)."},
 		{Key: "executor_agent", Label: "Executor agent", Kind: "agent", Hint: "OpenCode agent name; empty uses its default primary agent."},
 		{Key: "permissions", Label: "Permissions", Kind: "cycle", Cycle: []string{settings.PermissionsStandard, settings.PermissionsAuto}, Hint: "standard omits --auto (non-interactive runs auto-reject asks); auto passes --auto."},
+		{Key: "git_policy", Label: "Git commit policy", Kind: "cycle", Cycle: settings.GitPolicies(), Hint: "off keeps changes uncommitted; end commits changed paths after a completed run; step commits at observed step boundaries."},
 		{Key: "workspace", Label: "Default workspace", Kind: "text", Hint: "Directory used as default working directory; empty uses the launch cwd."},
-		{Key: "auto_commit", Label: "Auto-commit", Kind: "bool", Hint: "Off by default. When on, commits only Git-observed changed paths after a completed run."},
-		{Key: "concurrency", Label: "Concurrency", Kind: "int", Hint: "Maximum concurrent OpenCode work (0 lets OpenCode decide)."},
-		{Key: "log_level", Label: "Log level", Kind: "cycle", Cycle: settings.LogLevels(), Hint: "Verbosity for local diagnostics."},
+		{Key: "hands_free", Label: "Setup mode (hands-free)", Kind: "bool", Hint: "Opt-in: auto-plan, auto-resolve questions with assumptions, auto-approve, and execute. Toggle per session with /hands-free or h on approval."},
 		{Key: "theme", Label: "Theme", Kind: "cycle", Cycle: ThemeNames(), Hint: "harbor, contrast, or mono (mono uses no color)."},
-		{Key: "compact", Label: "Compact layout", Kind: "bool", Hint: "Reduce spacing in dense views."},
 		{Key: "transcripts", Label: "Transcripts", Kind: "bool", Hint: "Opt-in redacted local transcript persistence (off by default)."},
-		{Key: "telemetry", Label: "Telemetry", Kind: "bool", Hint: "Reserved flag; PromptHelm sends no telemetry (off by default)."},
+		{Key: "favorites", Label: "Favorite models", Kind: "text", Hint: "Comma-separated model IDs marked with ★ in the model picker."},
 		{Key: "key_palette", Label: "Palette key", Kind: "text", Hint: "Binding for the command palette, e.g. ctrl+k or alt+p."},
 		{Key: "key_help", Label: "Help key", Kind: "text", Hint: "Binding for help, e.g. ? or ctrl+h. Must differ from palette key."},
 		{Key: "retention_max_runs", Label: "Retention: max runs", Kind: "int", Hint: "Oldest run journals are pruned beyond this count."},
 		{Key: "retention_max_events", Label: "Retention: max events", Kind: "int", Hint: "Per-run event history bound stored in journals."},
 		{Key: "retention_max_disk_mb", Label: "Retention: max disk MB", Kind: "int", Hint: "Total run-journal disk budget."},
-		{Key: "favorites", Label: "Favorite models", Kind: "text", Hint: "Comma-separated model IDs marked with ★ in the model picker."},
-		{Key: "git_policy", Label: "Git commit policy", Kind: "cycle", Cycle: settings.GitPolicies(), Hint: "off keeps changes uncommitted; end commits changed paths after a completed run; step commits at observed step boundaries."},
-		{Key: "hands_free", Label: "Setup mode (hands-free)", Kind: "bool", Hint: "Opt-in: auto-plan, auto-resolve questions with assumptions, auto-approve, and execute. Toggle per session with /hands-free or h on approval."},
 	}
 }
 
@@ -42,8 +40,6 @@ func repoSettingDefs() []settingDef {
 		{Key: "executor_model", Label: "Destination model", Kind: "model", Hint: "Repository override for the OpenCode model."},
 		{Key: "executor_agent", Label: "Executor agent", Kind: "agent", Hint: "Repository override for the OpenCode agent."},
 		{Key: "permissions", Label: "Permissions", Kind: "cycle", Cycle: []string{settings.PermissionsStandard, settings.PermissionsAuto}, Hint: "Repository override for permissions."},
-		{Key: "auto_commit", Label: "Auto-commit", Kind: "bool", Hint: "Repository override; off unless enabled here or globally."},
-		{Key: "concurrency", Label: "Concurrency", Kind: "int", Hint: "Repository override for concurrency."},
 		{Key: "git_policy", Label: "Git commit policy", Kind: "cycle", Cycle: settings.GitPolicies(), Hint: "Repository override for the commit policy (off, end, or step)."},
 		{Key: "hands_free", Label: "Setup mode (hands-free)", Kind: "bool", Hint: "Repository override for hands-free setup mode."},
 	}

@@ -55,11 +55,25 @@ func BuildPrompt(req Request) string {
 	sb.WriteString("Use only these selected files when describing repository facts. Do not invent files, symbols, APIs, commands, or test results; if repository details are needed, ask the executor to inspect them and record any uncertainty in assumptions.\n\n")
 
 	sb.WriteString("## Conversation transcript\n\n")
-	if len(req.Transcript) == 0 {
+	// The current task already appears in the Task block. Omit matching user
+	// turns from the transcript so the planner does not receive the same
+	// instructions twice.
+	prior := make([]Turn, 0, len(req.Transcript))
+	for _, turn := range req.Transcript {
+		role := strings.TrimSpace(turn.Role)
+		if role == "" {
+			role = "user"
+		}
+		if task != "" && role == "user" && strings.TrimSpace(turn.Text) == task {
+			continue
+		}
+		prior = append(prior, turn)
+	}
+	if len(prior) == 0 {
 		sb.WriteString("(no prior turns)\n\n")
 	} else {
 		sb.WriteString("<<<TRANSCRIPT\n")
-		for _, turn := range req.Transcript {
+		for _, turn := range prior {
 			role := strings.TrimSpace(turn.Role)
 			if role == "" {
 				role = "user"

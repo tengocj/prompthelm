@@ -356,13 +356,13 @@ tools you configure:
   (`pbcopy`, `wl-copy`, `xclip`, or `xsel`). If none is available, PromptHelm
   reports the error with guidance.
 - **Git:** diffs, changed files, commits, and optional auto-commits are
-  computed locally with Git. Auto-commit is off by default.
+  computed locally with Git. The commit policy is off by default.
 
 ## Approval, permissions, setup mode, and Git commit policies
 
 The approval screen shows the exact prompt that will be sent to OpenCode as one
 argument (never through a shell), the destination model, agent, working
-directory, permissions, auto-commit/Git policy, setup mode, planner, context,
+directory, permissions, Git commit policy, setup mode, planner, context,
 and a short binding hash. The prompt, destination model, agent, working
 directory, permissions, Git policy, hands-free state, planner, planner model,
 selected context, and concurrency are all part of the approval fingerprint.
@@ -376,8 +376,7 @@ written)
 Agent (default agent)
 Working directory ~/projects/calculator
 Permissions standard · OpenCode non-interactive auto-rejects permission asks
-Auto-commit off (off by default; commits only changed paths after a completed
-run · policy off)
+Git policy off (off by default; observe only — leaves changes uncommitted)
 Setup mode off · scope global · approval 9f2c1a4b7d03 (opt-in
 auto-plan/approve/run; hash binds config)
 Planner demo · context 0 file(s)
@@ -472,9 +471,10 @@ prompthelm settings set git_policy end --project --dir .
 prompthelm settings set hands_free true --project --dir .
 ```
 
-`auto_commit` remains supported and stays synchronized with `git_policy`
-(`off` means false; `end`/`step` mean true). The TUI settings screen shows both
-`auto_commit` (legacy boolean) and `git_policy` (cycle: `off`, `end`, `step`).
+`auto_commit` remains supported in config files and the CLI for compatibility
+and stays synchronized with `git_policy` (`off` means false; `end`/`step` mean
+true). The TUI settings screen shows the canonical `git_policy` cycle (`off`,
+`end`, `step`) instead of repeating the legacy boolean.
 
 ## Live run and agent inspector
 
@@ -482,7 +482,7 @@ The run view shows observed activity only; it never invents progress or hidden
 reasoning. The stable header shows the run ID, status, phase, elapsed time,
 last update, distinct agent counts (`live`, `waiting`, `done`, `failed`,
 `inactive`), approval waits, source, workspace, model, permissions,
-auto-commit/commit policy, observed token total (or `unknown`), and current
+Git policy, observed token total (or `unknown`), and current
 blockers. Evidence lines separate streamed model-turn usage from scoped session
 totals, list reported tests and Git-verified commits/changes, surface failures
 and skipped Git evidence, and summarize Completed versus Remaining observations.
@@ -534,7 +534,7 @@ the left, focused agent detail and scoped timeline on the right.
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 ✓ Run r-20261225-000310-c94076 DONE · phase completed · elapsed 0.9s · updated 01:03:12
 live 0 · waiting 0 · done 3 · failed 1 · inactive 1 · approval waits 1 · offline demo (synthetic events)
-workspace ~/projects/calculator · model demo/synthetic · permissions standard · auto-commit off
+workspace ~/projects/calculator · model demo/synthetic · permissions standard · git policy off
 ▸ AGENTS · observed                                  │ ALL AGENTS · parent + child activity
 ▸ All agents · observed tree (newest activity last)  │ Observed active: 0 · root: executor
 ▸ Active agents · none live or waiting               │ TIMELINE · all agents · filter=all · 35 event(s)
@@ -762,17 +762,16 @@ Type these at the Home composer (or find them in the `ctrl+k` palette).
 | `/approve` | Review the exact prompt, model, and working directory |
 | `/model` | Discover and choose the destination OpenCode model |
 | `/agents` | Pick the executor agent, or open agent drill-down from a run |
-| `/runs` | Browse saved runs and resume safely |
+| `/runs` | Browse saved runs and resume safely (`/resume` alias opens this list) |
 | `/diff` | Show the observed Git working-tree diff |
 | `/settings` | Edit settings (global or repository scope) |
 | `/hands-free` | Toggle hands-free setup mode for this session (shows global/repository/session scope) |
 | `/summary` | Open the persisted end-of-run summary, evidence, and action menu |
 | `/sessions` | Discover workspace-verified OpenCode sessions and attach session usage evidence |
 | `/logs` | Show the detailed sanitized run log separately from the overview |
-| `/steer` | Inspect the approved prompt and continue the current run with a follow-up/change of direction |
+| `/steer` | Inspect the approved prompt and continue the current run with a follow-up/change of direction (`/followup` alias) |
 | `/trust` | Trust or untrust this repository's settings |
 | `/stop` | Cancel the active planning or execution |
-| `/resume` | Open saved runs to resume/retry a session |
 | `/copy` | Copy the exact execution prompt to the clipboard |
 | `/save` | Save the current brief into PromptHelm data |
 | `/clear` | Clear the current planning state |
@@ -826,15 +825,15 @@ Global settings and defaults:
 | `executor_agent` | `""` | OpenCode agent name; empty uses its default primary agent |
 | `permissions` | `standard` | `standard` omits `--auto`; `auto` passes `--auto` when advertised |
 | `workspace` | `""` (launch cwd) | Default workspace directory |
-| `auto_commit` | `false` | Legacy boolean kept synchronized with `git_policy` (`false` when policy is `off`) |
 | `git_policy` | `off` | `off` observe only · `end` commit changed paths after a completed run · `step` commit at completed step boundaries plus trailing work |
+| `auto_commit` | `false` | Legacy compatibility boolean kept synchronized with `git_policy` (`false` when policy is `off`); CLI/config only, hidden in the TUI |
 | `hands_free` | `false` | Opt-in setup mode: auto-plan, log assumptions for clarifications, auto-approve, run |
-| `concurrency` | `0` (OpenCode default, range 0..16) | Maximum concurrent OpenCode work |
-| `log_level` | `info` | `debug`, `info`, `warn`, or `error` |
+| `concurrency` | `0` (range 0..16) | Reserved compatibility field stored in run metadata and the approval fingerprint; OpenCode currently decides its own concurrency |
+| `log_level` | `info` | Reserved compatibility field (`debug`, `info`, `warn`, `error`); local output is not filtered by level yet |
 | `theme` | `harbor` | `harbor`, `contrast`, or `mono` (no color) |
-| `compact` | `false` | Reduce spacing in dense views |
+| `compact` | `false` | Reserved compatibility flag; dense layout is chosen from terminal size |
 | `transcripts` | `false` | Opt-in redacted local transcript persistence |
-| `telemetry` | `false` (reserved) | No telemetry is sent |
+| `telemetry` | `false` (reserved) | No telemetry is sent; compatibility field only |
 | `key_palette` | `ctrl+k` | Palette binding (for example `ctrl+k` or `alt+p`) |
 | `key_help` | `?` | Help binding; must differ from `key_palette` |
 | `retention_max_runs` | `50` | Keep the newest N run journals (1..10000) |
@@ -852,7 +851,12 @@ you trust the repository**:
   requested overrides) and then
   `prompthelm settings set KEY VALUE --project --dir DIR`.
 - Overridable keys: `planner`, `executor_model`, `executor_agent`,
-  `permissions`, `auto_commit`, `git_policy`, `hands_free`, `concurrency`.
+  `permissions`, `git_policy`, `hands_free` (shown in the TUI), plus legacy
+  `auto_commit` and `concurrency` for CLI/config compatibility.
+- The TUI `/settings` screen shows canonical rows and hides legacy/reserved
+  compatibility fields (`auto_commit`, `concurrency`, `log_level`, `compact`,
+  `telemetry`), which remain available through config files and
+  `prompthelm settings`.
 - Untrusted repository settings are never applied; `prompthelm settings trust`
   also re-reads and validates the file before recording trust. `untrust` removes
   trust, and deleting `.prompthelm/config.json` removes the overrides.
@@ -1025,8 +1029,8 @@ working; install the missing CLI and follow its setup hint.
   and each file at most 128 KiB.
 - **Auto-commit did not include a pre-existing dirty file:** by design only
   changed paths from the completed run are committed; pre-existing changes are
-  preserved for your review. Check `git_policy` is `end` or `step`; the legacy
-  `auto_commit` value stays synchronized with the policy.
+  preserved for your review. Check `git_policy` is `end` or `step` (the
+  canonical TUI setting; legacy `auto_commit` stays synchronized).
 - **Want no approval wait for a small task:** press `h` on brief/approval or run
   `/hands-free` (or set `hands_free=true`). Assumptions are logged; the approval
   hash and `HandsFree` flag are still recorded on the run.

@@ -219,6 +219,62 @@ func TestBuildPrompt(t *testing.T) {
 	}
 }
 
+func TestBuildPromptDeduplicatesCurrentTaskFromTranscript(t *testing.T) {
+	task := "Add a safe divide helper"
+	cases := []struct {
+		name       string
+		transcript []Turn
+		task       string
+		wantOnce   []string
+		wantAbsent []string
+	}{
+		{
+			name:       "initial task",
+			task:       task,
+			transcript: []Turn{{Role: "user", Text: task}},
+			wantOnce:   []string{task},
+			wantAbsent: []string{"### user\n" + task},
+		},
+		{
+			name: "clarification keeps answer but not repeated task",
+			task: task,
+			transcript: []Turn{
+				{Role: "user", Text: task},
+				{Role: "planner", Text: "Which file?"},
+				{Role: "user", Text: "calc.go"},
+			},
+			wantOnce:   []string{task},
+			wantAbsent: []string{"### user\n" + task + "\n"},
+		},
+		{
+			name: "revision keeps earlier turns and carries instruction once",
+			task: "focus on negative numbers",
+			transcript: []Turn{
+				{Role: "user", Text: "Add a safe divide helper"},
+				{Role: "user", Text: "focus on negative numbers"},
+				{Role: "planner", Text: "Done"},
+			},
+			wantOnce:   []string{"Add a safe divide helper", "focus on negative numbers"},
+			wantAbsent: []string{"### user\nfocus on negative numbers\n"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prompt := BuildPrompt(Request{Task: tc.task, Transcript: tc.transcript})
+			for _, text := range tc.wantOnce {
+				if got := strings.Count(prompt, text); got != 1 {
+					t.Fatalf("task %q appeared %d times, want 1:\n%s", text, got, prompt)
+				}
+			}
+			for _, text := range tc.wantAbsent {
+				if strings.Contains(prompt, text) {
+					t.Fatalf("duplicate transcript turn %q still present:\n%s", text, prompt)
+				}
+			}
+		})
+	}
+}
+
 func TestValidateIsolatedDir(t *testing.T) {
 	if err := validateIsolatedDir(""); err == nil {
 		t.Fatal("empty isolated dir accepted")

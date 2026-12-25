@@ -8,7 +8,6 @@ import (
 
 	"github.com/prompthelm/prompthelm/internal/event"
 	"github.com/prompthelm/prompthelm/internal/redact"
-	"github.com/prompthelm/prompthelm/internal/settings"
 	"github.com/prompthelm/prompthelm/internal/state"
 )
 
@@ -586,7 +585,7 @@ func (m *Model) detailPanelLines(run *state.Run, width int) ([]string, map[int]i
 		"Workspace " + redact.SanitizeLine(run.Workspace) + " · branch " + orDash(redact.SanitizeLine(run.Branch)) + " · base " + orDash(redact.SanitizeLine(run.BaseHead)),
 		"Planner " + orDash(redact.SanitizeLine(run.Planner)) + " · planner model " + orDash(redact.SanitizeLine(run.PlannerModel)),
 		"Executor model " + orDash(redact.SanitizeLine(run.ExecutorModel)) + " · agent " + orDash(redact.SanitizeLine(run.AgentName)) + " · provider " + orDash(redact.SanitizeLine(run.Provider)),
-		"Permissions " + orDash(redact.SanitizeLine(run.Permissions)) + " · git policy " + orDash(redact.SanitizeLine(run.GitPolicy)) + " · auto-commit " + onOff(run.AutoCommit) + " · hands-free " + onOff(run.HandsFree),
+		"Permissions " + orDash(redact.SanitizeLine(run.Permissions)) + " · git policy " + orDash(redact.SanitizeLine(runGitPolicy(run))) + " · hands-free " + onOff(run.HandsFree),
 		"Session " + orDash(redact.SanitizeLine(run.SessionID)) + " · source " + orDash(redact.SanitizeLine(run.SessionSource)) + " · model turns " + fmt.Sprintf("%d", run.ModelTurns),
 	}
 	if strings.TrimSpace(run.Task) != "" {
@@ -800,15 +799,7 @@ func (m *Model) changesPanelLines(run *state.Run, width int) []string {
 
 func (m *Model) commitsPanelLines(run *state.Run, width int) []string {
 	var out []string
-	policy := run.GitPolicy
-	if policy == "" {
-		if run.AutoCommit {
-			policy = settings.GitPolicyEnd
-		} else {
-			policy = settings.GitPolicyOff
-		}
-	}
-	line := fmt.Sprintf("Policy %s · auto-commit %s · no pushes", policy, onOff(run.AutoCommit))
+	line := fmt.Sprintf("Policy %s · no pushes", runGitPolicy(run))
 	out = append(out, clipANSI(m.st.Muted.Render(line), width))
 	out = append(out, clipANSI(m.st.Subtle.Render("Commits are based on explicit Git policy boundaries, never model-turn completion."), width))
 	if len(run.Commits) == 0 {

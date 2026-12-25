@@ -60,7 +60,7 @@ func TestWorkspaceSwitchAndResumeUseTargetPolicyAndClearContext(t *testing.T) {
 	if len(m.selected) != 0 {
 		t.Fatalf("stale context selection survived workspace change: %+v", m.selected)
 	}
-	if view := plainView(m); !strings.Contains(strings.ToLower(view), "standard") || !strings.Contains(strings.ToLower(view), "auto-commit off") {
+	if view := plainView(m); !strings.Contains(strings.ToLower(view), "standard") || !strings.Contains(strings.ToLower(view), "git policy off (off by default") {
 		t.Fatalf("approval does not show target workspace policy:\n%s", view)
 	}
 

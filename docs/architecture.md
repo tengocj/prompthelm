@@ -25,13 +25,18 @@ approval, and reports only observed evidence from OpenCode and Git.
 ## Lifecycle
 
 1. **Startup** — `settings` loads global config, resolves the workspace, and
-   optionally overlays trusted repository settings. `doctor` probes planners and
+   optionally overlays trusted repository settings. Legacy/reserved keys
+   (`auto_commit`, `concurrency`, `log_level`, `compact`, `telemetry`) remain
+   accepted for compatibility but are hidden from the TUI settings list in
+   favor of canonical rows such as `git_policy`. `doctor` probes planners and
    OpenCode without requiring either planner.
 2. **Task & planning** — the user submits a task. Selected context files are
    copied into a clean temporary planner directory (only selected paths at
    relative paths; bounded by count/bytes). The chosen planner runs read-only
    and returns a structured JSON reply (questions or brief). The exact planner
-   payload is viewable from `/preview`. In opt-in hands-free setup mode,
+   payload is viewable from `/preview`; the current task is sent once in the
+   Task block, and matching user transcript turns are omitted so the planner
+   does not receive duplicated instructions. In opt-in hands-free setup mode,
    clarification rounds are auto-answered (up to three) with explicitly logged
    assumptions recorded as events; the flow then moves to approval
    automatically.

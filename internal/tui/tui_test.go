@@ -510,18 +510,19 @@ func TestSettingsEditTrustAndRepoResync(t *testing.T) {
 	m, ws := newTestModel(t, true)
 	pump(m, m.Init())
 
-	// Open settings via slash and toggle auto_commit (row index 6).
+	// Open settings via slash and cycle git_policy off -> end (row index 5).
+	// The legacy auto_commit boolean must stay synchronized.
 	slash(m, "/settings")
 	if m.Mode() != ModeSettings {
 		t.Fatalf("settings mode=%s", m.Mode())
 	}
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 5; i++ {
 		sendAndPump(m, "down")
 	}
 	beforeAuto := m.svc.Global.AutoCommit
 	sendAndPump(m, "enter")
-	if m.svc.Global.AutoCommit == beforeAuto || !m.svc.Settings.AutoCommit {
-		t.Fatalf("auto_commit not toggled: global=%v effective=%v", m.svc.Global.AutoCommit, m.svc.Settings.AutoCommit)
+	if m.svc.Global.GitPolicy != settings.GitPolicyEnd || m.svc.Global.AutoCommit == beforeAuto || !m.svc.Settings.AutoCommit {
+		t.Fatalf("git_policy not cycled: policy=%q global_auto=%v effective=%v", m.svc.Global.GitPolicy, m.svc.Global.AutoCommit, m.svc.Settings.AutoCommit)
 	}
 	// Reload global from disk to confirm persistence.
 	loaded, err := settings.LoadGlobal(m.opt.Paths.ConfigDir)
@@ -583,7 +584,7 @@ func TestSettingsEditTrustAndRepoResync(t *testing.T) {
 
 	// Edit a text setting through the editor (theme is a cycle; use workspace).
 	m.setScope = "global"
-	m.setIdx = 5 // workspace
+	m.setIdx = 6 // workspace
 	sendAndPump(m, "enter")
 	if m.Mode() != ModeSetEdit {
 		t.Fatalf("set edit mode=%s", m.Mode())
@@ -595,6 +596,77 @@ func TestSettingsEditTrustAndRepoResync(t *testing.T) {
 		t.Fatalf("workspace setting mode=%s value=%q", m.Mode(), m.svc.Global.Workspace)
 	}
 	assertFrameBounds(t, m)
+}
+
+func TestSettingsRowsExposeCanonicalSettingsOnly(t *testing.T) {
+	for _, hidden := range []string{"auto_commit", "concurrency", "log_level", "compact", "telemetry"} {
+		for _, defs := range [][]settingDef{globalSettingDefs(), repoSettingDefs()} {
+			for _, d := range defs {
+				if d.Key == hidden {
+					t.Errorf("TUI settings still expose redundant or inert key %q", hidden)
+				}
+			}
+		}
+	}
+	for _, defs := range [][]settingDef{globalSettingDefs(), repoSettingDefs()} {
+		seen := map[string]bool{}
+		for _, d := range defs {
+			if seen[d.Key] {
+				t.Errorf("duplicate settings row %q", d.Key)
+			}
+			seen[d.Key] = true
+		}
+		if !seen["git_policy"] {
+			t.Error("git_policy missing from settings rows")
+		}
+	}
+	// Legacy keys stay readable/writable for CLI and config compatibility.
+	m, _ := newTestModel(t, true)
+	if _, display := m.globalSettingValue("git_policy"); display != settings.GitPolicyOff {
+		t.Fatalf("default git_policy display=%q", display)
+	}
+	if err := m.applyGlobalSetting("auto_commit", "true"); err != nil || m.svc.Global.GitPolicy != settings.GitPolicyEnd {
+		t.Fatalf("legacy auto_commit apply: err=%v policy=%q", err, m.svc.Global.GitPolicy)
+	}
+	if policy, _ := m.globalSettingValue("git_policy"); policy != settings.GitPolicyEnd {
+		t.Fatalf("legacy auto_commit did not update git_policy: %q", policy)
+	}
+	// Home shows one canonical Git mode summary, not a second auto-commit state.
+	view := plainView(m)
+	if !strings.Contains(view, "Git mode end (commit after run)") || strings.Contains(view, "auto-commit") {
+		t.Fatalf("home policy line still duplicates auto-commit:\n%s", view)
+	}
+}
+
+func TestPaletteCanonicalCommandsAndLegacyAliases(t *testing.T) {
+	ids := map[string]bool{}
+	names := map[string]bool{}
+	for _, it := range paletteItems {
+		if ids[it.ID] {
+			t.Errorf("duplicate palette id %q", it.ID)
+		}
+		if names[it.Name] {
+			t.Errorf("duplicate palette command %q", it.Name)
+		}
+		ids[it.ID] = true
+		names[it.Name] = true
+	}
+	for _, alias := range []string{"followup", "resume"} {
+		if ids[alias] {
+			t.Errorf("palette duplicates alias %q; canonical /steer and /runs are listed", alias)
+		}
+	}
+	m, _ := newTestModel(t, true)
+	pump(m, m.Init())
+	slash(m, "/resume")
+	if m.Mode() != ModeRuns {
+		t.Fatalf("/resume alias mode=%s err=%q", m.Mode(), m.errMsg)
+	}
+	m.mode = ModeHome
+	slash(m, "/followup")
+	if strings.Contains(m.errMsg, "Unknown command") || !strings.Contains(m.errMsg, "No run to steer") {
+		t.Fatalf("/followup alias not recognized: err=%q", m.errMsg)
+	}
 }
 
 func TestApprovalInvalidationAndCancellation(t *testing.T) {

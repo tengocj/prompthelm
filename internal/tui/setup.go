@@ -58,6 +58,21 @@ func gitPolicyLabel(s settings.Settings) string {
 	return settings.GitPolicyOff
 }
 
+// runGitPolicy resolves a run's effective commit policy, keeping journals that
+// only recorded the legacy auto_commit boolean compatible.
+func runGitPolicy(r *state.Run) string {
+	if r == nil {
+		return settings.GitPolicyOff
+	}
+	if r.GitPolicy != "" {
+		return r.GitPolicy
+	}
+	if r.AutoCommit {
+		return settings.GitPolicyEnd
+	}
+	return settings.GitPolicyOff
+}
+
 // handsFreeAssumption builds the explicit assumption used to auto-resolve a
 // planned clarification round.
 func (m *Model) handsFreeAssumption(questions []string) string {
