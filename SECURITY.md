@@ -30,7 +30,8 @@ maintainer is available. Please allow time for a fix before public disclosure.
   selected. The exact payload is viewable before/while planning.
 - **Explicit execution approval.** Execution requires approval of the exact
   prompt, destination model, agent, working directory, permissions, Git commit
-  policy, and setup mode; any material change forces reconfirmation. Approval
+  policy, setup mode, selected context paths and contents, trust state, and
+  resume target/session; any material change forces reconfirmation. Approval
   displays a binding hash of all material inputs, and the exact approved hash is
   persisted on the run. Hands-free setup remains opt-in: it auto-answers
   clarifications with explicitly logged assumptions and still records the

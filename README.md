@@ -161,12 +161,17 @@ Once a planner is selected, the Home composer opens. The normal flow is:
 4. **Review the brief.** It contains title, objective, scope, out-of-scope,
    constraints, ordered steps, acceptance criteria, tests, commit policy,
    assumptions, risks/mitigations, and final-report expectations. You can edit a field (`e` or `enter`), ask the planner to
-   revise it (`r`), view the diff (`d`), copy it (`c`), save it (`s`), or view
-   the exact payload (`p`). `esc` cancels planning and restores the task.
+   revise it (`r`), view the diff (`d`), undo the last edit/revision (`u`),
+   copy the exact execution prompt (`c`), save it (`s`), or view the planner
+   payload (`p`). Direct edits are preserved on failed revisions and included
+   in the previous-brief comparison; a successful revision records an undo
+   snapshot. `esc` cancels planning and restores the task.
 5. **Approve** with `a`. The approval screen shows the exact prompt, destination
    model, agent, working directory, permissions, Git commit policy, setup mode,
    planner, selected context, and a short binding hash. Press `enter` to run,
-   or `h` to toggle hands-free setup for this session.
+   or `h` to toggle hands-free setup for this session (the screen then asks you
+   to reconfirm the changed configuration before approving). The same exact
+   prompt is used for approval, copy/save, and the executor input.
 6. **Watch and inspect the run.** See the
    [live run and agent inspector](#live-run-and-agent-inspector) below. Press
    `s` (or `/summary`) for the persisted end-of-run summary.
@@ -386,8 +391,9 @@ enter approve & run · h hands-free · ↑↓/pgup/pgdn scroll · m model · g a
 From approval:
 
 - `enter` (or `a`) approves and runs immediately.
-- `h` toggles hands-free setup for this session (the binding hash re-binds and
-  the visible scope updates).
+- `h` toggles hands-free setup for this session (the visible scope updates
+  immediately; the approval is marked changed and `enter` reconfirms/re-binds
+  the binding hash).
 - `m` chooses the destination model, `g` chooses the executor agent, and `w`
   edits the working directory. Changing any of them invalidates approval.
 - `p` shows the exact planner payload; `b` or `esc` returns to the brief.
@@ -667,10 +673,10 @@ or still holds the untouched demo prefill; otherwise it types into the composer.
 |---|---|
 | Clarifying questions | `enter` send answer · `ctrl+j` / `alt+enter` newline · `esc` cancel (restores task) · `ctrl+c` cancel |
 | Planning in progress | `esc` or `ctrl+c` cancel planning and restore task to composer |
-| Brief review | `↑↓` / `j` / `k`, `home` / `end`, `pgup` / `pgdown` select field · `e` or `enter` edit · `a` approve · `h` toggle hands-free · `r` revise · `d` diff · `c` copy · `s` save · `p` payload · `esc` cancel |
+| Brief review | `↑↓` / `j` / `k`, `home` / `end`, `pgup` / `pgdown` select field · `e` or `enter` edit · `u` undo · `a` approve · `h` toggle hands-free · `r` revise · `d` diff · `c` copy exact prompt · `s` save · `p` payload · `esc` cancel |
 | Brief field editor | `enter` save · `ctrl+j` / `alt+enter` newline · `esc` cancel |
 | Revise brief | `enter` request revision · `ctrl+j` / `alt+enter` newline · `esc` back |
-| Approval | `enter` or `a` approve & run · `h` toggle hands-free · `↑↓` / `j` / `k`, `pgup` / `pgdown`, `space` scroll · `m` model · `g` agent · `w` working directory · `b` or `esc` brief · `p` payload |
+| Approval | `enter` or `a` approve & run · `u` undo · `h` toggle hands-free (reconfirm with `enter`) · `↑↓` / `j` / `k`, `pgup` / `pgdown`, `space` scroll · `m` model · `g` agent · `w` working directory · `b` or `esc` brief · `p` payload |
 | Working directory editor | `enter` confirm · `esc` cancel |
 | Diff or payload preview | `↑↓` / `j` / `k` scroll · `pgup` / `pgdown` / `space` page · `g` top · `G` bottom · `esc` / `q` / `enter` back |
 
@@ -730,7 +736,7 @@ Type these at the Home composer (or find them in the `ctrl+k` palette).
 | `/trust` | Trust or untrust this repository's settings |
 | `/stop` | Cancel the active planning or execution |
 | `/resume` | Open saved runs to resume/retry a session |
-| `/copy` | Copy the current brief prompt to the clipboard |
+| `/copy` | Copy the exact execution prompt to the clipboard |
 | `/save` | Save the current brief into PromptHelm data |
 | `/clear` | Clear the current planning state |
 | `/demo` | Start the offline guided demo |

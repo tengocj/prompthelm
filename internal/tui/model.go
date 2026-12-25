@@ -178,6 +178,7 @@ type Model struct {
 	brief            *brief.Brief
 	plannerBrief     *brief.Brief
 	prevPlannerBrief *brief.Brief
+	briefUndo        []briefSnapshot
 	briefVersion     int
 	fieldIdx         int
 	editField        brief.Field
@@ -1664,8 +1665,8 @@ func (m *Model) viewHelp() string {
 	}
 	add("  ctrl+k" + paletteKey + " command palette · " + m.svc.Settings.Keys.Help + " help (at Home when composer is empty)")
 	add("  ctrl+c cancels active planning/run, or quits outside a run")
-	add("  brief: ↑↓ field · e edit · a approve · h hands-free · r revise · d diff · c copy · s save · p payload")
-	add("  approval: enter approve · h hands-free · m model · g agent · w dir · b brief · p payload · ↑↓/pg scroll")
+	add("  brief: ↑↓ field · e edit · u undo · a approve · h hands-free · r revise · d diff · c copy · s save · p payload")
+	add("  approval: enter approve · u undo · h hands-free · m model · g agent · w dir · b brief · p payload · ↑↓/pg scroll")
 	add("  run: tab focus · ↑↓ select/scroll · enter drill · ←→/h/l fold agents · f filter · / search · x failure")
 	add("       s summary · d git diff · r runs · p payload · ctrl+c cancel · esc back")
 	add("  summary: enter/v run · d diff · r runs · n home · c copy · esc back")

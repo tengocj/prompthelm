@@ -131,6 +131,7 @@ func (m *Model) startTask(task string) {
 	m.questionsMsg = ""
 	m.plannerBrief = nil
 	m.prevPlannerBrief = nil
+	m.briefUndo = nil
 	m.brief = nil
 	m.briefVersion = 0
 	m.fieldIdx = 0
@@ -419,7 +420,12 @@ func (m *Model) handlePlanDone(msg planDoneMsg) tea.Cmd {
 			return m.setError("planner returned an empty brief")
 		}
 		if msg.revision {
-			if m.plannerBrief != nil {
+			if m.brief != nil {
+				// Preserve the edited brief for comparison and undo; the
+				// planner saw this edited copy as its previous brief.
+				m.pushBriefUndo("planner revision")
+				m.prevPlannerBrief = cloneBriefPtr(m.brief)
+			} else if m.plannerBrief != nil {
 				m.prevPlannerBrief = m.plannerBrief
 			}
 		} else {
@@ -437,7 +443,8 @@ func (m *Model) handlePlanDone(msg planDoneMsg) tea.Cmd {
 		m.fieldIdx = 0
 		m.approvalDirty = false
 		m.approvalReason = ""
-		m.prompt = work.Render()
+		m.approvalHash = ""
+		m.prompt = m.executionPrompt()
 		m.questions = nil
 		if reply.Message != "" {
 			m.transcript = append(m.transcript, planner.Turn{Role: "planner", Text: redact.Clean(reply.Message)})
@@ -445,14 +452,16 @@ func (m *Model) handlePlanDone(msg planDoneMsg) tea.Cmd {
 		if m.run == nil {
 			m.run = m.svc.NewRun(m.now(), m.isDemoPlanner(), m.task)
 		}
-		runBrief := work.Clone()
-		m.run.Brief = &runBrief
-		m.run.Prompt = m.prompt
-		m.run.PromptHash = event.Hash(m.prompt)
-		m.run.Planner = m.planner
-		m.run.Status = state.StatusReady
-		m.run.UpdatedAt = m.now()
-		m.saveRunQuiet()
+		if m.pendingResume == nil {
+			runBrief := work.Clone()
+			m.run.Brief = &runBrief
+			m.run.Prompt = m.prompt
+			m.run.PromptHash = event.Hash(m.prompt)
+			m.run.Planner = m.planner
+			m.run.Status = state.StatusReady
+			m.run.UpdatedAt = m.now()
+			m.saveRunQuiet()
+		}
 		m.mode = ModeBrief
 		m.errMsg = ""
 		if m.handsFreeEnabled() {
@@ -571,6 +580,100 @@ func (m *Model) viewQuestions() string {
 
 // ---- Brief ----
 
+// briefSnapshot stores the editable brief and its provenance so undo restores
+// both the exact text and the diff baseline it was compared against.
+type briefSnapshot struct {
+	Brief            *brief.Brief
+	PlannerBrief     *brief.Brief
+	PrevPlannerBrief *brief.Brief
+	Label            string
+}
+
+func cloneBriefPtr(b *brief.Brief) *brief.Brief {
+	if b == nil {
+		return nil
+	}
+	c := b.Clone()
+	return &c
+}
+
+func (m *Model) pushBriefUndo(label string) {
+	if m.brief == nil {
+		return
+	}
+	m.briefUndo = append(m.briefUndo, briefSnapshot{
+		Brief:            cloneBriefPtr(m.brief),
+		PlannerBrief:     cloneBriefPtr(m.plannerBrief),
+		PrevPlannerBrief: cloneBriefPtr(m.prevPlannerBrief),
+		Label:            label,
+	})
+	if len(m.briefUndo) > 20 {
+		m.briefUndo = m.briefUndo[len(m.briefUndo)-20:]
+	}
+}
+
+// executionPrompt returns the exact single prompt shown for approval, copied
+// to the clipboard, saved, and passed to the executor. For a resume it wraps
+// the current brief in the continuation instruction without double-wrapping.
+func (m *Model) executionPrompt() string {
+	if m.brief == nil {
+		return m.prompt
+	}
+	base := m.brief.Render()
+	if m.pendingResume != nil {
+		old := m.pendingResume
+		basePrompt := old.Prompt
+		if basePrompt == "" {
+			if old.Brief != nil {
+				basePrompt = old.Brief.Render()
+			} else {
+				basePrompt = base
+			}
+		}
+		if old.Brief == nil || m.brief.Render() != old.Brief.Render() {
+			basePrompt = base
+		}
+		if strings.HasPrefix(basePrompt, "Continue the approved brief") {
+			return basePrompt
+		}
+		return app.ResumePrompt(basePrompt, true)
+	}
+	return base
+}
+
+// syncBriefPrompt reconciles the brief, exact prompt, approval fingerprint,
+// planning placeholder run/history, and copy/preview inputs after an edit.
+func (m *Model) syncBriefPrompt() {
+	if m.brief == nil {
+		return
+	}
+	m.prompt = m.executionPrompt()
+	if m.run != nil && !m.running && m.pendingResume == nil {
+		rb := m.brief.Clone()
+		m.run.Brief = &rb
+		m.run.Prompt = m.prompt
+		m.run.PromptHash = event.Hash(m.prompt)
+		m.run.Status = state.StatusReady
+		m.run.UpdatedAt = m.now()
+		m.saveRunQuiet()
+	}
+}
+
+func (m *Model) undoBriefChange() (bool, string) {
+	if len(m.briefUndo) == 0 {
+		return false, "Nothing to undo"
+	}
+	entry := m.briefUndo[len(m.briefUndo)-1]
+	m.briefUndo = m.briefUndo[:len(m.briefUndo)-1]
+	m.brief = cloneBriefPtr(entry.Brief)
+	m.plannerBrief = cloneBriefPtr(entry.PlannerBrief)
+	m.prevPlannerBrief = cloneBriefPtr(entry.PrevPlannerBrief)
+	m.briefVersion++
+	m.invalidateApproval("brief undo: " + entry.Label)
+	m.syncBriefPrompt()
+	return true, fmt.Sprintf("Undid %s (brief v%d)", entry.Label, m.briefVersion)
+}
+
 func equalBrief(a, b *brief.Brief) bool {
 	if a == nil || b == nil {
 		return a == b
@@ -627,6 +730,12 @@ func (m *Model) updateBrief(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.brief = &cp
 		m.enterApproval()
 		return m, nil
+	case "u":
+		if ok, msg := m.undoBriefChange(); ok {
+			return m, m.setStatus(msg)
+		} else {
+			return m, m.setStatus(msg)
+		}
 	case "r":
 		if m.brief == nil {
 			return m, nil
@@ -643,10 +752,10 @@ func (m *Model) updateBrief(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.brief == nil {
 			return m, nil
 		}
-		if err := app.CopyToClipboard(m.brief.Render()); err != nil {
+		if err := app.CopyToClipboard(m.executionPrompt()); err != nil {
 			return m, m.setError(err.Error())
 		}
-		return m, m.setStatus("Copied the exact prompt to the clipboard")
+		return m, m.setStatus("Copied the exact execution prompt to the clipboard")
 	case "s":
 		if m.brief == nil {
 			return m, nil
@@ -706,7 +815,7 @@ func (m *Model) saveBrief() tea.Cmd {
 	}
 	dir := filepath.Join(m.opt.Paths.DataDir, "briefs")
 	path := filepath.Join(dir, m.run.ID+".md")
-	if err := storage.AtomicWriteFile(path, []byte(m.brief.Render()), 0o600); err != nil {
+	if err := storage.AtomicWriteFile(path, []byte(m.executionPrompt()), 0o600); err != nil {
 		return m.setError("save brief: " + err.Error())
 	}
 	return m.setStatus("Brief saved: " + path)
@@ -792,7 +901,7 @@ func (m *Model) viewBrief() string {
 	for _, l := range wrapPlain(note, max(8, m.w-2)) {
 		body = append(body, noteStyle.Render(l))
 	}
-	hints := "↑↓ field · e edit · a approve · r revise · d diff · c copy · s save · p payload · esc cancel"
+	hints := "↑↓ field · e edit · u undo · a approve · h hands-free · r revise · d diff · c copy · s save · p payload · esc cancel"
 	return m.frame(body, hints)
 }
 
@@ -810,21 +919,12 @@ func (m *Model) updateBriefEdit(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if err := cp.Validate(); err != nil {
 			return m, m.setError(err.Error())
 		}
-		worked := m.brief
-		m.brief = &cp
-		if !equalBrief(worked, m.brief) {
+		if !equalBrief(m.brief, &cp) {
+			m.pushBriefUndo("edit " + string(m.editField))
+			m.brief = &cp
 			m.briefVersion++
-			m.approvalDirty = true
-			m.approvalReason = "brief edited (" + string(m.editField) + ")"
-			m.prompt = m.brief.Render()
-			if m.run != nil {
-				rb := m.brief.Clone()
-				m.run.Brief = &rb
-				m.run.Prompt = m.prompt
-				m.run.PromptHash = event.Hash(m.prompt)
-				m.run.Status = state.StatusReady
-				m.saveRunQuiet()
-			}
+			m.invalidateApproval("brief edited (" + string(m.editField) + ")")
+			m.syncBriefPrompt()
 		}
 		m.editor.Focus(false)
 		m.mode = ModeBrief
@@ -1227,18 +1327,7 @@ func (m *Model) viewPreview() string {
 // ---- Approval ----
 
 func (m *Model) enterApproval() {
-	if m.pendingResume != nil {
-		old := m.pendingResume
-		base := old.Prompt
-		if old.Brief == nil || (m.brief != nil && m.brief.Render() != old.Brief.Render()) {
-			if m.brief != nil {
-				base = m.brief.Render()
-			}
-		}
-		m.prompt = app.ResumePrompt(base, true)
-	} else if m.brief != nil {
-		m.prompt = m.brief.Render()
-	}
+	m.prompt = m.executionPrompt()
 	m.approvalScroll = 0
 	m.mode = ModeApproval
 	m.errMsg = ""
@@ -1330,7 +1419,13 @@ func (m *Model) approvalMeta() []string {
 	out = append(out, m.metaWrapped("Agent              ", agent, "")...)
 	out = append(out, m.metaWrapped("Working directory  ", m.workspace, "")...)
 	out = append(out, m.metaWrapped("Permissions        ", permNote, "")...)
-	out = append(out, m.metaWrapped("Auto-commit        ", onOff(m.svc.Settings.AutoCommit), " (off by default; commits only changed paths after a completed run · policy "+gitPolicyLabel(m.svc.Settings)+")")...)
+	policy := gitPolicyLabel(m.svc.Settings)
+	effectiveAuto := policy != settings.GitPolicyOff && !m.isDemoExecution()
+	autoNote := " (off by default; commits only changed paths after a completed run · policy " + policy + ")"
+	if m.isDemoExecution() {
+		autoNote = " (off by default; offline demo writes nothing · policy off)"
+	}
+	out = append(out, m.metaWrapped("Auto-commit        ", onOff(effectiveAuto), autoNote)...)
 	setupNote := m.handsFreeSummary()
 	if m.approvalHash != "" {
 		setupNote += " · approval " + m.shortApprovalHash(m.approvalHash)
@@ -1379,11 +1474,15 @@ func (m *Model) updateApproval(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.tickSeq++
 		return m, m.startRun(m.tickSeq)
+	case "u":
+		if ok, msg := m.undoBriefChange(); ok {
+			m.enterApproval()
+			return m, m.setStatus(msg)
+		} else {
+			return m, m.setStatus(msg)
+		}
 	case "h":
 		msg := m.toggleHandsFree()
-		m.approvalHash = m.approvalFingerprint()
-		m.approvalDirty = false
-		m.approvalReason = ""
 		return m, m.setStatus(msg)
 	case "m":
 		m.openModelPicker(ModeApproval)
@@ -1436,7 +1535,7 @@ func (m *Model) viewApproval() string {
 		// a line that would be clipped away.
 		win[len(win)-1] = m.st.Subtle.Render(clipPlain("↓ more below — pgdown to scroll", max(8, m.w)))
 	}
-	hints := "enter approve & run · h hands-free · ↑↓/pgup/pgdn scroll · m model · g agent · w working dir · b brief · p payload · ? help · esc brief"
+	hints := "enter approve & run · u undo · h hands-free · ↑↓/pgup/pgdn scroll · m model · g agent · w working dir · b brief · p payload · ? help · esc brief"
 	return m.frame(win, hints)
 }
 
@@ -1523,8 +1622,14 @@ func (m *Model) viewWorkspace() string {
 // ---- Execution ----
 
 func (m *Model) startRun(tickSeq int) tea.Cmd {
+	if m.running {
+		return m.setError("A run is already in progress — press /run to view or /stop to cancel")
+	}
 	if m.brief == nil {
 		return m.setError("no brief to execute")
+	}
+	if err := m.brief.Validate(); err != nil {
+		return m.setError(err.Error())
 	}
 	demo := m.isDemoExecution()
 	if !demo && m.model == "" {
@@ -1938,10 +2043,10 @@ func (m *Model) executeCommandFrom(id string, ret Mode) (tea.Model, tea.Cmd) {
 		if m.brief == nil {
 			return m, m.setError("No brief to copy")
 		}
-		if err := app.CopyToClipboard(m.brief.Render()); err != nil {
+		if err := app.CopyToClipboard(m.executionPrompt()); err != nil {
 			return m, m.setError(err.Error())
 		}
-		return m, m.setStatus("Copied the exact prompt to the clipboard")
+		return m, m.setStatus("Copied the exact execution prompt to the clipboard")
 	case "save":
 		if m.brief == nil {
 			return m, m.setError("No brief to save")
@@ -1953,6 +2058,7 @@ func (m *Model) executeCommandFrom(id string, ret Mode) (tea.Model, tea.Cmd) {
 		m.brief = nil
 		m.plannerBrief = nil
 		m.prevPlannerBrief = nil
+		m.briefUndo = nil
 		m.transcript = nil
 		m.questions = nil
 		m.task = ""
@@ -1969,6 +2075,7 @@ func (m *Model) executeCommandFrom(id string, ret Mode) (tea.Model, tea.Cmd) {
 		m.transcript = []planner.Turn{{Role: "user", Text: m.task}}
 		m.plannerBrief = nil
 		m.prevPlannerBrief = nil
+		m.briefUndo = nil
 		m.brief = nil
 		m.questions = nil
 		m.pendingResume = nil
@@ -2003,16 +2110,20 @@ func (m *Model) executeCommand(id string, arg string) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) saveRunQuiet() {
-	run := m.run
+	saved := map[string]bool{}
+	save := func(run *state.Run) {
+		if run == nil || saved[run.ID] {
+			return
+		}
+		saved[run.ID] = true
+		var transcript []byte
+		if m.svc.Settings.Privacy.Transcripts {
+			transcript = app.SanitizeTranscript(run)
+		}
+		_ = m.svc.SaveRun(run, transcript)
+	}
+	save(m.run)
 	if m.running && m.activeRun != nil {
-		run = m.activeRun
+		save(m.activeRun)
 	}
-	if run == nil {
-		return
-	}
-	var transcript []byte
-	if m.svc.Settings.Privacy.Transcripts {
-		transcript = app.SanitizeTranscript(run)
-	}
-	_ = m.svc.SaveRun(run, transcript)
 }

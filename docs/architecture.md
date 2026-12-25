@@ -37,11 +37,13 @@ approval, and reports only observed evidence from OpenCode and Git.
    automatically.
 3. **Brief review** — the brief is editable (title, objective, scope,
    out-of-scope, constraints, ordered steps, acceptance criteria, tests, commit
-   policy, assumptions) with revision via planner, diff, copy, save, and cancel.
+   policy, assumptions, risks, final-report guidance) with direct edits, undo,
+   revision via planner, change diff, copy/save of the exact execution prompt,
+   and cancel.
    Generated text is always treated as data.
 4. **Approval** — approval shows the exact final prompt, destination model,
    agent, working directory, permissions, Git policy, setup mode, planner and
-   context, plus a binding hash over all material inputs (including planner
+   context paths and contents, trust state, resume target, plus a binding hash over all material inputs (including planner
    model and concurrency). Any change (brief edit, revision, model, agent,
    working dir, settings, trust, planner, context, setup mode) marks approval
    dirty and requires reconfirmation. The approved hash, `GitPolicy`, and

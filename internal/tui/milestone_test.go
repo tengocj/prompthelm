@@ -113,14 +113,21 @@ func TestApprovalBindingHashInvalidationAndPersistence(t *testing.T) {
 	}
 	h1 := m.approvalHash
 
-	// Hands-free toggle changes the material configuration and rebinds.
+	// Hands-free toggle changes the material configuration and requires an
+	// explicit reconfirmation before rebinding the hash.
 	sendAndPump(m, "h")
-	if !m.handsFreeEnabled() || m.approvalDirty {
+	if !m.handsFreeEnabled() || !m.approvalDirty {
 		t.Fatalf("approval h toggle: enabled=%v dirty=%v", m.handsFreeEnabled(), m.approvalDirty)
 	}
-	h2 := m.approvalHash
+	h2 := m.approvalFingerprint()
 	if h2 == "" || h2 == h1 {
 		t.Fatalf("hands-free did not alter approval fingerprint: %q -> %q", h1, h2)
+	}
+	if m.approvalHash != h1 {
+		t.Fatalf("toggle silently rebound approval hash: %q -> %q", h1, m.approvalHash)
+	}
+	if !strings.Contains(plainView(m), "Changed since last review") {
+		t.Fatalf("hands-free toggle missing reconfirm warning:\n%s", plainView(m))
 	}
 
 	// Destination model choice invalidates the reviewed approval.

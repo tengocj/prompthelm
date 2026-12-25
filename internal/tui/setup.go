@@ -8,6 +8,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/prompthelm/prompthelm/internal/app"
 	"github.com/prompthelm/prompthelm/internal/redact"
 	"github.com/prompthelm/prompthelm/internal/settings"
 	"github.com/prompthelm/prompthelm/internal/state"
@@ -95,8 +96,9 @@ func (m *Model) toggleHandsFree() string {
 	}
 	if m.run != nil && !m.running {
 		m.run.HandsFree = m.handsFreeEnabled()
+		m.saveRunQuiet()
 	}
-	if m.brief != nil {
+	if m.brief != nil && (m.approvalHash != "" || m.mode == ModeApproval) {
 		m.invalidateApproval("setup mode changed")
 	}
 	return "Setup mode: " + m.handsFreeSummary()
@@ -118,15 +120,48 @@ func (m *Model) approvalFingerprint() string {
 		concurrency = m.svc.Settings.Concurrency
 	}
 	ctx := strings.Join(m.selectedContextPaths(), "\n")
+	contextDigest := ""
+	contextErr := ""
+	if len(m.selected) > 0 {
+		if files, err := app.ReadContextFiles(workspace, m.selectedContextPaths()); err != nil {
+			contextErr = err.Error()
+		} else {
+			ch := sha256.New()
+			for _, f := range files {
+				ch.Write([]byte(f.Path))
+				ch.Write([]byte{0})
+				ch.Write(f.Content)
+				ch.Write([]byte{0})
+			}
+			contextDigest = hex.EncodeToString(ch.Sum(nil))
+		}
+	}
 	prompt := m.prompt
 	if prompt == "" && m.brief != nil {
 		prompt = m.brief.Render()
 	}
+	trusted := false
+	projectOK := false
+	if m.svc != nil {
+		trusted = m.svc.Trusted
+		projectOK = m.svc.ProjectOK
+	}
+	resumeID, resumeSession := "", ""
+	resumeFlag := false
+	if m.pendingResume != nil {
+		resumeID = m.pendingResume.ID
+		resumeSession = m.pendingResume.SessionID
+		resumeFlag = true
+	}
 	h := sha256.New()
 	for _, part := range []string{
 		prompt, model, agent, workspace, perm, gitPolicy, planner,
-		m.plannerModel, ctx, fmt.Sprintf("hf=%t", m.handsFreeEnabled()),
+		m.plannerModel, ctx, contextDigest, contextErr,
+		fmt.Sprintf("hf=%t", m.handsFreeEnabled()),
 		fmt.Sprintf("conc=%d", concurrency),
+		fmt.Sprintf("trusted=%t", trusted),
+		fmt.Sprintf("project=%t", projectOK),
+		fmt.Sprintf("resume=%t", resumeFlag), resumeID, resumeSession,
 	} {
 		h.Write([]byte(part))
 		h.Write([]byte{0})

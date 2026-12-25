@@ -2296,13 +2296,22 @@ func (m *Model) prepareResume(r *state.Run) (tea.Model, tea.Cmd) {
 	if r.Brief != nil {
 		cp := r.Brief.Clone()
 		m.brief = &cp
-		m.plannerBrief = &cp
+		m.plannerBrief = cloneBriefPtr(&cp)
 	} else {
-		b := &brief.Brief{Title: "Resume " + r.ID, Objective: r.Prompt, CommitPolicy: "Do not commit. Leave changes in the working tree for review."}
+		b := &brief.Brief{
+			Title:     "Resume " + r.ID,
+			Objective: r.Prompt,
+			Steps: []string{
+				"Inspect the previous run output and workspace state.",
+				"Continue only the remaining approved work.",
+				"Verify with relevant tests.",
+			},
+			AcceptanceCriteria: []string{"Remaining approved work is completed and verified without replaying completed mutations."},
+			CommitPolicy:       brief.CommitPolicyText(gitPolicyLabel(m.svc.Settings)),
+		}
 		b.Normalize()
 		m.brief = b
-		cp := b.Clone()
-		m.plannerBrief = &cp
+		m.plannerBrief = cloneBriefPtr(b)
 	}
 	ws := r.Workspace
 	if ws == "" {
@@ -2343,14 +2352,13 @@ func (m *Model) prepareResume(r *state.Run) (tea.Model, tea.Cmd) {
 	m.agent = r.AgentName
 	m.task = r.Task
 	m.prevPlannerBrief = nil
+	m.briefUndo = nil
 	m.pendingResume = r
 	m.briefVersion++
-	m.prompt = app.ResumePrompt(r.Prompt, true)
-	if r.Prompt == "" {
-		m.prompt = app.ResumePrompt(m.brief.Render(), true)
-	}
+	m.prompt = m.executionPrompt()
 	m.approvalDirty = false
 	m.approvalReason = ""
+	m.approvalHash = m.approvalFingerprint()
 	m.approvalScroll = 0
 	m.mode = ModeApproval
 	m.errMsg = ""
