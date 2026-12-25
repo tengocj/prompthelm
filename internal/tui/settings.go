@@ -18,7 +18,7 @@ func globalSettingDefs() []settingDef {
 		{Key: "planner", Label: "Planner", Kind: "cycle", Cycle: []string{"codex", "claude", "demo", ""}, Hint: "Planning adapter (empty auto-selects demo). Only one planner is required."},
 		{Key: "planner_model", Label: "Planner model", Kind: "text", Hint: "Optional model passed to the planner CLI; empty uses its default."},
 		{Key: "executor_model", Label: "Destination model", Kind: "model", Hint: "OpenCode provider/model (IDs with multiple slashes are kept verbatim; #variant supported)."},
-		{Key: "executor_agent", Label: "Executor agent", Kind: "agent", Hint: "OpenCode agent name; empty uses its default primary agent."},
+		{Key: "executor_agent", Label: "Executor agent", Kind: "agent", Hint: "auto routes from discovered OpenCode capabilities; pick an agent to override; empty uses its default primary."},
 		{Key: "permissions", Label: "Permissions", Kind: "cycle", Cycle: []string{settings.PermissionsStandard, settings.PermissionsAuto}, Hint: "standard omits --auto (non-interactive runs auto-reject asks); auto passes --auto."},
 		{Key: "git_policy", Label: "Git commit policy", Kind: "cycle", Cycle: settings.GitPolicies(), Hint: "off keeps changes uncommitted; end commits changed paths after a completed run; step commits at observed step boundaries."},
 		{Key: "workspace", Label: "Default workspace", Kind: "text", Hint: "Directory used as default working directory; empty uses the launch cwd."},
@@ -71,8 +71,11 @@ func (m *Model) globalSettingValue(key string) (raw string, display string) {
 		}
 		return g.ExecutorModel, g.ExecutorModel
 	case "executor_agent":
+		if g.ExecutorAgent == settings.AgentAuto {
+			return settings.AgentAuto, "auto (capability routing)"
+		}
 		if g.ExecutorAgent == "" {
-			return "", "(default)"
+			return "", "(default primary)"
 		}
 		return g.ExecutorAgent, g.ExecutorAgent
 	case "permissions":
@@ -148,9 +151,15 @@ func (m *Model) repoSettingValue(key string) (isOverride bool, display string) {
 		return false, "(inherit: " + effOr(eff.ExecutorModel, "none") + ")"
 	case "executor_agent":
 		if p.ExecutorAgent != nil {
+			if *p.ExecutorAgent == settings.AgentAuto {
+				return true, "auto (capability routing)"
+			}
+			if *p.ExecutorAgent == "" {
+				return true, "(default primary)"
+			}
 			return true, *p.ExecutorAgent
 		}
-		return false, "(inherit: " + effOr(eff.ExecutorAgent, "default") + ")"
+		return false, "(inherit: " + effOr(eff.ExecutorAgent, "default primary") + ")"
 	case "permissions":
 		if p.Permissions != nil {
 			return true, *p.Permissions

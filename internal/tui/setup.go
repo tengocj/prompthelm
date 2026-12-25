@@ -188,6 +188,7 @@ func (m *Model) approvalFingerprint() string {
 		fmt.Sprintf("project=%t", projectOK),
 		fmt.Sprintf("resume=%t", resumeFlag), resumeID, resumeSession,
 		m.steerFollowUp, m.continuationMode, m.continuationReason,
+		routingPolicyLabel(m.agent), m.currentRouting().ConsentEvidence(),
 	} {
 		h.Write([]byte(part))
 		h.Write([]byte{0})

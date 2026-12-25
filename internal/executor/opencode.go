@@ -70,26 +70,76 @@ func ParseModels(stdout string) []Model {
 	return out
 }
 
+// Permission is one OpenCode agent permission rule from `opencode debug
+// agents`: an action (for example "edit" or "shell") on an optional resource
+// with an effect of "allow", "ask", or "deny".
+type Permission struct {
+	Action   string `json:"action"`
+	Resource string `json:"resource,omitempty"`
+	Effect   string `json:"effect"`
+}
+
 // AgentInfo is one OpenCode agent discovered at runtime.
 type AgentInfo struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Description string `json:"description,omitempty"`
-	Mode        string `json:"mode,omitempty"`
-	Hidden      bool   `json:"hidden,omitempty"`
+	ID          string       `json:"id"`
+	Name        string       `json:"name"`
+	Description string       `json:"description,omitempty"`
+	Mode        string       `json:"mode,omitempty"`
+	Hidden      bool         `json:"hidden,omitempty"`
+	Permissions []Permission `json:"permissions,omitempty"`
+}
+
+// parseAgentPermissions tolerantly normalizes the permissions field of one
+// discovered agent. Missing, null, non-array, and malformed entries are
+// ignored rather than failing discovery for the whole agent. Action and
+// effect are lower-cased and trimmed; all strings are redacted/sanitized.
+func parseAgentPermissions(raw json.RawMessage) []Permission {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil
+	}
+	out := make([]Permission, 0, len(items))
+	for _, item := range items {
+		var p struct {
+			Action   string `json:"action"`
+			Resource string `json:"resource"`
+			Effect   string `json:"effect"`
+		}
+		if err := json.Unmarshal(item, &p); err != nil {
+			continue
+		}
+		action := strings.ToLower(redact.SanitizeLine(p.Action))
+		resource := redact.SanitizeLine(p.Resource)
+		effect := strings.ToLower(redact.SanitizeLine(p.Effect))
+		if action == "" && resource == "" && effect == "" {
+			continue
+		}
+		out = append(out, Permission{Action: action, Resource: resource, Effect: effect})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // ParseAgents parses `opencode debug agents` JSON. It tolerates leading log
 // lines (even ones containing brackets) before the JSON array and objects
-// wrapping an "agents" array.
+// wrapping an "agents" array. Agent mode is normalized to lower-case trimmed
+// text (a missing mode is preserved as empty), and permissions are parsed
+// safely with redaction.
 func ParseAgents(data []byte) ([]AgentInfo, error) {
 	s := redact.StripANSI(string(data))
 	type rawAgent struct {
-		ID          string `json:"id"`
-		Name        string `json:"name"`
-		Description string `json:"description"`
-		Mode        string `json:"mode"`
-		Hidden      bool   `json:"hidden"`
+		ID          string          `json:"id"`
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		Mode        string          `json:"mode"`
+		Hidden      bool            `json:"hidden"`
+		Permissions json.RawMessage `json:"permissions"`
 	}
 	normalize := func(raw []rawAgent) []AgentInfo {
 		out := make([]AgentInfo, 0, len(raw))
@@ -104,9 +154,31 @@ func ParseAgents(data []byte) ([]AgentInfo, error) {
 			if a.Name == "" {
 				a.Name = a.ID
 			}
-			out = append(out, AgentInfo{ID: a.ID, Name: a.Name, Description: redact.SanitizeLine(a.Description), Mode: redact.SanitizeLine(a.Mode), Hidden: a.Hidden})
+			out = append(out, AgentInfo{
+				ID:          a.ID,
+				Name:        a.Name,
+				Description: redact.SanitizeLine(a.Description),
+				Mode:        strings.ToLower(redact.SanitizeLine(a.Mode)),
+				Hidden:      a.Hidden,
+				Permissions: parseAgentPermissions(a.Permissions),
+			})
 		}
 		return out
+	}
+	decodeAgents := func(items []json.RawMessage) ([]AgentInfo, bool) {
+		raw := make([]rawAgent, 0, len(items))
+		for _, item := range items {
+			var a rawAgent
+			if err := json.Unmarshal(item, &a); err != nil {
+				continue
+			}
+			raw = append(raw, a)
+		}
+		out := normalize(raw)
+		if len(items) > 0 && len(out) == 0 {
+			return out, false
+		}
+		return out, true
 	}
 	var lastErr error
 	sawCandidate := false
@@ -117,18 +189,24 @@ func ParseAgents(data []byte) ([]AgentInfo, error) {
 		dec := json.NewDecoder(strings.NewReader(s[i:]))
 		if s[i] == '[' {
 			sawCandidate = true
-			var raw []rawAgent
-			if err := dec.Decode(&raw); err == nil {
-				return normalize(raw), nil
+			var items []json.RawMessage
+			if err := dec.Decode(&items); err == nil {
+				if agents, ok := decodeAgents(items); ok {
+					return agents, nil
+				}
+				lastErr = errors.New("agent discovery returned no usable agents")
 			} else {
 				lastErr = err
 			}
 		} else {
 			var wrap struct {
-				Agents []rawAgent `json:"agents"`
+				Agents []json.RawMessage `json:"agents"`
 			}
 			if err := dec.Decode(&wrap); err == nil && wrap.Agents != nil {
-				return normalize(wrap.Agents), nil
+				if agents, ok := decodeAgents(wrap.Agents); ok {
+					return agents, nil
+				}
+				lastErr = errors.New("agent discovery returned no usable agents")
 			}
 		}
 	}

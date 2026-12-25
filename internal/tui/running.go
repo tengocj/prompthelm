@@ -2110,6 +2110,13 @@ func (m *Model) openAgentPicker(returnMod Mode) {
 		m.pickerReturn = ModeHome
 	}
 	rows := m.agentPickRows()
+	m.agentPickIdx = 0
+	for i, r := range rows {
+		if r.ID == m.agent && (r.ID != "" || m.agent == "") && (i > 0 || m.agent == settings.AgentAuto) {
+			m.agentPickIdx = i
+			break
+		}
+	}
 	if m.agentPickIdx >= len(rows) {
 		m.agentPickIdx = max(0, len(rows)-1)
 	}
@@ -2138,7 +2145,10 @@ type agentPickRow struct {
 }
 
 func (m *Model) agentPickRows() []agentPickRow {
-	rows := []agentPickRow{{ID: "", Name: "(default agent)", Description: "Use OpenCode's default primary agent"}}
+	rows := []agentPickRow{
+		{ID: settings.AgentAuto, Name: "Auto (capability routing)", Description: "Choose from fresh OpenCode agent discovery; falls back/asks when stale or missing"},
+		{ID: "", Name: "(default primary)", Description: "Manual: pass no --agent override"},
+	}
 	q := strings.ToLower(strings.TrimSpace(m.agentFilterStr))
 	for _, a := range m.agents {
 		if q != "" && !strings.Contains(strings.ToLower(a.ID+" "+a.Name+" "+a.Description), q) {
@@ -2221,7 +2231,7 @@ func (m *Model) chooseAgent(rows []agentPickRow) (tea.Model, tea.Cmd) {
 	chosen := rows[m.agentPickIdx]
 	label := chosen.ID
 	if label == "" {
-		label = "(default agent)"
+		label = "(default primary)"
 	}
 	if m.pickerReturn == ModeSettings {
 		if err := m.applySetting("executor_agent", chosen.ID); err != nil {

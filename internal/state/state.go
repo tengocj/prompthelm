@@ -185,6 +185,14 @@ type Run struct {
 	ExecutorModel      string              `json:"executor_model,omitempty"`
 	Provider           string              `json:"provider,omitempty"`
 	AgentName          string              `json:"agent_name,omitempty"`
+	AgentPolicy        string              `json:"agent_policy,omitempty"` // auto or manual
+	AgentRationale     string              `json:"agent_rationale,omitempty"`
+	RoutingEvidence    []string            `json:"routing_evidence,omitempty"`
+	ProposedRoles      []string            `json:"proposed_roles,omitempty"`
+	QueueBatchID       string              `json:"queue_batch_id,omitempty"`
+	QueueItemID        string              `json:"queue_item_id,omitempty"`
+	QueueOutcome       string              `json:"queue_outcome,omitempty"`
+	QueueBatchSummary  string              `json:"queue_batch_summary,omitempty"`
 	Permissions        string              `json:"permissions,omitempty"`
 	Concurrency        int                 `json:"concurrency,omitempty"`
 	AutoCommit         bool                `json:"auto_commit,omitempty"`

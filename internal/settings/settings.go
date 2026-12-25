@@ -36,6 +36,11 @@ const (
 	GitPolicyStep = "step"
 )
 
+// AgentAuto asks PromptHelm to choose an executor agent from discovered
+// OpenCode capabilities instead of using a fixed agent name. An empty value
+// remains the legacy manual "OpenCode default primary" choice.
+const AgentAuto = "auto"
+
 // Privacy controls local persistence and redaction. Telemetry is off by
 // default and reserved (no network telemetry is implemented).
 type Privacy struct {
@@ -64,11 +69,13 @@ type Retention struct {
 
 // Settings is the validated global preference document.
 type Settings struct {
-	Version       int             `json:"version"`
-	Planner       string          `json:"planner"`
-	PlannerModel  string          `json:"planner_model,omitempty"`
-	ExecutorModel string          `json:"executor_model,omitempty"`
-	ExecutorAgent string          `json:"executor_agent,omitempty"`
+	Version       int    `json:"version"`
+	Planner       string `json:"planner"`
+	PlannerModel  string `json:"planner_model,omitempty"`
+	ExecutorModel string `json:"executor_model,omitempty"`
+	// No omitempty: explicit "" is the manual default primary and must round-trip
+	// distinctly from the legacy omitted field (which loads as Auto).
+	ExecutorAgent string          `json:"executor_agent"`
 	Permissions   string          `json:"permissions"`
 	Workspace     string          `json:"workspace,omitempty"`
 	AutoCommit    bool            `json:"auto_commit"`
@@ -88,19 +95,20 @@ type Settings struct {
 // transcripts off, telemetry off, permissions standard.
 func Defaults() Settings {
 	return Settings{
-		Version:      1,
-		Planner:      "",
-		Permissions:  PermissionsStandard,
-		AutoCommit:   false,
-		GitPolicy:    GitPolicyOff,
-		Concurrency:  0,
-		LogLevel:     "info",
-		Privacy:      Privacy{Transcripts: false, Telemetry: false},
-		Display:      Display{Theme: "harbor", Compact: false},
-		Keys:         Keys{Palette: "ctrl+k", Help: "?"},
-		Retention:    Retention{MaxRuns: 50, MaxEvents: 2000, MaxDiskMB: 8},
-		Favorites:    []string{},
-		TrustedRepos: map[string]bool{},
+		Version:       1,
+		Planner:       "",
+		ExecutorAgent: AgentAuto,
+		Permissions:   PermissionsStandard,
+		AutoCommit:    false,
+		GitPolicy:     GitPolicyOff,
+		Concurrency:   0,
+		LogLevel:      "info",
+		Privacy:       Privacy{Transcripts: false, Telemetry: false},
+		Display:       Display{Theme: "harbor", Compact: false},
+		Keys:          Keys{Palette: "ctrl+k", Help: "?"},
+		Retention:     Retention{MaxRuns: 50, MaxEvents: 2000, MaxDiskMB: 8},
+		Favorites:     []string{},
+		TrustedRepos:  map[string]bool{},
 	}
 }
 
@@ -225,6 +233,10 @@ func (s *Settings) Normalize() {
 	if s.Permissions == "" {
 		s.Permissions = d.Permissions
 	}
+	// Older settings documents predating capability-based routing omit the
+	// agent field: LoadGlobal unmarshals into Defaults(), so the omitted field
+	// keeps Auto. An explicit empty string remains the manual OpenCode default
+	// primary choice (no --agent override).
 	if s.GitPolicy == "" {
 		if s.AutoCommit {
 			s.GitPolicy = GitPolicyEnd

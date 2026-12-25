@@ -71,9 +71,12 @@ type Options struct {
 }
 
 type probeDoneMsg struct {
-	caps     map[string]planner.Capabilities
-	openCode executor.Capabilities
-	err      error
+	caps       map[string]planner.Capabilities
+	openCode   executor.Capabilities
+	err        error
+	agents     []executor.AgentInfo
+	agentsErr  error
+	agentsDone bool
 }
 
 type loginDoneMsg struct {
@@ -276,6 +279,9 @@ type Model struct {
 	agentsErr      string
 	agentsLoading  bool
 	agentsReq      int
+	agentsLoaded   bool
+	agentsStale    bool
+	agentsSig      string
 	agentFilterStr string
 	agentPickIdx   int
 	agentPickZones []clickZone
@@ -506,7 +512,14 @@ func (m *Model) probeCmd() tea.Cmd {
 		caps[settings.PlannerClaude] = planner.NewClaude().Probe(ctx)
 		caps[settings.PlannerDemo] = planner.NewDemo().Probe(ctx)
 		oc := executor.Probe(ctx)
-		return probeDoneMsg{caps: caps, openCode: oc}
+		var agents []executor.AgentInfo
+		var agentsErr error
+		agentsDone := false
+		if oc.Installed {
+			agents, agentsErr = executor.DiscoverAgents(ctx)
+			agentsDone = true
+		}
+		return probeDoneMsg{caps: caps, openCode: oc, agents: agents, agentsErr: agentsErr, agentsDone: agentsDone}
 	}
 }
 
@@ -600,6 +613,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.openCode = msg.openCode
 		m.probeErr = msg.err
+		if msg.agentsDone {
+			m.applyAgentDiscovery(msg.agents, msg.agentsErr)
+		} else if prev := m.agentsSig; prev != "" && prev != openCodeSignature(m.openCode) && len(m.agents) > 0 {
+			// Binary/provider capabilities changed after the last discovery.
+			m.agentsStale = true
+		}
 		return m, nil
 
 	case loginDoneMsg:
@@ -704,16 +723,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.agentsLoading = false
-		if msg.err != nil {
-			m.agentsErr = msg.err.Error()
-			if len(m.agents) == 0 {
-				m.agents = nil
-			}
-		} else {
-			m.agentsErr = ""
-			m.agents = msg.agents
-			m.agentPickIdx = 0
-		}
+		m.applyAgentDiscovery(msg.agents, msg.err)
+		m.agentPickIdx = 0
 		return m, nil
 
 	case diffDoneMsg:

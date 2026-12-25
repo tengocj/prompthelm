@@ -82,6 +82,44 @@ func TestSaveLoadGlobalRestrictiveAndCorruptRecovery(t *testing.T) {
 	}
 }
 
+func TestExecutorAgentExplicitEmptyRoundTripsDistinctFromAuto(t *testing.T) {
+	dir := t.TempDir()
+	// Defaults persist Auto explicitly rather than omitting the field.
+	if err := SaveGlobal(dir, Defaults()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadGlobal(dir)
+	if err != nil || got.ExecutorAgent != AgentAuto {
+		t.Fatalf("defaults round trip agent=%q err=%v", got.ExecutorAgent, err)
+	}
+	// Explicit empty is the manual OpenCode default primary and must survive a
+	// save/load cycle rather than reverting to Auto.
+	s := Defaults()
+	s.ExecutorAgent = ""
+	if err := SaveGlobal(dir, s); err != nil {
+		t.Fatal(err)
+	}
+	got, err = LoadGlobal(dir)
+	if err != nil || got.ExecutorAgent != "" {
+		t.Fatalf("explicit empty round trip agent=%q err=%v", got.ExecutorAgent, err)
+	}
+	// A legacy settings document that omits executor_agent loads as Auto.
+	legacy := `{"version":1,"planner":"demo","permissions":"standard"}`
+	if err := os.WriteFile(GlobalPath(dir), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = LoadGlobal(dir)
+	if err != nil || got.ExecutorAgent != AgentAuto {
+		t.Fatalf("legacy omitted agent=%q err=%v", got.ExecutorAgent, err)
+	}
+	// A repository override can explicitly select the default primary.
+	empty := ""
+	merged, err := ApplyProject(Defaults(), Project{ExecutorAgent: &empty})
+	if err != nil || merged.ExecutorAgent != "" {
+		t.Fatalf("project default primary override agent=%q err=%v", merged.ExecutorAgent, err)
+	}
+}
+
 func TestProjectOverridesAndTrust(t *testing.T) {
 	ws := t.TempDir()
 	base := Defaults()

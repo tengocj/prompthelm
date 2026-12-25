@@ -19,6 +19,7 @@ import (
 	"github.com/prompthelm/prompthelm/internal/git"
 	"github.com/prompthelm/prompthelm/internal/planner"
 	"github.com/prompthelm/prompthelm/internal/redact"
+	"github.com/prompthelm/prompthelm/internal/routing"
 	"github.com/prompthelm/prompthelm/internal/settings"
 	"github.com/prompthelm/prompthelm/internal/state"
 	"github.com/prompthelm/prompthelm/internal/storage"
@@ -323,9 +324,18 @@ func (m *Model) viewHome() string {
 	if m.isDemoExecution() {
 		model = "demo/synthetic (offline)"
 	}
-	agent := m.agent
-	if agent == "" {
-		agent = "(default)"
+	route := m.currentRouting()
+	agent, agentNote := routingAgentDisplay(m.agent, "demo/synthetic", route)
+	shortAgentNote := ""
+	switch {
+	case routing.IsAuto(m.agent) && route.Mode == routing.ModeAsk:
+		shortAgentNote = " · auto needs discovery"
+	case routing.IsAuto(m.agent) && route.Mode == routing.ModeFallback:
+		shortAgentNote = " · auto fallback"
+	case routing.IsAuto(m.agent):
+		shortAgentNote = " · auto"
+	default:
+		shortAgentNote = " · manual"
 	}
 	ctx := fmt.Sprintf("%d file(s) · %s", len(m.selected), humanSize(m.selectedBytes()))
 	policy := "permissions " + m.svc.Settings.Permissions + " · Git mode " + gitModeSummary(gitPolicyLabel(m.svc.Settings))
@@ -341,7 +351,7 @@ func (m *Model) viewHome() string {
 		body = append(body, m.homeMeta("Executor", "OpenCode · "+ocGlyph+" "+shortOC, "")...)
 		body = append(body, m.homeMeta("Workspace", displayWorkspacePath(m.workspace), "")...)
 		body = append(body, m.homeMeta("Model", model, "")...)
-		body = append(body, m.homeMeta("Agent", agent, "")...)
+		body = append(body, m.homeMeta("Agent", agent, shortAgentNote)...)
 		body = append(body, m.homeMeta("Context", ctx+" · /context", "")...)
 		body = append(body, m.homeMeta("Policy", policy, "")...)
 		if m.handsFreeEnabled() || m.handsFreeScope() != "global" {
@@ -353,7 +363,7 @@ func (m *Model) viewHome() string {
 		body = append(body, m.homeMeta("Executor", "OpenCode", " · "+ocGlyph+" "+ocLine)...)
 		body = append(body, m.homeMeta("Workspace", displayWorkspacePath(m.workspace), "")...)
 		body = append(body, m.homeMeta("Model", model, " · /model to change")...)
-		body = append(body, m.homeMeta("Agent", agent, " · /agents to choose")...)
+		body = append(body, m.homeMeta("Agent", agent, agentNote+" · /agents to choose")...)
 		body = append(body, m.homeMeta("Context", ctx, " · /context to choose · planner reads only selected files")...)
 		body = append(body, m.homeMeta("Policy", policy, "")...)
 		if m.handsFreeEnabled() || m.handsFreeScope() != "global" {
@@ -2047,9 +2057,19 @@ func (m *Model) approvalMeta() []string {
 	} else if model == "" {
 		model = "▲ none selected — press m to choose a model"
 	}
-	agent := m.agent
-	if agent == "" {
-		agent = "(default agent)"
+	route := m.currentRouting()
+	agent, agentNote := routingAgentDisplay(m.agent, "demo/synthetic", route)
+	// Keep the top summary compact so every material execution field remains
+	// visible at 64x20; full routing rationale/evidence follows the prompt.
+	switch {
+	case route.Mode == routing.ModeAsk:
+		agentNote = " · auto needs discovery"
+	case route.Mode == routing.ModeFallback:
+		agentNote = " · auto fallback"
+	case routing.IsAuto(m.agent):
+		agentNote = " · auto"
+	default:
+		agentNote = " · manual"
 	}
 	perm := m.svc.Settings.Permissions
 	permNote := "standard · OpenCode non-interactive auto-rejects permission asks"
@@ -2057,7 +2077,7 @@ func (m *Model) approvalMeta() []string {
 		permNote = "auto · --auto (tools run without asking)"
 	}
 	out = append(out, m.metaWrapped("Destination model  ", model, "")...)
-	out = append(out, m.metaWrapped("Agent              ", agent, "")...)
+	out = append(out, m.metaWrapped("Agent              ", agent, agentNote)...)
 	out = append(out, m.metaWrapped("Working directory  ", m.workspace, "")...)
 	out = append(out, m.metaWrapped("Permissions        ", permNote, "")...)
 	policy := gitPolicyLabel(m.svc.Settings)
@@ -2086,10 +2106,21 @@ func (m *Model) approvalMeta() []string {
 	}
 	return out
 }
+func (m *Model) approvalRoutingLines() []string {
+	if m.brief == nil {
+		return nil
+	}
+	width := max(8, m.w-2)
+	route := m.currentRouting()
+	out := []string{"", m.st.Heading.Render("Routing decision (proposed before execution)")}
+	out = append(out, m.routingApprovalLines(width, route)...)
+	return out
+}
+
 func (m *Model) updateApproval(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	promptLines := m.approvalPromptLines()
-	// title (1) + metadata + blank (1) + prompt lines - viewport height.
-	maxScroll := 1 + len(m.approvalMeta()) + 1 + len(promptLines) - m.bodyHeight()
+	// title (1) + metadata + blank (1) + prompt lines + routing details.
+	maxScroll := 1 + len(m.approvalMeta()) + 1 + len(promptLines) + len(m.approvalRoutingLines()) - m.bodyHeight()
 	if maxScroll < 0 {
 		maxScroll = 0
 	}
@@ -2107,6 +2138,12 @@ func (m *Model) updateApproval(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		if !m.isDemoExecution() && m.model == "" {
 			return m, m.setError("Choose a destination model first — press m")
+		}
+		if route := m.currentRouting(); route.Mode == routing.ModeAsk {
+			// Auto routing never guesses when discovery is stale or only
+			// subagent candidates exist: refresh and ask for a choice.
+			m.invalidateApproval("auto agent routing needs fresh discovery")
+			return m, tea.Batch(m.setError("Auto agent routing needs fresh discovery ("+route.Reason+") — press g to choose or refresh agents"), m.discoverAgentsCmd())
 		}
 		// Rebind the exact fingerprint the operator approved; startRun
 		// persists it with the run.
@@ -2175,6 +2212,7 @@ func (m *Model) viewApproval() string {
 	for _, l := range m.approvalPromptLines() {
 		body = append(body, l)
 	}
+	body = append(body, m.approvalRoutingLines()...)
 	mh := m.bodyHeight()
 	win, off := viewport(body, m.approvalScroll, mh)
 	m.approvalScroll = off
@@ -2359,7 +2397,8 @@ func (m *Model) startRun(tickSeq int) tea.Cmd {
 	}
 	prov, _, _ := executor.ParseModelID(run.ExecutorModel)
 	run.Provider = prov
-	run.AgentName = m.agent
+	route := m.currentRouting()
+	applyRoutingToRun(run, m.agent, route)
 	run.Permissions = m.svc.Settings.Permissions
 	run.Concurrency = m.svc.Settings.Concurrency
 	run.GitPolicy = gitPolicyLabel(m.svc.Settings)
