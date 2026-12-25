@@ -1,0 +1,616 @@
+package executor
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+)
+
+const fakeOpencodeScript = `#!/bin/sh
+cmd="$1"
+if [ -n "$cmd" ]; then shift; fi
+case "$cmd" in
+  session)
+    if [ "${1:-}" = "list" ]; then
+      if [ -n "${FAKE_ARGS_FILE:-}" ]; then
+        printf '%s\n' "session" "$@" > "$FAKE_ARGS_FILE"
+      fi
+      if [ -n "${FAKE_ERROR:-}" ]; then
+        printf '%s\n' "$FAKE_ERROR" >&2
+        exit "${FAKE_EXIT:-1}"
+      fi
+      if [ -n "${FAKE_SLEEP:-}" ]; then
+        sleep "$FAKE_SLEEP"
+      fi
+      cat "${FAKE_LIST_FILE:-/dev/null}"
+      exit "${FAKE_EXIT:-0}"
+    fi
+    ;;
+  export)
+    if [ -n "${FAKE_ARGS_FILE:-}" ]; then
+      printf '%s\n' "export" "$@" > "$FAKE_ARGS_FILE"
+    fi
+    if [ -n "${FAKE_ERROR:-}" ]; then
+      printf '%s\n' "$FAKE_ERROR" >&2
+      exit "${FAKE_EXIT:-1}"
+    fi
+    if [ -n "${FAKE_EXPORT_SLEEP:-}" ]; then
+      sleep "$FAKE_EXPORT_SLEEP"
+    fi
+    cat "${FAKE_EXPORT_FILE:-/dev/null}"
+    exit "${FAKE_EXIT:-0}"
+    ;;
+  serve)
+    port=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --port) shift; port="${1:-}"; shift ;;
+        *) shift ;;
+      esac
+    done
+    if [ -n "${FAKE_SERVE_PID_FILE:-}" ]; then
+      printf '%s\n' "$$" > "$FAKE_SERVE_PID_FILE"
+    fi
+    if [ "${FAKE_SERVE_EXIT:-0}" = "1" ]; then
+      printf '%s\n' "${FAKE_SERVE_ERROR:-serve failed}" >&2
+      exit 1
+    fi
+    if [ "${FAKE_SERVE_NO_URL:-0}" != "1" ]; then
+      printf 'opencode server listening on http://127.0.0.1:%s\n' "$port"
+    fi
+    if [ "${FAKE_SERVE_STUBBORN:-0}" = "1" ]; then
+      trap '' TERM
+    fi
+    while :; do
+      sleep 1
+    done
+    ;;
+esac
+exit 0
+`
+
+func installFakeOpencode(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "opencode")
+	if err := os.WriteFile(path, []byte(fakeOpencodeScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func writeTempFile(t *testing.T, name, content string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func readLines(t *testing.T, path string) []string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := strings.TrimRight(string(data), "\n")
+	if s == "" {
+		return nil
+	}
+	return strings.Split(s, "\n")
+}
+
+func readPID(t *testing.T, path string) int {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil {
+		t.Fatalf("parse pid %q: %v", string(data), err)
+	}
+	return pid
+}
+
+func waitProcessGone(t *testing.T, pid int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		err := syscall.Kill(pid, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("process %d still alive (kill(0) err=%v)", pid, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestParseSessionsArray(t *testing.T) {
+	ws := t.TempDir()
+	linkDir := t.TempDir()
+	link := filepath.Join(linkDir, "ws-link")
+	if err := os.Symlink(ws, link); err != nil {
+		t.Fatal(err)
+	}
+	fixture := `INFO loading sessions
+[
+  {"id":"s1","title":"First","directory":"` + ws + `","parentID":"root","updated":1700000000000,"tokens":{"input":10,"output":20,"reasoning":5,"cache":{"read":3,"write":2}},"cost":0.0123},
+  {"id":"s2","title":"Second","location":{"directory":"` + link + `"},"parent_id":"p1","updatedAt":"2024-01-02T03:04:05Z","tokens":{"input":1,"output":2}},
+  {"id":"s3","title":"Other","directory":"/elsewhere","updated":1699999999000},
+  {"id":"s4","title":"No dir","updated":1700000001000}
+]`
+	got, err := ParseSessions([]byte(fixture), ws)
+	if err != nil {
+		t.Fatalf("ParseSessions: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("got %d sessions, want 3: %+v", len(got), got)
+	}
+	if got[0].ID != "s2" || got[1].ID != "s4" || got[2].ID != "s1" {
+		t.Fatalf("order = %s,%s,%s; want s2,s4,s1", got[0].ID, got[1].ID, got[2].ID)
+	}
+	if got[0].ParentID != "p1" || !got[0].UpdatedAt.Equal(time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)) {
+		t.Fatalf("s2 fields: %+v", got[0])
+	}
+	if got[0].Directory == "" || got[0].InputTokens != 1 || got[0].OutputTokens != 2 {
+		t.Fatalf("s2 usage/directory: %+v", got[0])
+	}
+	s1 := got[2]
+	if s1.Title != "First" || s1.ParentID != "root" || s1.InputTokens != 10 || s1.OutputTokens != 20 || s1.ReasoningTokens != 5 || s1.CacheReadTokens != 3 || s1.CacheWriteTokens != 2 || s1.CostUSD != 0.0123 {
+		t.Fatalf("s1 fields: %+v", s1)
+	}
+	if !s1.UpdatedAt.Equal(time.UnixMilli(1700000000000).UTC()) {
+		t.Fatalf("s1 updated = %v", s1.UpdatedAt)
+	}
+	if got[1].Title != "No dir" || got[1].Directory != "" {
+		t.Fatalf("s4 fields: %+v", got[1])
+	}
+}
+
+func TestParseSessionsWrappersDedupAndTies(t *testing.T) {
+	fixture := `{"data":[
+	  {"id":"dup","title":"old","updated":1000000000000},
+	  {"id":"dup","title":"new","updated":1700000000000},
+	  {"id":"tieA","title":"A","updated":1600000000000},
+	  {"id":"tieB","title":"B","updated":1600000000000},
+	  {"id":"old","title":"Old","updated":1500000000000}
+	]}`
+	got, err := ParseSessions([]byte(fixture), "")
+	if err != nil {
+		t.Fatalf("ParseSessions data: %v", err)
+	}
+	if len(got) != 4 {
+		t.Fatalf("got %d sessions, want 4", len(got))
+	}
+	if got[0].ID != "dup" || got[0].Title != "new" {
+		t.Fatalf("dedup/newest failed: %+v", got[0])
+	}
+	if got[1].ID != "tieA" || got[2].ID != "tieB" {
+		t.Fatalf("stable tie order failed: %s,%s", got[1].ID, got[2].ID)
+	}
+	if got[3].ID != "old" {
+		t.Fatalf("oldest = %+v", got[3])
+	}
+
+	wrapped := "\x1b[32m{\"sessions\":[{\"id\":\"w1\",\"title\":\"Wrapped\"}]}\x1b[0m"
+	got, err = ParseSessions([]byte(wrapped), "")
+	if err != nil || len(got) != 1 || got[0].ID != "w1" || got[0].Title != "Wrapped" {
+		t.Fatalf("sessions wrapper: got=%+v err=%v", got, err)
+	}
+
+	empty, err := ParseSessions([]byte("not json at all"), "")
+	if err == nil {
+		t.Fatalf("invalid JSON should error, got %+v", empty)
+	}
+	blank, err := ParseSessions([]byte("  \n"), "")
+	if err != nil || len(blank) != 0 || blank == nil {
+		t.Fatalf("blank input: got=%#v err=%v", blank, err)
+	}
+}
+
+func TestDiscoverSessionsArgsAndScope(t *testing.T) {
+	installFakeOpencode(t)
+	ws := t.TempDir()
+	argsFile := filepath.Join(t.TempDir(), "args.txt")
+	listFile := filepath.Join(t.TempDir(), "list.json")
+	t.Setenv("FAKE_ARGS_FILE", argsFile)
+	t.Setenv("FAKE_LIST_FILE", listFile)
+	fixture := `[
+	  {"id":"in-ws","title":"Workspace","directory":"` + ws + `","updated":1700000000000},
+	  {"id":"via-dotdot","title":"Clean","directory":"` + filepath.Join(ws, "sub", "..") + `","updated":1700000001000},
+	  {"id":"no-dir","title":"Missing dir","updated":1700000002000},
+	  {"id":"other","title":"Other","directory":"/some/other/place","updated":1700000003000}
+	]`
+	if err := os.WriteFile(listFile, []byte(fixture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := DiscoverSessions(context.Background(), ws, 7)
+	if err != nil {
+		t.Fatalf("DiscoverSessions: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("got %d sessions, want 3: %+v", len(got), got)
+	}
+	if got[0].ID != "no-dir" || got[1].ID != "via-dotdot" || got[2].ID != "in-ws" {
+		t.Fatalf("order/filter: %+v", got)
+	}
+	args := readLines(t, argsFile)
+	want := []string{"session", "list", "--format", "json", "--max-count", "7"}
+	if strings.Join(args, "|") != strings.Join(want, "|") {
+		t.Fatalf("args = %v, want %v", args, want)
+	}
+
+	if err := os.WriteFile(listFile, []byte("[]"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		limit int
+		want  string
+	}{
+		{0, "20"},
+		{-5, "20"},
+		{1, "1"},
+		{100, "100"},
+		{250, "100"},
+	}
+	for _, tc := range cases {
+		got, err := DiscoverSessions(context.Background(), ws, tc.limit)
+		if err != nil {
+			t.Fatalf("limit %d: %v", tc.limit, err)
+		}
+		if len(got) != 0 || got == nil {
+			t.Fatalf("empty result for limit %d = %#v", tc.limit, got)
+		}
+		args := readLines(t, argsFile)
+		if len(args) < 6 || args[4] != "--max-count" || args[5] != tc.want {
+			t.Fatalf("limit %d args = %v, want max-count %s", tc.limit, args, tc.want)
+		}
+	}
+}
+
+func TestDiscoverSessionsErrors(t *testing.T) {
+	t.Run("missing CLI", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		_, err := DiscoverSessions(context.Background(), t.TempDir(), 5)
+		if err == nil || !strings.Contains(err.Error(), "opencode not found") {
+			t.Fatalf("missing CLI err = %v", err)
+		}
+	})
+	t.Run("nonzero exit sanitized", func(t *testing.T) {
+		installFakeOpencode(t)
+		t.Setenv("FAKE_ERROR", "boom token=supersecret123")
+		t.Setenv("FAKE_EXIT", "3")
+		_, err := DiscoverSessions(context.Background(), t.TempDir(), 5)
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "session list failed") || !strings.Contains(msg, "boom") {
+			t.Fatalf("err = %q", msg)
+		}
+		if strings.Contains(msg, "supersecret123") || !strings.Contains(msg, "[REDACTED]") {
+			t.Fatalf("error not redacted: %q", msg)
+		}
+	})
+	t.Run("context timeout", func(t *testing.T) {
+		installFakeOpencode(t)
+		t.Setenv("FAKE_SLEEP", "5")
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_, err := DiscoverSessions(ctx, t.TempDir(), 5)
+		if err == nil || !strings.Contains(err.Error(), "timed out") {
+			t.Fatalf("timeout err = %v", err)
+		}
+		if time.Since(start) > 5*time.Second {
+			t.Fatalf("cancellation took too long: %v", time.Since(start))
+		}
+	})
+}
+
+func TestFetchSession(t *testing.T) {
+	installFakeOpencode(t)
+	ws := t.TempDir()
+	argsFile := filepath.Join(t.TempDir(), "args.txt")
+	exportFile := filepath.Join(t.TempDir(), "export.json")
+	t.Setenv("FAKE_ARGS_FILE", argsFile)
+	t.Setenv("FAKE_EXPORT_FILE", exportFile)
+	fixture := `{
+	  "info": {
+	    "id": "ses_abc",
+	    "title": "Nested session",
+	    "directory": "` + ws + `",
+	    "parentID": "parent_1",
+	    "time": {"updated": 1700000000123},
+	    "cost": 0.42,
+	    "tokens": {"input": 100, "output": 50, "reasoning": 7, "cache": {"read": 10, "write": 3}}
+	  },
+	  "messages": [
+	    {"info": {"id": "msg_1", "tokens": {"input": 999}}},
+	    {"info": {"id": "msg_2", "cost": 9.5}}
+	  ]
+	}`
+	if err := os.WriteFile(exportFile, []byte(fixture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := FetchSession(context.Background(), ws, "ses_abc")
+	if err != nil {
+		t.Fatalf("FetchSession: %v", err)
+	}
+	if info.ID != "ses_abc" || info.Title != "Nested session" || info.Directory != ws || info.ParentID != "parent_1" {
+		t.Fatalf("fields: %+v", info)
+	}
+	if info.InputTokens != 100 || info.OutputTokens != 50 || info.ReasoningTokens != 7 || info.CacheReadTokens != 10 || info.CacheWriteTokens != 3 || info.CostUSD != 0.42 {
+		t.Fatalf("usage fields: %+v", info)
+	}
+	if !info.UpdatedAt.Equal(time.UnixMilli(1700000000123).UTC()) {
+		t.Fatalf("updated = %v", info.UpdatedAt)
+	}
+	if info.Source != "export" {
+		t.Fatalf("source = %q", info.Source)
+	}
+	args := readLines(t, argsFile)
+	if strings.Join(args, "|") != "export|ses_abc" {
+		t.Fatalf("args = %v", args)
+	}
+
+	// Fallback ID and missing directory are tolerated.
+	if err := os.WriteFile(exportFile, []byte(`{"info":{"title":"No id or dir","tokens":{"input":4}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err = FetchSession(context.Background(), ws, "ses_fallback")
+	if err != nil {
+		t.Fatalf("fallback export: %v", err)
+	}
+	if info.ID != "ses_fallback" || info.Title != "No id or dir" || info.InputTokens != 4 || info.Directory != "" {
+		t.Fatalf("fallback fields: %+v", info)
+	}
+
+	// Different workspace is rejected.
+	if err := os.WriteFile(exportFile, []byte(`{"id":"ses_other","info":{"title":"Other","directory":"/different/workspace"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = FetchSession(context.Background(), ws, "ses_other")
+	if err == nil || !strings.Contains(err.Error(), "scoped to another workspace") {
+		t.Fatalf("workspace mismatch err = %v", err)
+	}
+}
+
+func TestFetchSessionValidationAndErrors(t *testing.T) {
+	installFakeOpencode(t)
+	ws := t.TempDir()
+	argsFile := filepath.Join(t.TempDir(), "args.txt")
+	t.Setenv("FAKE_ARGS_FILE", argsFile)
+	for _, id := range []string{"", "   ", "-dash", "bad\nid", "bad\tid", "bad\x7fid"} {
+		if err := os.Remove(argsFile); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if _, err := FetchSession(context.Background(), ws, id); err == nil {
+			t.Fatalf("session ID %q should be rejected", id)
+		}
+		if _, err := os.Stat(argsFile); err == nil {
+			t.Fatalf("session ID %q ran a command", id)
+		}
+	}
+
+	t.Run("export failure", func(t *testing.T) {
+		installFakeOpencode(t)
+		t.Setenv("FAKE_ERROR", "export exploded")
+		t.Setenv("FAKE_EXIT", "2")
+		_, err := FetchSession(context.Background(), t.TempDir(), "ses_x")
+		if err == nil || !strings.Contains(err.Error(), "export failed") || !strings.Contains(err.Error(), "export exploded") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("export timeout", func(t *testing.T) {
+		installFakeOpencode(t)
+		t.Setenv("FAKE_EXPORT_SLEEP", "5")
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+		_, err := FetchSession(ctx, t.TempDir(), "ses_x")
+		if err == nil || !strings.Contains(err.Error(), "timed out") {
+			t.Fatalf("timeout err = %v", err)
+		}
+	})
+}
+
+func TestFetchSessionHTTP(t *testing.T) {
+	ws := t.TempDir()
+	pathCh := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pathCh <- r.URL.EscapedPath()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"info":{"id":"ses/http id","title":"HTTP session","directory":"`+ws+`","updated":1700000000000,"cost":1.5,"tokens":{"input":5,"output":6,"reasoning":1,"cache":{"read":2,"write":3}}},"messages":[]}`)
+	}))
+	defer srv.Close()
+
+	info, err := FetchSessionHTTP(context.Background(), srv.URL+"/", "ses/http id")
+	if err != nil {
+		t.Fatalf("FetchSessionHTTP: %v", err)
+	}
+	if got := <-pathCh; got != "/api/session/ses%2Fhttp%20id" {
+		t.Fatalf("escaped path = %q", got)
+	}
+	if info.ID != "ses/http id" || info.Title != "HTTP session" || info.Directory != ws || info.Source != "api" {
+		t.Fatalf("fields: %+v", info)
+	}
+	if info.InputTokens != 5 || info.OutputTokens != 6 || info.ReasoningTokens != 1 || info.CacheReadTokens != 2 || info.CacheWriteTokens != 3 || info.CostUSD != 1.5 {
+		t.Fatalf("usage: %+v", info)
+	}
+	if !info.UpdatedAt.Equal(time.UnixMilli(1700000000000).UTC()) {
+		t.Fatalf("updated = %v", info.UpdatedAt)
+	}
+
+	if _, err := FetchSessionHTTP(context.Background(), srv.URL, "-bad"); err == nil {
+		t.Fatal("invalid session ID should be rejected")
+	}
+
+	t.Run("non-2xx", func(t *testing.T) {
+		bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, "no such session")
+		}))
+		defer bad.Close()
+		_, err := FetchSessionHTTP(context.Background(), bad.URL, "ses_missing")
+		if err == nil || !strings.Contains(err.Error(), "HTTP 404") || !strings.Contains(err.Error(), "no such session") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("oversized", func(t *testing.T) {
+		big := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, strings.Repeat("x", sessionOutputLimit+8))
+		}))
+		defer big.Close()
+		_, err := FetchSessionHTTP(context.Background(), big.URL, "ses_big")
+		if err == nil || !strings.Contains(err.Error(), "exceeds") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("timeout", func(t *testing.T) {
+		var wg sync.WaitGroup
+		wg.Add(1)
+		slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer wg.Done()
+			<-r.Context().Done()
+		}))
+		defer slow.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer cancel()
+		_, err := FetchSessionHTTP(ctx, slow.URL, "ses_slow")
+		if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("timeout err = %v", err)
+		}
+		wg.Wait()
+	})
+}
+
+func TestStartOwnedServerAndClose(t *testing.T) {
+	installFakeOpencode(t)
+	ws := t.TempDir()
+	pidFile := filepath.Join(t.TempDir(), "serve.pid")
+	t.Setenv("FAKE_SERVE_PID_FILE", pidFile)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	srv, err := StartOwnedServer(ctx, ws)
+	if err != nil {
+		t.Fatalf("StartOwnedServer: %v", err)
+	}
+	if !strings.HasPrefix(srv.URL, "http://127.0.0.1:") {
+		t.Fatalf("URL = %q", srv.URL)
+	}
+	port, err := strconv.Atoi(strings.TrimPrefix(srv.URL, "http://127.0.0.1:"))
+	if err != nil || port <= 0 {
+		t.Fatalf("URL port invalid: %q", srv.URL)
+	}
+	pid := readPID(t, pidFile)
+	if err := syscall.Kill(pid, 0); err != nil {
+		t.Fatalf("serve process %d not alive: %v", pid, err)
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	waitProcessGone(t, pid, 2*time.Second)
+}
+
+func TestOwnedServerCloseStubborn(t *testing.T) {
+	installFakeOpencode(t)
+	pidFile := filepath.Join(t.TempDir(), "serve.pid")
+	t.Setenv("FAKE_SERVE_PID_FILE", pidFile)
+	t.Setenv("FAKE_SERVE_STUBBORN", "1")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	srv, err := StartOwnedServer(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("StartOwnedServer: %v", err)
+	}
+	pid := readPID(t, pidFile)
+	if err := srv.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	waitProcessGone(t, pid, 2*time.Second)
+}
+
+func TestStartOwnedServerErrorsAndReap(t *testing.T) {
+	t.Run("missing CLI", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		_, err := StartOwnedServer(context.Background(), t.TempDir())
+		if err == nil || !strings.Contains(err.Error(), "opencode not found") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("exits early", func(t *testing.T) {
+		installFakeOpencode(t)
+		pidFile := filepath.Join(t.TempDir(), "serve.pid")
+		t.Setenv("FAKE_SERVE_PID_FILE", pidFile)
+		t.Setenv("FAKE_SERVE_EXIT", "1")
+		t.Setenv("FAKE_SERVE_ERROR", "serve boom token=supersecret123")
+		_, err := StartOwnedServer(context.Background(), t.TempDir())
+		if err == nil || !strings.Contains(err.Error(), "exited before becoming ready") || !strings.Contains(err.Error(), "serve boom") {
+			t.Fatalf("err = %v", err)
+		}
+		if strings.Contains(err.Error(), "supersecret123") || !strings.Contains(err.Error(), "[REDACTED]") {
+			t.Fatalf("error not redacted: %v", err)
+		}
+		pid := readPID(t, pidFile)
+		waitProcessGone(t, pid, 2*time.Second)
+	})
+	t.Run("context timeout reaps process", func(t *testing.T) {
+		installFakeOpencode(t)
+		pidFile := filepath.Join(t.TempDir(), "serve.pid")
+		t.Setenv("FAKE_SERVE_PID_FILE", pidFile)
+		t.Setenv("FAKE_SERVE_NO_URL", "1")
+		ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+		defer cancel()
+		_, err := StartOwnedServer(ctx, t.TempDir())
+		if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v", err)
+		}
+		pid := readPID(t, pidFile)
+		waitProcessGone(t, pid, 3*time.Second)
+	})
+}
+
+func TestWithOwnedServer(t *testing.T) {
+	installFakeOpencode(t)
+	pidFile := filepath.Join(t.TempDir(), "serve.pid")
+	t.Setenv("FAKE_SERVE_PID_FILE", pidFile)
+	sentinel := errors.New("callback failed")
+	called := false
+	err := WithOwnedServer(context.Background(), t.TempDir(), func(baseURL string) error {
+		called = true
+		if !strings.HasPrefix(baseURL, "http://127.0.0.1:") {
+			t.Errorf("baseURL = %q", baseURL)
+		}
+		return sentinel
+	})
+	if !called {
+		t.Fatal("callback not called")
+	}
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("joined err = %v", err)
+	}
+	waitProcessGone(t, readPID(t, pidFile), 2*time.Second)
+
+	err = WithOwnedServer(context.Background(), t.TempDir(), nil)
+	if err != nil {
+		t.Fatalf("nil callback err = %v", err)
+	}
+	waitProcessGone(t, readPID(t, pidFile), 2*time.Second)
+}
