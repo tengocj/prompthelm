@@ -53,6 +53,7 @@ const (
 	ModeTrust      Mode = "trust"
 	ModeSummary    Mode = "summary"
 	ModeSessions   Mode = "sessions"
+	ModeLogs       Mode = "logs"
 )
 
 // Options configures the TUI model.
@@ -119,8 +120,23 @@ type sessionsDoneMsg struct {
 }
 type sessionEvidenceMsg struct {
 	runID string
+	reqID int
 	info  executor.SessionInfo
 	err   error
+}
+type stepEvidenceMsg struct {
+	runID string
+	index int
+	ev    app.StepEvidence
+}
+type finalizeDoneMsg struct {
+	run     *state.Run
+	persist bool
+}
+
+type stepEvidenceTask struct {
+	runID string
+	index int
 }
 type tickMsg struct{ seq int }
 type clearStatusMsg struct{ seq int }
@@ -201,6 +217,7 @@ type Model struct {
 	activeRun      *state.Run // live run receiving events, may differ from viewed
 	runBase        git.Snapshot
 	stepBase       git.Snapshot
+	stepBases      map[string]git.Snapshot
 	runEvCh        chan event.Event
 	cancelRun      context.CancelFunc
 	running        bool
@@ -291,6 +308,9 @@ type Model struct {
 
 	// end summary / sessions
 	summaryReturn   Mode
+	logsReturn      Mode
+	logsText        string
+	logsScroll      int
 	sessions        []executor.SessionInfo
 	sessionsErr     string
 	sessionsLoading bool
@@ -299,7 +319,22 @@ type Model struct {
 	sessionsReturn  Mode
 	sessionInfo     *executor.SessionInfo
 	sessionErr      string
+	sessionErrRunID string
+	sessionEvReq    int
+	sessionsScope   string
+	sessionZones    []clickZone
+	summaryScroll   int
 	lastClickZone   string
+	lastClickAt     time.Time
+	lastClickMode   Mode
+	lastClickKind   string
+
+	// async per-step Git evidence queue (serialized; never blocks Update)
+	stepQueue        []stepEvidenceTask
+	stepEvidenceBusy bool
+	stepPendingKeys  map[string]bool
+	finalizing       bool
+	finalizingRun    *state.Run
 }
 
 // New constructs the TUI model, loading settings and observing the workspace.
@@ -559,11 +594,15 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if active == nil || (msg.runID != "" && msg.runID != active.ID) {
 			return m, nil
 		}
-		m.ingestEvent(active, msg.ev)
-		if m.runEvCh != nil {
-			return m, m.waitRunEvent(m.runEvCh, active.ID)
+		stepCmd := m.ingestEvent(active, msg.ev)
+		var cmds []tea.Cmd
+		if stepCmd != nil {
+			cmds = append(cmds, stepCmd)
 		}
-		return m, nil
+		if m.runEvCh != nil {
+			cmds = append(cmds, m.waitRunEvent(m.runEvCh, active.ID))
+		}
+		return m, tea.Batch(cmds...)
 
 	case execClosedMsg:
 		active := m.activeRun
@@ -646,6 +685,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.sessionsLoading = false
 		if msg.err != nil {
 			m.sessionsErr = msg.err.Error()
+			// Never leave a stale list from a different request/scope on
+			// screen alongside a discovery error.
+			m.sessions = nil
+			m.sessionIdx = 0
+			m.sessionZones = nil
 		} else {
 			m.sessionsErr = ""
 			m.sessions = msg.sessions
@@ -653,11 +697,47 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case stepEvidenceMsg:
+		return m, m.applyStepEvidenceMsg(msg)
+
+	case finalizeDoneMsg:
+		m.finalizing = false
+		run := msg.run
+		if run == nil {
+			return m, nil
+		}
+		if m.finalizingRun != nil && m.finalizingRun.ID == run.ID {
+			*m.finalizingRun = *run
+			run = m.finalizingRun
+			m.finalizingRun = nil
+		} else if m.run != nil && m.run.ID == run.ID {
+			*m.run = *run
+			run = m.run
+		} else if m.activeRun != nil && m.activeRun.ID == run.ID {
+			*m.activeRun = *run
+			run = m.activeRun
+		}
+		var transcript []byte
+		if m.svc.Settings.Privacy.Transcripts {
+			transcript = app.SanitizeTranscript(run)
+		}
+		_ = m.svc.SaveRun(run, transcript)
+		m.reloadRuns()
+		return m, m.finishRunStatus(run)
+
 	case sessionEvidenceMsg:
-		m.sessionErr = ""
+		if msg.reqID != 0 && msg.reqID != m.sessionEvReq {
+			// A newer session-evidence request superseded this response.
+			return m, nil
+		}
 		if msg.err != nil {
 			m.sessionErr = redact.SanitizeLine(msg.err.Error())
+			m.sessionErrRunID = msg.runID
 			return m, nil
+		}
+		if m.sessionErrRunID == "" || m.sessionErrRunID == msg.runID {
+			m.sessionErr = ""
+			m.sessionErrRunID = ""
 		}
 		info := msg.info
 		m.sessionInfo = &info
@@ -669,10 +749,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if run != nil && run.ID == msg.runID {
 			applySessionEvidence(run, info)
+			run.Summary = run.BuildSummary(m.now())
 			if m.run != nil && m.run.ID == run.ID {
 				m.saveRunQuiet()
 			} else {
 				_ = m.svc.SaveRun(run, nil)
+			}
+			if m.mode == ModeSummary && m.run != nil && m.run.ID == run.ID {
+				m.summaryScroll = 0
 			}
 		}
 		return m, nil
@@ -823,6 +907,8 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.updateSummary(msg)
 	case ModeSessions:
 		return m.updateSessions(msg)
+	case ModeLogs:
+		return m.updateLogs(msg)
 	}
 	return m, nil
 }
@@ -898,6 +984,8 @@ func (m *Model) modeLabel() string {
 		return "run summary"
 	case ModeSessions:
 		return "OpenCode sessions"
+	case ModeLogs:
+		return "run logs"
 	}
 	return string(m.mode)
 }
@@ -1094,6 +1182,8 @@ func (m *Model) View() string {
 		return m.viewSummary()
 	case ModeSessions:
 		return m.viewSessions()
+	case ModeLogs:
+		return m.viewLogs()
 	}
 	return ""
 }
@@ -1436,6 +1526,7 @@ var paletteItems = []paletteItem{
 	{"hands-free", "/hands-free", "Toggle setup mode (auto-plan, auto-approve, execute) for this session"},
 	{"summary", "/summary", "End-of-run summary, evidence, and action menu"},
 	{"sessions", "/sessions", "Discover workspace-scoped OpenCode sessions and usage"},
+	{"logs", "/logs", "Detailed sanitized run log (separate from run overview)"},
 	{"trust", "/trust", "Trust or untrust this repository's settings"},
 	{"stop", "/stop", "Cancel the active planning or execution"},
 	{"resume", "/resume", "Open runs and resume a session without replay"},
@@ -1669,8 +1760,9 @@ func (m *Model) viewHelp() string {
 	add("  approval: enter approve · u undo · h hands-free · m model · g agent · w dir · b brief · p payload · ↑↓/pg scroll")
 	add("  run: tab focus · ↑↓ select/scroll · enter drill · ←→/h/l fold agents · f filter · / search · x failure")
 	add("       s summary · d git diff · r runs · p payload · ctrl+c cancel · esc back")
-	add("  summary: enter/v run · d diff · r runs · n home · c copy · esc back")
+	add("  summary: ↑↓/pg scroll · enter/v run · d diff · r runs · n home · c copy · esc back")
 	add("  sessions: ↑↓ select · enter attach evidence to current run · r refresh · esc back")
+	add("  logs: ↑↓/pg scroll sanitized detailed log · esc back")
 	add("  lists: type to filter · ↑↓/pgup/pgdn/home/end move · enter select · esc back")
 	add("  mouse: click selects · double-click opens/chooses · star toggles favorite · wheel scrolls")
 	add("  onboarding: m model · s settings · h hands-free · l login · r probe · t trust")
@@ -1685,7 +1777,8 @@ func (m *Model) viewHelp() string {
 	add("  Test results are labelled reported unless run by Git/PromptHelm.")
 	add("  Commits and working-tree changes are Git-verified observations; step commits carry their step.")
 	add("  Usage/cost show unknown when the provider supplies none; step usage and scoped session totals are separate.")
-	add("  /sessions discovers workspace-scoped OpenCode sessions; attaching one records session evidence apart from streamed usage.")
+	add("  /sessions discovers workspace-verified OpenCode sessions; attaching one records session evidence apart from streamed usage.")
+	add("  /logs shows the detailed sanitized log separately within retention/privacy limits.")
 	add("  Summaries separate Completed (observed) from Remaining / unresolved and persist with the run.")
 	add("  No telemetry is sent; transcripts are opt-in.")
 	var wrapped []string

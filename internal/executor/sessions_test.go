@@ -157,11 +157,11 @@ func TestParseSessionsArray(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseSessions: %v", err)
 	}
-	if len(got) != 3 {
-		t.Fatalf("got %d sessions, want 3: %+v", len(got), got)
+	if len(got) != 2 {
+		t.Fatalf("got %d sessions, want 2: %+v", len(got), got)
 	}
-	if got[0].ID != "s2" || got[1].ID != "s4" || got[2].ID != "s1" {
-		t.Fatalf("order = %s,%s,%s; want s2,s4,s1", got[0].ID, got[1].ID, got[2].ID)
+	if got[0].ID != "s2" || got[1].ID != "s1" {
+		t.Fatalf("order = %s,%s; want s2,s1", got[0].ID, got[1].ID)
 	}
 	if got[0].ParentID != "p1" || !got[0].UpdatedAt.Equal(time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)) {
 		t.Fatalf("s2 fields: %+v", got[0])
@@ -169,15 +169,15 @@ func TestParseSessionsArray(t *testing.T) {
 	if got[0].Directory == "" || got[0].InputTokens != 1 || got[0].OutputTokens != 2 {
 		t.Fatalf("s2 usage/directory: %+v", got[0])
 	}
-	s1 := got[2]
+	s1 := got[1]
 	if s1.Title != "First" || s1.ParentID != "root" || s1.InputTokens != 10 || s1.OutputTokens != 20 || s1.ReasoningTokens != 5 || s1.CacheReadTokens != 3 || s1.CacheWriteTokens != 2 || s1.CostUSD != 0.0123 {
 		t.Fatalf("s1 fields: %+v", s1)
 	}
 	if !s1.UpdatedAt.Equal(time.UnixMilli(1700000000000).UTC()) {
 		t.Fatalf("s1 updated = %v", s1.UpdatedAt)
 	}
-	if got[1].Title != "No dir" || got[1].Directory != "" {
-		t.Fatalf("s4 fields: %+v", got[1])
+	if !got[0].ScopeVerified || !s1.ScopeVerified {
+		t.Fatalf("workspace scope not verified: %+v %+v", got[0], s1)
 	}
 }
 
@@ -242,10 +242,10 @@ func TestDiscoverSessionsArgsAndScope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DiscoverSessions: %v", err)
 	}
-	if len(got) != 3 {
-		t.Fatalf("got %d sessions, want 3: %+v", len(got), got)
+	if len(got) != 2 {
+		t.Fatalf("got %d sessions, want 2: %+v", len(got), got)
 	}
-	if got[0].ID != "no-dir" || got[1].ID != "via-dotdot" || got[2].ID != "in-ws" {
+	if got[0].ID != "via-dotdot" || got[1].ID != "in-ws" {
 		t.Fatalf("order/filter: %+v", got)
 	}
 	args := readLines(t, argsFile)
@@ -368,16 +368,23 @@ func TestFetchSession(t *testing.T) {
 		t.Fatalf("args = %v", args)
 	}
 
-	// Fallback ID and missing directory are tolerated.
-	if err := os.WriteFile(exportFile, []byte(`{"info":{"title":"No id or dir","tokens":{"input":4}}}`), 0o600); err != nil {
+	// Fallback ID is tolerated when the directory is verified.
+	if err := os.WriteFile(exportFile, []byte(`{"info":{"title":"No id","directory":"`+ws+`","tokens":{"input":4}}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	info, err = FetchSession(context.Background(), ws, "ses_fallback")
 	if err != nil {
 		t.Fatalf("fallback export: %v", err)
 	}
-	if info.ID != "ses_fallback" || info.Title != "No id or dir" || info.InputTokens != 4 || info.Directory != "" {
+	if info.ID != "ses_fallback" || info.Title != "No id" || info.InputTokens != 4 || info.Directory != ws || !info.ScopeVerified {
 		t.Fatalf("fallback fields: %+v", info)
+	}
+	// Missing directory cannot be verified as workspace-scoped.
+	if err := os.WriteFile(exportFile, []byte(`{"info":{"title":"No dir","tokens":{"input":4}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := FetchSession(context.Background(), ws, "ses_nodir"); err == nil || !strings.Contains(err.Error(), "no directory") {
+		t.Fatalf("missing directory err = %v", err)
 	}
 
 	// Different workspace is rejected.
@@ -395,7 +402,7 @@ func TestFetchSessionValidationAndErrors(t *testing.T) {
 	ws := t.TempDir()
 	argsFile := filepath.Join(t.TempDir(), "args.txt")
 	t.Setenv("FAKE_ARGS_FILE", argsFile)
-	for _, id := range []string{"", "   ", "-dash", "bad\nid", "bad\tid", "bad\x7fid"} {
+	for _, id := range []string{"", "   ", "-dash", "bad\nid", "bad\tid", "bad\x7fid", "bad id", "bad/id", "a..b", " ses"} {
 		if err := os.Remove(argsFile); err != nil && !os.IsNotExist(err) {
 			t.Fatal(err)
 		}
@@ -434,18 +441,18 @@ func TestFetchSessionHTTP(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		pathCh <- r.URL.EscapedPath()
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"info":{"id":"ses/http id","title":"HTTP session","directory":"`+ws+`","updated":1700000000000,"cost":1.5,"tokens":{"input":5,"output":6,"reasoning":1,"cache":{"read":2,"write":3}}},"messages":[]}`)
+		_, _ = io.WriteString(w, `{"info":{"id":"ses_http-id","title":"HTTP session","directory":"`+ws+`","updated":1700000000000,"cost":1.5,"tokens":{"input":5,"output":6,"reasoning":1,"cache":{"read":2,"write":3}}},"messages":[]}`)
 	}))
 	defer srv.Close()
 
-	info, err := FetchSessionHTTP(context.Background(), srv.URL+"/", "ses/http id")
+	info, err := FetchSessionHTTPForWorkspace(context.Background(), srv.URL+"/", ws, "ses_http-id")
 	if err != nil {
-		t.Fatalf("FetchSessionHTTP: %v", err)
+		t.Fatalf("FetchSessionHTTPForWorkspace: %v", err)
 	}
-	if got := <-pathCh; got != "/api/session/ses%2Fhttp%20id" {
+	if got := <-pathCh; got != "/api/session/ses_http-id" {
 		t.Fatalf("escaped path = %q", got)
 	}
-	if info.ID != "ses/http id" || info.Title != "HTTP session" || info.Directory != ws || info.Source != "api" {
+	if info.ID != "ses_http-id" || info.Title != "HTTP session" || info.Directory != ws || info.Source != "api" || !info.ScopeVerified {
 		t.Fatalf("fields: %+v", info)
 	}
 	if info.InputTokens != 5 || info.OutputTokens != 6 || info.ReasoningTokens != 1 || info.CacheReadTokens != 2 || info.CacheWriteTokens != 3 || info.CostUSD != 1.5 {

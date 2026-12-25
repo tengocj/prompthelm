@@ -29,7 +29,11 @@ func (m *Model) updateSummary(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.mode = ModeRunning
 		return m, nil
 	case "d":
-		return m.executeCommandFrom("diff", ModeRunning)
+		ret := m.summaryReturn
+		if ret == "" || ret == ModeSummary {
+			ret = ModeRunning
+		}
+		return m.executeCommandFrom("diff", ret)
 	case "r":
 		m.returnMod = ModeSummary
 		m.reloadRuns()
@@ -47,6 +51,23 @@ func (m *Model) updateSummary(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			return m, m.setStatus("Copied the run summary to the clipboard")
 		}
+	case "up", "k":
+		if m.summaryScroll > 0 {
+			m.summaryScroll--
+		}
+	case "down", "j":
+		m.summaryScroll++
+	case "pgup":
+		m.summaryScroll -= 6
+	case "pgdown", " ":
+		m.summaryScroll += 6
+	case "g":
+		m.summaryScroll = 0
+	case "end", "G":
+		m.summaryScroll = 1 << 20
+	}
+	if m.summaryScroll < 0 {
+		m.summaryScroll = 0
 	}
 	return m, nil
 }
@@ -55,23 +76,46 @@ func summaryText(run *state.Run) string {
 	if run == nil || run.Summary == nil {
 		return ""
 	}
+	clean := redact.SanitizeLine
 	s := run.Summary
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s — %s\n", run.ID, s.Headline)
+	fmt.Fprintf(&b, "%s — %s\n", clean(run.ID), clean(s.Headline))
+	fmt.Fprintf(&b, "status: %s\n", clean(s.Status))
+	fmt.Fprintf(&b, "changed %d · tests reported %d (pass %d · fail %d) · failed agents %d · commits %d\n",
+		s.ChangedFiles, s.TestsReported, s.TestsPassed, s.TestsFailed, s.FailedAgents, len(s.Commits))
 	for _, l := range s.Completed {
-		fmt.Fprintf(&b, "completed: %s\n", l)
+		fmt.Fprintf(&b, "completed: %s\n", clean(l))
 	}
 	for _, l := range s.Remaining {
-		fmt.Fprintf(&b, "remaining: %s\n", l)
+		fmt.Fprintf(&b, "remaining: %s\n", clean(l))
 	}
 	for _, l := range s.Commits {
-		fmt.Fprintf(&b, "commit: %s\n", l)
+		fmt.Fprintf(&b, "commit: %s\n", clean(l))
 	}
 	for _, l := range s.Uncommitted {
-		fmt.Fprintf(&b, "uncommitted: %s\n", l)
+		fmt.Fprintf(&b, "uncommitted: %s\n", clean(l))
 	}
 	for _, l := range s.Evidence {
-		fmt.Fprintf(&b, "evidence: %s\n", l)
+		fmt.Fprintf(&b, "evidence: %s\n", clean(l))
+	}
+	if run.Usage.Known() {
+		fmt.Fprintf(&b, "usage: %s · source %s\n", clean(strings.Join(usageBreakdown(run.Usage), " · ")), clean(orDash(run.Usage.Source)))
+	} else {
+		fmt.Fprintf(&b, "usage: tokens unknown · cost unknown (provider supplied none)\n")
+	}
+	if run.SessionUsage != nil && run.SessionUsage.Known() {
+		src := run.SessionSource
+		if src == "" {
+			src = "session"
+		}
+		fmt.Fprintf(&b, "session usage: %s · source %s (separate from streamed usage)\n", clean(strings.Join(usageBreakdown(*run.SessionUsage), " · ")), clean(src))
+	}
+	for _, t := range run.Tests {
+		status := clean(t.Status)
+		if !strings.Contains(strings.ToLower(status), "reported") {
+			status += " (reported)"
+		}
+		fmt.Fprintf(&b, "test: %s — %s\n", clean(t.Name), status)
 	}
 	return b.String()
 }
@@ -87,16 +131,35 @@ func (m *Model) viewSummary() string {
 	s := run.Summary
 	width := max(10, m.w)
 	body := []string{m.st.Title.Render("Run summary")}
-	body = append(body, clipANSI(m.st.Muted.Render(clipPlain(run.ID+" · "+string(run.Status), width)), width))
+	body = append(body, clipANSI(m.st.Muted.Render(clipPlain(redact.SanitizeLine(run.ID)+" · "+string(run.Status), width)), width))
 	body = append(body, "")
 	headline := redact.SanitizeLine(s.Headline)
-	if s.Status == string(state.StatusCompleted) && s.FailedAgents == 0 {
+	success := s.Status == string(state.StatusCompleted) && s.FailedAgents == 0 &&
+		s.TestsFailed == 0 && len(s.Remaining) == 0 && !run.PermissionDenied && run.Error == ""
+	if success {
 		body = append(body, m.st.Success.Render(clipPlain(headline, width)))
 	} else {
 		body = append(body, m.st.Warning.Render(clipPlain(headline, width)))
 	}
 	body = append(body, m.st.Muted.Render(clipPlain(fmt.Sprintf("changed %d · tests reported %d (pass %d · fail %d) · failed agents %d · commits %d",
 		s.ChangedFiles, s.TestsReported, s.TestsPassed, s.TestsFailed, s.FailedAgents, len(s.Commits)), width)))
+	usageLine := "Usage: tokens unknown · cost unknown (provider supplied none)"
+	if run.Usage.Known() {
+		usageLine = "Usage: " + strings.Join(usageBreakdown(run.Usage), " · ") + " · source " + orDash(redact.SanitizeLine(run.Usage.Source))
+	}
+	for _, l := range wrapPlain(redact.SanitizeLine(usageLine), width) {
+		body = append(body, m.st.Muted.Render(l))
+	}
+	if run.SessionUsage != nil && run.SessionUsage.Known() {
+		src := redact.SanitizeLine(run.SessionSource)
+		if src == "" {
+			src = "session"
+		}
+		line := "Session (scoped): " + strings.Join(usageBreakdown(*run.SessionUsage), " · ") + " · source " + src + " · separate from streamed usage"
+		for _, l := range wrapPlain(line, width) {
+			body = append(body, m.st.Subtle.Render(l))
+		}
+	}
 	body = append(body, "")
 	addList := func(heading string, items []string, style func(string) string) {
 		body = append(body, clipANSI(m.st.Heading.Render(heading)+m.st.Muted.Render(fmt.Sprintf(" · %d", len(items))), width))
@@ -115,10 +178,14 @@ func (m *Model) viewSummary() string {
 	if len(s.Commits) > 0 || len(s.Uncommitted) > 0 {
 		body = append(body, clipANSI(m.st.Heading.Render("Git evidence · verified"), width))
 		for _, c := range s.Commits {
-			body = append(body, clipANSI(m.st.Success.Render("  ✓ "+clipPlain(redact.SanitizeLine(c), max(8, width-4))), width))
+			for _, l := range wrapPlain("  ✓ "+redact.SanitizeLine(c), max(8, width)) {
+				body = append(body, clipANSI(m.st.Success.Render(l), width))
+			}
 		}
 		for _, f := range s.Uncommitted {
-			body = append(body, clipANSI(m.st.Text.Render("  Δ "+clipPlain(redact.SanitizeLine(f), max(8, width-4))), width))
+			for _, l := range wrapPlain("  Δ "+redact.SanitizeLine(f), max(8, width)) {
+				body = append(body, clipANSI(m.st.Text.Render(l), width))
+			}
 		}
 	} else {
 		body = append(body, clipANSI(m.st.Heading.Render("Git evidence"), width))
@@ -129,8 +196,23 @@ func (m *Model) viewSummary() string {
 	}
 	body = append(body, "")
 	body = append(body, clipANSI(m.st.Heading.Render("Actions"), width))
-	body = append(body, clipPlain("  enter/v view run · d git diff · r saved runs · n new task · c copy summary · esc back", width))
-	return m.frame(body, "enter view run · d diff · r runs · n new task · c copy · esc back")
+	for _, l := range wrapPlain("  enter/v view run · d git diff · r saved runs · n new task · c copy summary · esc back", width) {
+		body = append(body, l)
+	}
+	mh := m.bodyHeight()
+	if m.summaryScroll < 0 {
+		m.summaryScroll = 0
+	}
+	win, off := viewport(body, m.summaryScroll, mh)
+	m.summaryScroll = off
+	if off > 0 && len(win) > 0 {
+		win[0] = m.st.Subtle.Render(clipPlain("↑ more above — pgup/home", max(8, width)))
+	}
+	if off+mh < len(body) && len(win) > 0 {
+		win[len(win)-1] = m.st.Subtle.Render(clipPlain("↓ more below — pgdown/end", max(8, width)))
+	}
+	hints := "↑↓/pgup/pgdn scroll · enter view run · d diff · r runs · n new task · c copy · esc back"
+	return m.frame(win, hints)
 }
 
 // applySessionEvidence records provider-supplied session totals separately
@@ -140,26 +222,30 @@ func applySessionEvidence(run *state.Run, info executor.SessionInfo) {
 		return
 	}
 	u := &event.Usage{Source: info.Source}
-	if info.InputTokens > 0 {
+	if info.InputKnown || info.InputTokens != 0 {
 		u.InputTokens = event.Int64(info.InputTokens)
 	}
-	if info.OutputTokens > 0 {
+	if info.OutputKnown || info.OutputTokens != 0 {
 		u.OutputTokens = event.Int64(info.OutputTokens)
 	}
-	if info.ReasoningTokens > 0 {
+	if info.ReasoningKnown || info.ReasoningTokens != 0 {
 		u.ReasoningTokens = event.Int64(info.ReasoningTokens)
 	}
-	if info.CacheReadTokens > 0 {
+	if info.CacheReadKnown || info.CacheReadTokens != 0 {
 		u.CacheReadTokens = event.Int64(info.CacheReadTokens)
 	}
-	if info.CacheWriteTokens > 0 {
+	if info.CacheWriteKnown || info.CacheWriteTokens != 0 {
 		u.CacheWriteTokens = event.Int64(info.CacheWriteTokens)
 	}
-	if info.CostUSD > 0 {
+	if info.CostKnown || info.CostUSD != 0 {
 		u.CostUSD = event.Float64(info.CostUSD)
 	}
 	if u.Known() {
 		run.SessionUsage = u
+	} else {
+		// Do not keep stale figures from a previous session when the latest
+		// provider response supplies only unknown fields.
+		run.SessionUsage = nil
 	}
 	if info.Source != "" {
 		run.SessionSource = info.Source
@@ -173,11 +259,13 @@ func (m *Model) sessionEvidenceCmd(run *state.Run) tea.Cmd {
 	runID := run.ID
 	ws := run.Workspace
 	sessionID := run.SessionID
+	m.sessionEvReq++
+	reqID := m.sessionEvReq
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		info, err := executor.FetchSession(ctx, ws, sessionID)
-		return sessionEvidenceMsg{runID: runID, info: info, err: err}
+		return sessionEvidenceMsg{runID: runID, reqID: reqID, info: info, err: err}
 	}
 }
 
@@ -223,20 +311,28 @@ func (m *Model) updateSessions(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if len(m.sessions) == 0 || m.sessionIdx >= len(m.sessions) {
 			return m, nil
 		}
-		info := m.sessions[m.sessionIdx]
-		m.sessionInfo = &info
-		if m.run == nil {
-			return m, m.setError("No run loaded — select a session while a run is open")
-		}
-		applySessionEvidence(m.run, info)
-		m.saveRunQuiet()
-		m.mode = m.sessionsReturn
-		if m.mode == "" || m.mode == ModeSessions {
-			m.mode = ModeRunning
-		}
-		return m, m.setStatus("Session evidence attached: " + info.ID + " · " + info.Source)
+		return m.attachSelectedSession()
 	}
 	return m, nil
+}
+
+func (m *Model) attachSelectedSession() (tea.Model, tea.Cmd) {
+	if len(m.sessions) == 0 || m.sessionIdx < 0 || m.sessionIdx >= len(m.sessions) {
+		return m, nil
+	}
+	info := m.sessions[m.sessionIdx]
+	if m.run == nil {
+		return m, m.setError("No run loaded — select a session while a run is open")
+	}
+	m.sessionInfo = &info
+	applySessionEvidence(m.run, info)
+	m.run.Summary = m.run.BuildSummary(m.now())
+	m.saveRunQuiet()
+	m.mode = m.sessionsReturn
+	if m.mode == "" || m.mode == ModeSessions {
+		m.mode = ModeRunning
+	}
+	return m, m.setStatus("Session evidence attached: " + redact.SanitizeLine(info.ID) + " · " + redact.SanitizeLine(info.Source))
 }
 
 func (m *Model) sessionScopeDir() string {
@@ -250,26 +346,44 @@ func (m *Model) viewSessions() string {
 	width := max(10, m.w)
 	dir := m.sessionScopeDir()
 	body := []string{m.st.Title.Render("OpenCode sessions")}
-	body = append(body, clipANSI(m.st.Muted.Render("workspace-scoped · "+clipPlain(dir, max(10, width-20))), width))
+	body = append(body, clipANSI(m.st.Muted.Render("workspace-verified · "+clipPlain(redact.SanitizeLine(dir), max(10, width-22))), width))
 	meta := fmt.Sprintf("%d discovered · limit 20", len(m.sessions))
 	if m.sessionsLoading {
 		meta += " · loading…"
 	}
-	body = append(body, m.st.Muted.Render(meta))
+	body = append(body, m.st.Muted.Render(clipPlain(meta, max(10, width))))
 	if m.sessionsErr != "" {
 		body = append(body, clipANSI(m.st.Warning.Render("▲ "+clipPlain(redact.SanitizeLine(m.sessionsErr), max(10, width-4)))+m.st.Muted.Render(" · ctrl+r retry"), width))
 	}
 	body = append(body, "")
+	var details []string
+	if len(m.sessions) > 0 {
+		if m.sessionIdx >= len(m.sessions) {
+			m.sessionIdx = len(m.sessions) - 1
+		}
+		if m.sessionIdx < 0 {
+			m.sessionIdx = 0
+		}
+		sel := m.sessions[m.sessionIdx]
+		details = append(details, clipANSI(m.st.Heading.Render("Selected session"), width))
+		for _, l := range wrapPlain("  ID "+redact.SanitizeLine(sel.ID)+" · source "+orDash(redact.SanitizeLine(sel.Source)), max(8, width)) {
+			details = append(details, l)
+		}
+		for _, l := range wrapPlain("  "+sessionUsageLine(sel), max(8, width)) {
+			details = append(details, m.st.Text.Render(l))
+		}
+		for _, l := range wrapPlain("  enter attach as session evidence for the open run · ctrl+r refresh · esc back", max(8, width)) {
+			details = append(details, m.st.Muted.Render(l))
+		}
+	}
+	m.sessionZones = nil
 	switch {
 	case m.sessionsLoading && len(m.sessions) == 0:
 		body = append(body, m.st.Muted.Render("Discovering sessions via `opencode session list --format json`…"))
 	case len(m.sessions) == 0:
 		body = append(body, m.st.Muted.Render("No sessions discovered for this workspace. Press ctrl+r to retry."))
 	default:
-		if m.sessionIdx >= len(m.sessions) {
-			m.sessionIdx = len(m.sessions) - 1
-		}
-		avail := m.bodyHeight() - len(body) - 6
+		avail := m.bodyHeight() - len(body) - len(details) - 1
 		if avail < 1 {
 			avail = 1
 		}
@@ -296,31 +410,147 @@ func (m *Model) viewSessions() string {
 				updated = " · " + s.UpdatedAt.Local().Format("01-02 15:04")
 			}
 			line := clipPlain(sel+redact.SanitizeLine(s.ID)+" · "+title+parent+updated, width)
+			rowY := 2 + len(body)
 			if i == m.sessionIdx {
 				body = append(body, m.st.Selected.Render(line))
 			} else {
 				body = append(body, m.st.Text.Render(line))
 			}
+			m.sessionZones = append(m.sessionZones, clickZone{Y0: rowY, Y1: rowY, X0: 0, X1: max(4, width), Kind: "session", Index: i})
 		}
 		body = append(body, "")
-		sel := m.sessions[m.sessionIdx]
-		body = append(body, clipANSI(m.st.Heading.Render("Selected session"), width))
-		body = append(body, clipPlain("  ID "+redact.SanitizeLine(sel.ID)+" · source "+orDash(sel.Source), width))
-		body = append(body, clipPlain("  "+sessionUsageLine(sel), width))
-		body = append(body, clipPlain("  enter attach as session evidence for the open run · ctrl+r refresh · esc back", width))
+		body = append(body, details...)
 	}
-	hints := "↑↓ select · enter attach evidence · ctrl+r refresh · esc back"
+	hints := "↑↓/wheel select · enter attach evidence · ctrl+r refresh · esc back"
 	return m.frame(body, hints)
 }
 
 func sessionUsageLine(s executor.SessionInfo) string {
-	parts := []string{
-		fmt.Sprintf("in %d", s.InputTokens),
-		fmt.Sprintf("out %d", s.OutputTokens),
-		fmt.Sprintf("reasoning %d", s.ReasoningTokens),
-		fmt.Sprintf("cache read %d", s.CacheReadTokens),
-		fmt.Sprintf("cache write %d", s.CacheWriteTokens),
-		fmt.Sprintf("$%.4f", s.CostUSD),
+	var parts []string
+	add := func(label string, v int64, known bool) {
+		if known || v != 0 {
+			parts = append(parts, fmt.Sprintf("%s %d", label, v))
+		} else {
+			parts = append(parts, label+" unknown")
+		}
+	}
+	add("in", s.InputTokens, s.InputKnown)
+	add("out", s.OutputTokens, s.OutputKnown)
+	add("reasoning", s.ReasoningTokens, s.ReasoningKnown)
+	add("cache read", s.CacheReadTokens, s.CacheReadKnown)
+	add("cache write", s.CacheWriteTokens, s.CacheWriteKnown)
+	if s.CostKnown || s.CostUSD != 0 {
+		parts = append(parts, fmt.Sprintf("$%.4f", s.CostUSD))
+	} else {
+		parts = append(parts, "cost unknown")
 	}
 	return "tokens " + strings.Join(parts, " · ")
+}
+
+// updateLogs handles the separate detailed sanitized run-log view. The log is
+// built from the bounded run journal (and the opt-in stored transcript when
+// present), so opening it never adds retention or exposes unsanitized text.
+func (m *Model) updateLogs(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	maxScroll := m.logsMaxScroll()
+	switch msg.String() {
+	case "esc", "q", "enter":
+		ret := m.logsReturn
+		if ret == "" || ret == ModeLogs {
+			ret = ModeRunning
+		}
+		m.mode = ret
+		return m, nil
+	case "up", "k":
+		m.logsScroll--
+	case "down", "j":
+		m.logsScroll++
+	case "pgup":
+		m.logsScroll -= 10
+	case "pgdown", " ":
+		m.logsScroll += 10
+	case "home", "g":
+		m.logsScroll = 0
+	case "end", "G":
+		m.logsScroll = maxScroll
+	}
+	if m.logsScroll < 0 {
+		m.logsScroll = 0
+	}
+	if m.logsScroll > maxScroll {
+		m.logsScroll = maxScroll
+	}
+	return m, nil
+}
+
+func (m *Model) logsLines() []string {
+	var out []string
+	for _, l := range strings.Split(m.logsText, "\n") {
+		for _, w := range wrapPlain(l, max(8, m.w)) {
+			out = append(out, m.st.Text.Render(w))
+		}
+	}
+	return out
+}
+
+func (m *Model) logsMaxScroll() int {
+	avail := m.bodyHeight() - 3 // viewLogs reserves a 3-line header
+	if avail < 1 {
+		avail = 1
+	}
+	n := len(m.logsLines()) - avail
+	if n < 0 {
+		n = 0
+	}
+	return n
+}
+
+func (m *Model) viewLogs() string {
+	if m.run == nil {
+		return m.frame([]string{m.st.Muted.Render("No run loaded.")}, "esc back")
+	}
+	width := max(10, m.w)
+	source := "bounded journal (sanitized, transcripts off)"
+	if !m.svc.Settings.Privacy.Transcripts {
+		// Refresh from the bounded live journal so active runs stay current
+		// without creating any additional persisted log.
+		m.logsText = redact.Clean(string(app.SanitizeTranscript(m.run)))
+	}
+	if m.svc.Settings.Privacy.Transcripts {
+		if data, err := m.svc.Store.LoadTranscript(m.run.ID); err == nil && len(data) > 0 {
+			source = "stored transcript (sanitized, transcripts on)"
+		}
+	}
+	header := []string{
+		m.st.Title.Render("Run log"),
+		clipANSI(m.st.Muted.Render(clipPlain(redact.SanitizeLine(m.run.ID)+" · "+source, width)), width),
+		"",
+	}
+	lines := m.logsLines()
+	if len(lines) == 0 {
+		lines = []string{m.st.Muted.Render("No log entries observed.")}
+	}
+	avail := m.bodyHeight() - len(header)
+	if avail < 1 {
+		avail = 1
+	}
+	maxScroll := len(lines) - avail
+	if maxScroll < 0 {
+		maxScroll = 0
+	}
+	if m.logsScroll > maxScroll {
+		m.logsScroll = maxScroll
+	}
+	if m.logsScroll < 0 {
+		m.logsScroll = 0
+	}
+	win, off := viewport(lines, m.logsScroll, avail)
+	m.logsScroll = off
+	if off > 0 && len(win) > 0 {
+		win[0] = m.st.Subtle.Render(clipPlain("↑ more above — pgup/home", width))
+	}
+	if off+avail < len(lines) && len(win) > 0 {
+		win[len(win)-1] = m.st.Subtle.Render(clipPlain("↓ more below — pgdown/end", width))
+	}
+	body := append(header, win...)
+	return m.frame(body, "↑↓/pgup/pgdn scroll · esc back")
 }

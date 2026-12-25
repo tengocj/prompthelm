@@ -122,6 +122,13 @@ type StepBoundary struct {
 	Commits      []Commit     `json:"commits,omitempty"`
 	Commit       string       `json:"commit,omitempty"` // auto-commit created here
 	Source       string       `json:"source,omitempty"`
+	// Explicit records that the provider correlated this boundary to a
+	// planned step index. Model turns and tool calls are not planned steps.
+	Explicit     bool      `json:"explicit,omitempty"`
+	Verified     bool      `json:"verified,omitempty"`
+	FinalizedAt  time.Time `json:"finalized_at,omitempty"`
+	SkipReason   string    `json:"skip_reason,omitempty"`
+	SkippedPaths []string  `json:"skipped_paths,omitempty"`
 }
 
 // RunSummary is the persisted end-of-run digest and action menu evidence.
@@ -187,6 +194,12 @@ type Run struct {
 	Error            string              `json:"error,omitempty"`
 	ResumeOf         string              `json:"resume_of,omitempty"`
 	ResumedSession   bool                `json:"resumed_session,omitempty"`
+	ModelTurns       int                 `json:"model_turns,omitempty"`
+	ModelTurnSeen    map[int]bool        `json:"-"`
+	GitEvidenceError string              `json:"git_evidence_error,omitempty"`
+	SkippedPaths     []string            `json:"skipped_paths,omitempty"`
+	StepSkipNote     string              `json:"step_skip_note,omitempty"`
+	CollapsedAgents  []string            `json:"collapsed_agents,omitempty"`
 	Events           []event.Event       `json:"events"`
 	EventsTotal      int                 `json:"events_total"`
 	EventsDropped    int                 `json:"events_dropped,omitempty"`
@@ -226,11 +239,23 @@ func (r *Run) PrepareLoaded() {
 		r.Agents = map[string]*Agent{}
 	}
 	r.Seen = make(map[string]struct{}, len(r.Events))
+	r.ModelTurnSeen = map[int]bool{}
 	for _, e := range r.Events {
 		r.Seen[e.DedupKey()] = struct{}{}
 		if e.Seq > r.LastSeq {
 			r.LastSeq = e.Seq
 		}
+		if IsModelTurn(e) && (e.Type == event.StepStarted || e.Type == event.StepCompleted) {
+			if turn, ok := dataInt(e.Data, "turn"); ok && turn > 0 {
+				if r.ModelTurnSeen == nil {
+					r.ModelTurnSeen = map[int]bool{}
+				}
+				r.ModelTurnSeen[turn] = true
+			}
+		}
+	}
+	if len(r.ModelTurnSeen) > r.ModelTurns {
+		r.ModelTurns = len(r.ModelTurnSeen)
 	}
 	if r.EventsTotal == 0 {
 		r.EventsTotal = len(r.Events)
@@ -586,53 +611,83 @@ func (r *Run) applySideEffects(e event.Event) {
 			r.Usage.Merge(*e.Usage)
 		}
 	case event.StepStarted:
-		label := strings.TrimSpace(e.Name)
-		if label == "" || label == "step" {
-			label = strings.TrimSpace(e.Text)
-		}
-		idx := len(r.Steps) + 1
-		if n, ok := dataInt(e.Data, "index"); ok && n > 0 {
-			idx = n
-		}
-		var step *StepBoundary
-		for i := range r.Steps {
-			if r.Steps[i].Index == idx {
-				step = &r.Steps[i]
-				break
+		if IsModelTurn(e) {
+			turn, _ := dataInt(e.Data, "turn")
+			if turn <= 0 {
+				turn = r.ModelTurns + 1
 			}
+			if r.ModelTurnSeen == nil {
+				r.ModelTurnSeen = map[int]bool{}
+			}
+			if !r.ModelTurnSeen[turn] {
+				r.ModelTurnSeen[turn] = true
+				r.ModelTurns++
+			}
+			return
 		}
-		if step == nil {
-			r.Steps = append(r.Steps, StepBoundary{Index: idx, Label: label, Status: "started", StartedAt: e.Time})
-		} else {
-			if step.StartedAt.IsZero() {
-				step.StartedAt = e.Time
-			}
-			if label != "" {
-				step.Label = label
-			}
-			if step.Status == "" {
-				step.Status = "started"
-			}
-		}
-	case event.StepCompleted:
 		label := strings.TrimSpace(e.Name)
 		if label == "" || label == "step" {
 			label = strings.TrimSpace(e.Text)
 		}
 		idx := 0
+		explicit := false
 		if n, ok := dataInt(e.Data, "index"); ok && n > 0 {
 			idx = n
+			explicit = true
+		}
+		if idx > 0 {
+			// Explicit indices are authoritative: never reuse a different
+			// step's boundary for an unknown explicit index.
+			if step := r.stepByIndex(idx); step != nil {
+				if step.StartedAt.IsZero() {
+					step.StartedAt = e.Time
+				}
+				if label != "" {
+					step.Label = label
+				}
+				if step.Status == "" {
+					step.Status = "started"
+				}
+				return
+			}
+		} else if n := len(r.Steps); n > 0 {
+			last := &r.Steps[n-1]
+			if last.Status == "started" && !last.Explicit {
+				if last.StartedAt.IsZero() {
+					last.StartedAt = e.Time
+				}
+				if label != "" {
+					last.Label = label
+				}
+				return
+			}
+			idx = r.nextStepIndex()
+		} else {
+			idx = 1
+		}
+		r.Steps = append(r.Steps, StepBoundary{Index: idx, Label: label, Status: "started", StartedAt: e.Time, Explicit: explicit})
+	case event.StepCompleted:
+		if IsModelTurn(e) {
+			if e.Usage != nil {
+				r.Usage.Merge(*e.Usage)
+			}
+			return
+		}
+		label := strings.TrimSpace(e.Name)
+		if label == "" || label == "step" {
+			label = strings.TrimSpace(e.Text)
+		}
+		idx := 0
+		explicit := false
+		if n, ok := dataInt(e.Data, "index"); ok && n > 0 {
+			idx = n
+			explicit = true
 		}
 		var step *StepBoundary
 		if idx > 0 {
-			for i := range r.Steps {
-				if r.Steps[i].Index == idx {
-					step = &r.Steps[i]
-					break
-				}
-			}
+			step = r.stepByIndex(idx)
 		}
-		if step == nil {
+		if step == nil && !explicit {
 			for i := len(r.Steps) - 1; i >= 0; i-- {
 				if r.Steps[i].Status != "completed" {
 					step = &r.Steps[i]
@@ -641,18 +696,23 @@ func (r *Run) applySideEffects(e event.Event) {
 			}
 		}
 		if step == nil {
-			idx = len(r.Steps) + 1
-			r.Steps = append(r.Steps, StepBoundary{Index: idx, Label: label, Status: "completed", StartedAt: e.Time})
+			if idx == 0 {
+				idx = r.nextStepIndex()
+			}
+			r.Steps = append(r.Steps, StepBoundary{Index: idx, Label: label, Status: "completed", StartedAt: e.Time, CompletedAt: e.Time, Explicit: explicit})
 			step = &r.Steps[len(r.Steps)-1]
+		} else {
+			if label != "" {
+				step.Label = label
+			}
+			step.Status = "completed"
+			if step.CompletedAt.IsZero() || e.Time.Before(step.CompletedAt) {
+				step.CompletedAt = e.Time
+			}
+			if explicit {
+				step.Explicit = true
+			}
 		}
-		if idx > 0 {
-			step.Index = idx
-		}
-		if label != "" {
-			step.Label = label
-		}
-		step.Status = "completed"
-		step.CompletedAt = e.Time
 		if e.Usage != nil {
 			r.Usage.Merge(*e.Usage)
 		}
@@ -667,6 +727,47 @@ func (r *Run) applySideEffects(e event.Event) {
 		})
 	}
 }
+
+// IsModelTurn reports whether a step event is an executor model turn (for
+// example OpenCode step_start/step_finish) rather than a planned implementation
+// step boundary. It must never be treated as completion of a planned step.
+func IsModelTurn(e event.Event) bool {
+	if e.Data == nil {
+		return false
+	}
+	kind, _ := e.Data["kind"].(string)
+	return kind == "model_turn"
+}
+
+func (r *Run) stepByIndex(idx int) *StepBoundary {
+	for i := range r.Steps {
+		if r.Steps[i].Index == idx {
+			return &r.Steps[i]
+		}
+	}
+	return nil
+}
+
+func (r *Run) nextStepIndex() int {
+	// Avoid colliding with an explicit index that was observed out of order.
+	used := make(map[int]bool, len(r.Steps))
+	maxIdx := 0
+	for _, s := range r.Steps {
+		used[s.Index] = true
+		if s.Index > maxIdx {
+			maxIdx = s.Index
+		}
+	}
+	for i := 1; i <= len(r.Steps)+1 || i <= maxIdx+1; i++ {
+		if !used[i] {
+			return i
+		}
+	}
+	return len(r.Steps) + 1
+}
+
+// StepByIndex returns the observed boundary for an explicit index.
+func (r *Run) StepByIndex(idx int) *StepBoundary { return r.stepByIndex(idx) }
 
 // agentAction summarizes the most recent meaningful observed action for an
 // agent. It never invents reasoning or progress.
@@ -823,21 +924,26 @@ func (r *Run) BuildSummary(now time.Time) *RunSummary {
 	s := &RunSummary{
 		Status:        string(r.Status),
 		GeneratedAt:   now,
-		ChangedFiles:  len(r.ChangedFiles),
 		TestsReported: len(r.Tests),
 	}
-	committed := map[string]bool{}
+	observedPaths := 0
+	for _, f := range r.ChangedFiles {
+		if f.Status != "cleaned" || f.Committed {
+			observedPaths++
+		}
+	}
+	s.ChangedFiles = observedPaths
 	for _, c := range r.Commits {
 		label := strings.TrimSpace(c.Hash + " " + c.Subject)
 		if label != "" {
 			s.Commits = append(s.Commits, label)
-			committed[c.Hash] = true
 		}
 	}
 	for _, f := range r.ChangedFiles {
-		if f.Status != "cleaned" && !committedPath(f, r.Commits) {
-			s.Uncommitted = append(s.Uncommitted, f.Path)
+		if f.Status == "cleaned" || committedPath(f, r.Commits) {
+			continue
 		}
+		s.Uncommitted = append(s.Uncommitted, f.Path)
 	}
 	for _, a := range r.AgentList() {
 		if a.Status == AgentFailed {
@@ -868,12 +974,26 @@ func (r *Run) BuildSummary(now time.Time) *RunSummary {
 		} else {
 			s.Remaining = append(s.Remaining, "step not observed complete: "+label)
 		}
+		if step.SkipReason != "" && !allSkippedPathsCommitted(step.SkippedPaths, r.ChangedFiles) {
+			s.Remaining = append(s.Remaining, "step evidence skipped ("+label+"): "+step.SkipReason)
+		}
+		for _, p := range step.SkippedPaths {
+			if !pathCommitted(p, r.ChangedFiles) {
+				s.Uncommitted = appendUniqueStrings(s.Uncommitted, p)
+			}
+		}
+		if step.Source == "auto-commit failed" && step.SkipReason == "" {
+			s.Remaining = append(s.Remaining, "step auto-commit failed ("+label+")")
+		}
 		listedSteps++
 	}
 	if listedSteps == 0 {
 		if r.Status == StatusCompleted {
-			s.Completed = append(s.Completed, "run completed (no step boundaries reported)")
+			s.Completed = append(s.Completed, "run completed (no explicit step boundaries reported)")
 		}
+	}
+	if r.ModelTurns > 0 {
+		s.Evidence = append(s.Evidence, fmt.Sprintf("%d model turn(s) observed (not planned step completion)", r.ModelTurns))
 	}
 	for _, name := range sortedKeys(failedTests) {
 		s.Remaining = append(s.Remaining, "reported test failing: "+name)
@@ -895,17 +1015,40 @@ func (r *Run) BuildSummary(now time.Time) *RunSummary {
 			s.Remaining = append(s.Remaining, "error: "+r.Error)
 		}
 	}
+	if r.Status == StatusCompleted && r.Error != "" {
+		s.Remaining = append(s.Remaining, "run error: "+r.Error)
+	}
+	if r.GitEvidenceError != "" {
+		s.Remaining = append(s.Remaining, "Git evidence error: "+r.GitEvidenceError)
+	}
+	if r.StepSkipNote != "" {
+		s.Evidence = append(s.Evidence, r.StepSkipNote)
+	}
+	for _, p := range r.SkippedPaths {
+		if !pathCommitted(p, r.ChangedFiles) {
+			s.Uncommitted = appendUniqueStrings(s.Uncommitted, p)
+		}
+	}
 	if len(s.Commits) > 0 {
 		s.Completed = append(s.Completed, fmt.Sprintf("%d Git-verified commit(s)", len(s.Commits)))
 	}
-	if len(r.ChangedFiles) > 0 {
-		s.Completed = append(s.Completed, fmt.Sprintf("%d Git-verified changed path(s)", len(r.ChangedFiles)))
+	if s.ChangedFiles > 0 {
+		s.Completed = append(s.Completed, fmt.Sprintf("%d Git-verified changed path(s)", s.ChangedFiles))
 	}
 	if len(r.Tests) > 0 {
 		s.Completed = append(s.Completed, fmt.Sprintf("%d reported test result(s)", len(r.Tests)))
 	}
 	if r.Usage.Known() {
-		s.Evidence = append(s.Evidence, "usage reported by "+orUnknown(r.Usage.Source))
+		s.Evidence = append(s.Evidence, "streamed usage reported by "+orUnknown(r.Usage.Source))
+	} else {
+		s.Evidence = append(s.Evidence, "streamed usage: tokens/cost unknown (provider supplied none)")
+	}
+	if r.SessionUsage != nil && r.SessionUsage.Known() {
+		src := strings.TrimSpace(r.SessionSource)
+		if src == "" {
+			src = "session"
+		}
+		s.Evidence = append(s.Evidence, "session usage reported by "+src+" (separate from streamed usage, not double counted)")
 	}
 	if r.Demo {
 		s.Evidence = append(s.Evidence, "offline demo evidence is synthetic; Git verification skipped")
@@ -929,10 +1072,46 @@ func (r *Run) BuildSummary(now time.Time) *RunSummary {
 	return s
 }
 
+func appendUniqueStrings(dst []string, items ...string) []string {
+	seen := make(map[string]bool, len(dst))
+	for _, d := range dst {
+		seen[d] = true
+	}
+	for _, it := range items {
+		if it == "" || seen[it] {
+			continue
+		}
+		seen[it] = true
+		dst = append(dst, it)
+	}
+	return dst
+}
+
 func committedPath(f FileChange, commits []Commit) bool {
 	// Changed files stay visible as evidence even after an auto-commit; the
 	// Committed flag records that PromptHelm committed this path.
 	return f.Committed || f.Status == "committed"
+}
+
+func pathCommitted(path string, files []FileChange) bool {
+	for _, f := range files {
+		if f.Path == path {
+			return committedPath(f, nil)
+		}
+	}
+	return false
+}
+
+func allSkippedPathsCommitted(paths []string, files []FileChange) bool {
+	if len(paths) == 0 {
+		return false
+	}
+	for _, p := range paths {
+		if !pathCommitted(p, files) {
+			return false
+		}
+	}
+	return true
 }
 
 func orUnknown(s string) string {

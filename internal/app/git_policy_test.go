@@ -86,8 +86,8 @@ func TestFinalizeRunGitPoliciesOffEndAndStepTrailing(t *testing.T) {
 				if r.Commits[0].Trigger != "auto-end" {
 					t.Fatalf("trigger=%q want auto-end", r.Commits[0].Trigger)
 				}
-				if policy == settings.GitPolicyStep && r.Commits[0].Step != 1 {
-					t.Fatalf("trailing step commit step=%d want 1", r.Commits[0].Step)
+				if r.Commits[0].Step != 0 {
+					t.Fatalf("auto-end commit must not be attributed to a step: got %d", r.Commits[0].Step)
 				}
 				if strings.Contains(status, "a.txt") {
 					t.Fatalf("policy %s left a.txt dirty: %q", policy, status)
@@ -231,5 +231,51 @@ func TestFinalizeRunWithExecutorCommitAndRemainingChanges(t *testing.T) {
 	status := gitRun(t, ws, "status", "--porcelain")
 	if strings.Contains(status, "left.txt") {
 		t.Fatalf("leftover change not committed: %q", status)
+	}
+}
+
+func TestStepEvidenceReapplyKeepsCommittedAndCleanedNotUncommitted(t *testing.T) {
+	ws := newRepo(t)
+	svc := policyService(t, ws)
+	before := git.Observe(context.Background(), ws)
+	r := policyRun(svc, ws, before, settings.GitPolicyOff)
+	// Cleaned path (reverted during run) must not be reported uncommitted.
+	if err := os.WriteFile(filepath.Join(ws, "temp.txt"), []byte("x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snapDirty := git.Observe(context.Background(), ws)
+	if err := os.Remove(filepath.Join(ws, "temp.txt")); err != nil {
+		t.Fatal(err)
+	}
+	ev := CollectStepEvidence(context.Background(), StepSpec{Workspace: ws, Before: snapDirty, Policy: settings.GitPolicyOff})
+	step := &state.StepBoundary{Index: 1, Label: "step", Status: "completed", Explicit: true}
+	ApplyStepEvidence(r, step, ev)
+	if len(r.SkippedPaths) != 0 {
+		t.Fatalf("cleaned path became skipped: %+v", r.SkippedPaths)
+	}
+	// Idempotent re-apply of an already committed step must keep Committed.
+	svc2 := policyService(t, ws)
+	before2 := git.Observe(context.Background(), ws)
+	r2 := policyRun(svc2, ws, before2, settings.GitPolicyStep)
+	if err := os.WriteFile(filepath.Join(ws, "new.txt"), []byte("new\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	step2 := &state.StepBoundary{Index: 1, Label: "new", Status: "completed", Explicit: true}
+	ev2 := CollectStepEvidence(context.Background(), StepSpec{Workspace: ws, BaseHead: r2.BaseHead, Subject: "new", Policy: settings.GitPolicyStep, StepIndex: 1, StepLabel: "new", Explicit: true, AllowAuto: true, Before: before2})
+	ApplyStepEvidence(r2, step2, ev2)
+	if step2.Commit == "" {
+		t.Fatalf("step did not commit: %+v err=%q", step2, r2.Error)
+	}
+	ApplyStepEvidence(r2, step2, ev2)
+	for _, fc := range r2.ChangedFiles {
+		if fc.Path == "new.txt" && !fc.Committed {
+			t.Fatalf("re-apply cleared committed flag: %+v", r2.ChangedFiles)
+		}
+	}
+	s := r2.BuildSummary(time.Now())
+	for _, u := range s.Uncommitted {
+		if u == "new.txt" {
+			t.Fatalf("committed path listed uncommitted after re-apply: %+v", s.Uncommitted)
+		}
 	}
 }

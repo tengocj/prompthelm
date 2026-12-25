@@ -13,8 +13,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/prompthelm/prompthelm/internal/redact"
 	"github.com/prompthelm/prompthelm/internal/state"
 )
 
@@ -81,6 +83,16 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	}, args...)
 	cmd := exec.CommandContext(cctx, "git", gitArgs...)
 	cmd.Env = append(baseEnv(), "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "GIT_LITERAL_PATHSPECS=1")
+	// Run git in its own process group and kill the whole group on timeout so
+	// helper children (pagers, fsmonitor, hooks) cannot leak past the timeout.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 2 * time.Second
 	var out, errb bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errb
@@ -279,8 +291,16 @@ func AutoCommit(ctx context.Context, dir, message string, paths []string) (strin
 	if len(paths) == 0 {
 		return "", nil
 	}
+	// Snapshot the real index before staging anything so a failed add or
+	// commit restores the exact pre-existing index (including already-staged
+	// changes and unborn repositories with no HEAD to reset against).
+	indexPath, indexData, indexExisted := snapshotIndex(ctx, dir)
+	restore := func() {
+		restoreIndex(dir, indexPath, indexData, indexExisted)
+	}
 	args := append([]string{"add", "-A", "--"}, paths...)
 	if _, err := runGit(ctx, dir, args...); err != nil {
+		restore()
 		return "", fmt.Errorf("git add: %w", err)
 	}
 	if message == "" {
@@ -288,6 +308,7 @@ func AutoCommit(ctx context.Context, dir, message string, paths []string) (strin
 	}
 	commitArgs := append([]string{"commit", "-m", message, "--"}, paths...)
 	if _, err := runGit(ctx, dir, commitArgs...); err != nil {
+		restore()
 		return "", fmt.Errorf("git commit: %w", err)
 	}
 	head, err := runGit(ctx, dir, "rev-parse", "--short", "HEAD")
@@ -297,11 +318,49 @@ func AutoCommit(ctx context.Context, dir, message string, paths []string) (strin
 	return strings.TrimSpace(head), nil
 }
 
+// snapshotIndex reads the repository index file before an auto-commit so a
+// failure can restore the exact staged state rather than unstaging user work.
+func snapshotIndex(ctx context.Context, dir string) (string, []byte, bool) {
+	rel, err := runGit(ctx, dir, "rev-parse", "--git-path", "index")
+	if err != nil {
+		return "", nil, false
+	}
+	p := strings.TrimSpace(rel)
+	if p == "" {
+		return "", nil, false
+	}
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(dir, p)
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return p, nil, false
+	}
+	return p, data, true
+}
+
+func restoreIndex(dir, indexPath string, data []byte, existed bool) {
+	if indexPath == "" {
+		return
+	}
+	if !existed {
+		_ = os.Remove(indexPath)
+		return
+	}
+	tmp := indexPath + ".prompthelm-restore"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, indexPath); err != nil {
+		_ = os.Remove(tmp)
+	}
+}
+
 // StepCommitMessage builds a bounded, data-only commit subject for a commit
 // created at an observed step boundary.
 func StepCommitMessage(subject string, idx int, label string) string {
 	base := strings.TrimPrefix(CommitMessage(subject), "prompthelm: ")
-	detail := strings.TrimSpace(strings.Join(strings.Fields(label), " "))
+	detail := strings.TrimSpace(strings.Join(strings.Fields(redact.Clean(label)), " "))
 	if detail == "" || strings.EqualFold(detail, "step") {
 		detail = fmt.Sprintf("step %d", idx)
 	} else {
@@ -318,7 +377,7 @@ func StepCommitMessage(subject string, idx int, label string) string {
 // CommitMessage builds a bounded, data-only commit subject from a brief title
 // or objective.
 func CommitMessage(subject string) string {
-	s := strings.Join(strings.Fields(subject), " ")
+	s := strings.Join(strings.Fields(redact.Clean(subject)), " ")
 	if s == "" {
 		s = "apply reviewed brief"
 	}

@@ -272,3 +272,39 @@ func TestObserveIgnoresInjectedGitEnvironment(t *testing.T) {
 		t.Fatalf("Observe followed injected GIT_DIR/GIT_WORK_TREE: %+v", snap)
 	}
 }
+
+func TestAutoCommitFailureRestoresExactIndex(t *testing.T) {
+	dir := initRepo(t)
+	ctx := context.Background()
+	// Stage a pre-existing user change that must survive a failed auto-commit.
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("user staged\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, dir, "add", "a.txt")
+	if err := os.WriteFile(filepath.Join(dir, "b.txt"), []byte("run change\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	branch := gitCmd(t, dir, "symbolic-ref", "--short", "HEAD")
+	lock := filepath.Join(dir, ".git", "refs", "heads", branch+".lock")
+	if err := os.WriteFile(lock, []byte("locked"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AutoCommit(ctx, dir, "fails to lock ref", []string{"b.txt"}); err == nil {
+		_ = os.Remove(lock)
+		t.Fatal("expected commit failure while ref is locked")
+	}
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	staged := gitCmd(t, dir, "diff", "--cached", "--name-only")
+	if strings.TrimSpace(staged) != "a.txt" {
+		t.Fatalf("index not restored: staged=%q", staged)
+	}
+	status := gitCmd(t, dir, "status", "--porcelain")
+	if !strings.Contains(status, " M b.txt") {
+		t.Fatalf("auto-commit path left staged/unrestored: %q", status)
+	}
+	if !strings.Contains(status, "M  a.txt") {
+		t.Fatalf("pre-existing staged change lost: %q", status)
+	}
+}

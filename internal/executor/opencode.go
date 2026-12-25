@@ -629,6 +629,7 @@ func (s *runStreamState) handleLine(raw string) {
 			Name:     "step",
 			Status:   "started",
 			Text:     "step " + strconv.Itoa(s.stepCount) + " started",
+			Data:     map[string]any{"kind": "model_turn", "turn": s.stepCount},
 			Reported: true,
 		})
 	case "step_finish":
@@ -695,6 +696,7 @@ func (s *runStreamState) handleLine(raw string) {
 			Name:     "step",
 			Status:   sanitizeToken(reason),
 			Text:     text,
+			Data:     map[string]any{"kind": "model_turn", "turn": s.stepCount},
 			Usage:    up,
 			Reported: true,
 		})

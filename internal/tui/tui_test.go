@@ -893,8 +893,10 @@ func TestActiveRunSurvivesViewingAnotherRunAndFinishes(t *testing.T) {
 		t.Fatalf("ctrl+c should not quit/change mode while cancelling: %s", m.Mode())
 	}
 	// Finish the active run while a different saved run is still being viewed.
-	_, _ = m.Update(execClosedMsg{runID: active.ID})
-	_, _ = m.Update(execDoneMsg{res: executor.RunResult{ExitCode: 0, Completed: true}, runID: active.ID})
+	_, closedCmd := m.Update(execClosedMsg{runID: active.ID})
+	_, doneCmd := m.Update(execDoneMsg{res: executor.RunResult{ExitCode: 0, Completed: true}, runID: active.ID})
+	pump(m, closedCmd)
+	pump(m, doneCmd)
 	if m.running {
 		t.Fatal("running still true after active finished")
 	}

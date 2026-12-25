@@ -228,7 +228,7 @@ func TestStepPolicyIngestCommitsAtBoundaryAndFinalizes(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ws, "user.txt"), []byte("user preexisting\nrun change\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	m.ingestEvent(r, event.Event{Type: event.StepCompleted, AgentID: "executor:main", Name: "implement", Status: "completed", Data: map[string]any{"index": 1}})
+	pump(m, m.ingestEvent(r, event.Event{Type: event.StepCompleted, AgentID: "executor:main", Name: "implement", Status: "completed", Data: map[string]any{"index": 1}}))
 	if len(r.Steps) != 1 || r.Steps[0].Status != "completed" || r.Steps[0].Commit == "" {
 		t.Fatalf("step boundary commit missing: %+v", r.Steps)
 	}
@@ -412,15 +412,15 @@ func TestSessionsCommandFlowWithFakeOpenCode(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	m, ws := newTestModel(t, true)
 	listFile := filepath.Join(t.TempDir(), "sessions.json")
-	fixture := `[{"id":"ses-alpha","title":"Alpha session","updated":1700000000000,"tokens":{"input":42,"output":7,"reasoning":3,"cache":{"read":5,"write":2}},"cost":0.01},{"id":"ses-beta","title":"Beta session","updated":1699999000000}]`
+	fixture := `[{"id":"ses-alpha","title":"Alpha session","directory":"` + ws + `","updated":1700000000000,"tokens":{"input":42,"output":7,"reasoning":3,"cache":{"read":5,"write":2}},"cost":0.01},{"id":"ses-beta","title":"Beta session","directory":"` + ws + `","updated":1699999000000}]`
 	if err := os.WriteFile(listFile, []byte(fixture), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("FAKE_LIST_FILE", listFile)
-
-	m, ws := newTestModel(t, true)
 	pump(m, m.Init())
 	slash(m, "/sessions")
 	if m.Mode() != ModeSessions {

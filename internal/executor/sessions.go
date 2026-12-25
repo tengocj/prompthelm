@@ -52,6 +52,16 @@ type SessionInfo struct {
 	CacheWriteTokens int64     `json:"cache_write_tokens,omitempty"`
 	CostUSD          float64   `json:"cost_usd,omitempty"`
 	Source           string    `json:"source,omitempty"`
+	// Presence flags distinguish an observed zero from an absent field.
+	InputKnown      bool `json:"-"`
+	OutputKnown     bool `json:"-"`
+	ReasoningKnown  bool `json:"-"`
+	CacheReadKnown  bool `json:"-"`
+	CacheWriteKnown bool `json:"-"`
+	CostKnown       bool `json:"-"`
+	// ScopeVerified reports that the session directory was observed and
+	// matched the requested workspace.
+	ScopeVerified bool `json:"scope_verified,omitempty"`
 }
 
 // ParseSessions tolerantly parses `opencode session list --format json`
@@ -78,10 +88,13 @@ func ParseSessions(data []byte, workspace string) ([]SessionInfo, error) {
 		if !ok {
 			continue
 		}
-		if workspace != "" && info.Directory != "" {
-			if normalizePath(info.Directory) != normalizePath(workspace) {
+		if workspace != "" {
+			// Strict workspace scope: a session with a missing or different
+			// directory cannot be verified as belonging to this workspace.
+			if info.Directory == "" || normalizePath(info.Directory) != normalizePath(workspace) {
 				continue
 			}
+			info.ScopeVerified = true
 		}
 		if i, dup := index[info.ID]; dup {
 			if info.UpdatedAt.After(out[i].UpdatedAt) {
@@ -226,6 +239,11 @@ type tokenUsage struct {
 	input, output, reasoning int64
 	cacheRead, cacheWrite    int64
 	cost                     float64
+	inputKnown, outputKnown  bool
+	reasoningKnown           bool
+	cacheReadKnown           bool
+	cacheWriteKnown          bool
+	costKnown                bool
 	hasTokens                bool
 	hasCost                  bool
 }
@@ -236,6 +254,8 @@ func (u *tokenUsage) takeTokens(v tokenUsage) {
 	}
 	u.input, u.output, u.reasoning = v.input, v.output, v.reasoning
 	u.cacheRead, u.cacheWrite = v.cacheRead, v.cacheWrite
+	u.inputKnown, u.outputKnown, u.reasoningKnown = v.inputKnown, v.outputKnown, v.reasoningKnown
+	u.cacheReadKnown, u.cacheWriteKnown = v.cacheReadKnown, v.cacheWriteKnown
 	u.hasTokens = true
 }
 
@@ -244,6 +264,7 @@ func (u *tokenUsage) takeCost(v tokenUsage) {
 		return
 	}
 	u.cost = v.cost
+	u.costKnown = v.costKnown
 	u.hasCost = true
 }
 
@@ -254,32 +275,52 @@ func applyUsage(info *SessionInfo, u tokenUsage) {
 	info.CacheReadTokens = u.cacheRead
 	info.CacheWriteTokens = u.cacheWrite
 	info.CostUSD = u.cost
+	info.InputKnown = u.inputKnown
+	info.OutputKnown = u.outputKnown
+	info.ReasoningKnown = u.reasoningKnown
+	info.CacheReadKnown = u.cacheReadKnown
+	info.CacheWriteKnown = u.cacheWriteKnown
+	info.CostKnown = u.costKnown
 }
 
 func usageFromDirect(m map[string]any) tokenUsage {
 	var u tokenUsage
 	if tv, ok := asMapOK(m["tokens"]); ok {
-		u.input = asInt64(tv["input"])
-		u.output = asInt64(tv["output"])
-		u.reasoning = asInt64(tv["reasoning"])
-		if cv, ok := asMapOK(tv["cache"]); ok {
-			u.cacheRead = asInt64(cv["read"])
-			u.cacheWrite = asInt64(cv["write"])
-		} else {
-			u.cacheRead = firstInt64(tv, "cache_read", "cacheRead")
-			u.cacheWrite = firstInt64(tv, "cache_write", "cacheWrite")
+		if _, ok := tv["input"]; ok {
+			u.input, u.inputKnown = asInt64(tv["input"]), true
 		}
-		u.hasTokens = true
+		if _, ok := tv["output"]; ok {
+			u.output, u.outputKnown = asInt64(tv["output"]), true
+		}
+		if _, ok := tv["reasoning"]; ok {
+			u.reasoning, u.reasoningKnown = asInt64(tv["reasoning"]), true
+		}
+		if cv, ok := asMapOK(tv["cache"]); ok {
+			if _, ok := cv["read"]; ok {
+				u.cacheRead, u.cacheReadKnown = asInt64(cv["read"]), true
+			}
+			if _, ok := cv["write"]; ok {
+				u.cacheWrite, u.cacheWriteKnown = asInt64(cv["write"]), true
+			}
+		} else {
+			if _, ok := tv["cache_read"]; ok {
+				u.cacheRead, u.cacheReadKnown = asInt64(tv["cache_read"]), true
+			} else if _, ok := tv["cacheRead"]; ok {
+				u.cacheRead, u.cacheReadKnown = asInt64(tv["cacheRead"]), true
+			}
+			if _, ok := tv["cache_write"]; ok {
+				u.cacheWrite, u.cacheWriteKnown = asInt64(tv["cache_write"]), true
+			} else if _, ok := tv["cacheWrite"]; ok {
+				u.cacheWrite, u.cacheWriteKnown = asInt64(tv["cacheWrite"]), true
+			}
+		}
+		u.hasTokens = u.inputKnown || u.outputKnown || u.reasoningKnown || u.cacheReadKnown || u.cacheWriteKnown
 	}
-	if c, ok := asFloat64(m["cost"]); ok {
-		u.cost = c
-		u.hasCost = true
-	} else if c, ok := asFloat64(m["cost_usd"]); ok {
-		u.cost = c
-		u.hasCost = true
-	} else if c, ok := asFloat64(m["costUSD"]); ok {
-		u.cost = c
-		u.hasCost = true
+	for _, k := range []string{"cost", "cost_usd", "costUSD"} {
+		if c, ok := asFloat64(m[k]); ok {
+			u.cost, u.costKnown, u.hasCost = c, true, true
+			break
+		}
 	}
 	return u
 }
@@ -612,10 +653,14 @@ func FetchSession(ctx context.Context, workspace, sessionID string) (SessionInfo
 	if err != nil {
 		return SessionInfo{}, err
 	}
-	if workspace != "" && info.Directory != "" {
+	if workspace != "" {
+		if info.Directory == "" {
+			return SessionInfo{}, fmt.Errorf("session %s has no directory; cannot verify workspace scope (%s)", info.ID, workspace)
+		}
 		if normalizePath(info.Directory) != normalizePath(workspace) {
 			return SessionInfo{}, fmt.Errorf("session %s is scoped to another workspace (%s, expected %s)", info.ID, info.Directory, workspace)
 		}
+		info.ScopeVerified = true
 	}
 	return info, nil
 }
@@ -642,16 +687,27 @@ func formatSessionCommandError(action string, r proc.Result) error {
 }
 
 func validateSessionID(id string) error {
-	trimmed := strings.TrimSpace(id)
-	if trimmed == "" {
+	if id == "" {
 		return errors.New("session ID is empty")
 	}
-	if strings.HasPrefix(id, "-") || strings.HasPrefix(trimmed, "-") {
+	if strings.TrimSpace(id) != id {
+		return fmt.Errorf("session ID %q must not contain leading/trailing whitespace", id)
+	}
+	if strings.HasPrefix(id, "-") {
 		return fmt.Errorf("session ID %q must not start with '-'", id)
+	}
+	if strings.Contains(id, "..") {
+		return fmt.Errorf("session ID %q must not contain '..'", id)
 	}
 	for _, r := range id {
 		if r < 0x20 || r == 0x7f {
 			return fmt.Errorf("session ID %q contains control characters", id)
+		}
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '_' || r == '-' || r == '.' || r == ':':
+		default:
+			return fmt.Errorf("session ID %q contains unsupported character %q", id, r)
 		}
 	}
 	return nil
@@ -670,6 +726,15 @@ func parseExportedSession(data []byte, fallbackID, source string) (SessionInfo, 
 }
 
 func parseExportObject(s string) (map[string]any, error) {
+	// Fast path: the whole payload is one JSON object (the common case).
+	decFast := json.NewDecoder(strings.NewReader(s))
+	decFast.UseNumber()
+	var fast map[string]any
+	if err := decFast.Decode(&fast); err == nil && fast != nil {
+		if looksLikeExportObject(fast) {
+			return fast, nil
+		}
+	}
 	var lastErr error
 	saw := false
 	attempts := 0
@@ -681,7 +746,7 @@ func parseExportObject(s string) (map[string]any, error) {
 		i := pos + rel
 		saw = true
 		attempts++
-		if attempts > 4096 {
+		if attempts > 256 {
 			break
 		}
 		dec := json.NewDecoder(strings.NewReader(s[i:]))
@@ -691,7 +756,13 @@ func parseExportObject(s string) (map[string]any, error) {
 			if lastErr == nil {
 				lastErr = err
 			}
-			pos = i + 1
+			// Skip to the next line-ish candidate instead of scanning every
+			// byte/brace, avoiding quadratic decoding of large noisy logs.
+			next := strings.IndexByte(s[i+1:], '\n')
+			if next < 0 {
+				break
+			}
+			pos = i + 1 + next
 			continue
 		}
 		if looksLikeExportObject(obj) {
@@ -768,14 +839,29 @@ func sessionFromExportMap(root map[string]any, fallbackID, source string) Sessio
 	return info
 }
 
-// FetchSessionHTTP fetches a session via the owned OpenCode server API.
+// FetchSessionHTTP fetches a session via the owned OpenCode server API. It
+// validates the base URL is loopback HTTP(S) and does not follow redirects.
 func FetchSessionHTTP(ctx context.Context, baseURL, sessionID string) (SessionInfo, error) {
+	return FetchSessionHTTPForWorkspace(ctx, baseURL, "", sessionID)
+}
+
+// FetchSessionHTTPForWorkspace fetches a session and verifies it belongs to
+// workspace when workspace is non-empty.
+func FetchSessionHTTPForWorkspace(ctx context.Context, baseURL, workspace, sessionID string) (SessionInfo, error) {
 	if err := validateSessionID(sessionID); err != nil {
 		return SessionInfo{}, err
 	}
 	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if base == "" {
 		return SessionInfo{}, errors.New("session API base URL is empty")
+	}
+	parsed, err := url.Parse(base)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return SessionInfo{}, fmt.Errorf("invalid session API base URL %q", baseURL)
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		return SessionInfo{}, fmt.Errorf("session API base URL must be loopback, got %q", parsed.Hostname())
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -785,7 +871,12 @@ func FetchSessionHTTP(ctx context.Context, baseURL, sessionID string) (SessionIn
 	if err != nil {
 		return SessionInfo{}, fmt.Errorf("build session API request: %w", err)
 	}
-	client := &http.Client{Timeout: sessionHTTPTimeout}
+	client := &http.Client{
+		Timeout: sessionHTTPTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return SessionInfo{}, fmt.Errorf("fetch session %s: %w", redact.SanitizeLine(sessionID), err)
@@ -805,7 +896,20 @@ func FetchSessionHTTP(ctx context.Context, baseURL, sessionID string) (SessionIn
 		}
 		return SessionInfo{}, fmt.Errorf("session API returned HTTP %d: %s", resp.StatusCode, msg)
 	}
-	return parseExportedSession(body, sessionID, "api")
+	info, err := parseExportedSession(body, sessionID, "api")
+	if err != nil {
+		return SessionInfo{}, err
+	}
+	if workspace != "" {
+		if info.Directory == "" {
+			return SessionInfo{}, fmt.Errorf("session %s has no directory; cannot verify workspace scope (%s)", info.ID, workspace)
+		}
+		if normalizePath(info.Directory) != normalizePath(workspace) {
+			return SessionInfo{}, fmt.Errorf("session %s is scoped to another workspace (%s, expected %s)", info.ID, info.Directory, workspace)
+		}
+		info.ScopeVerified = true
+	}
+	return info, nil
 }
 
 // OwnedServer is a running `opencode serve` child process managed by this
@@ -885,6 +989,7 @@ func StartOwnedServer(ctx context.Context, workspace string) (*OwnedServer, erro
 		_ = stdoutPipe.Close()
 		return nil, fmt.Errorf("start opencode serve: %w", err)
 	}
+	cmd.WaitDelay = 2 * time.Second
 	if err := cmd.Start(); err != nil {
 		_ = stdoutPipe.Close()
 		_ = stderrPipe.Close()
@@ -925,8 +1030,9 @@ func StartOwnedServer(ctx context.Context, workspace string) (*OwnedServer, erro
 		defer readWG.Done()
 		_, _ = io.Copy(&stderrTail, stderrPipe)
 	}()
+	// Wait immediately so WaitDelay can close pipes held by grandchildren;
+	// otherwise waiting on reader goroutines first can deadlock forever.
 	go func() {
-		readWG.Wait()
 		waitErr = cmd.Wait()
 		close(waitDone)
 	}()
@@ -979,7 +1085,7 @@ func StartOwnedServer(ctx context.Context, workspace string) (*OwnedServer, erro
 			}
 			return nil, fmt.Errorf("opencode serve exited before becoming ready: %s", msg)
 		case <-ticker.C:
-			if portOpen(port) {
+			if portOpen(port) && processAlive(pgid) {
 				return ready(fmt.Sprintf("http://127.0.0.1:%d", port))
 			}
 		case <-timer.C:
@@ -1013,6 +1119,13 @@ func streamServerLines(r io.Reader, tail *lockedTail, onLine func(string)) {
 			return
 		}
 	}
+}
+
+func processAlive(pid int) bool {
+	if pid <= 1 {
+		return false
+	}
+	return syscall.Kill(pid, 0) == nil
 }
 
 func portOpen(port int) bool {
@@ -1071,14 +1184,16 @@ func (s *OwnedServer) Close() error {
 
 // WithOwnedServer starts an owned server, runs fn with its base URL, closes the
 // server, and joins callback and close errors.
-func WithOwnedServer(ctx context.Context, workspace string, fn func(baseURL string) error) error {
+func WithOwnedServer(ctx context.Context, workspace string, fn func(baseURL string) error) (err error) {
 	srv, err := StartOwnedServer(ctx, workspace)
 	if err != nil {
 		return err
 	}
-	var fnErr error
+	defer func() {
+		err = errors.Join(err, srv.Close())
+	}()
 	if fn != nil {
-		fnErr = fn(srv.URL)
+		err = fn(srv.URL)
 	}
-	return errors.Join(fnErr, srv.Close())
+	return err
 }

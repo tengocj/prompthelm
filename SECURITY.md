@@ -43,15 +43,19 @@ maintainer is available. Please allow time for a fix before public disclosure.
   until you trust that repository. Overrides can change model, agent, planner,
   permissions, concurrency, Git commit policy, and hands-free setup mode.
 - **Selective Git mutations.** Git commit policy is `off` by default. `end`
-  commits Git-observed changed paths after a completed run; `step` commits
-  observed changed paths at completed step boundaries plus trailing changes at
-  finalization. Only non-pre-existing changed paths are staged; pre-existing
-  user changes are preserved, commit messages are bounded/sanitized, executor
-  commits are reconciled and deduped, and history is never rewritten.
-- **Sessions stay workspace-scoped.** Session discovery/fetch uses the official
-  OpenCode session interface scoped to the run workspace (or an owned local
-  server for the explicit query), is read-only, does not read credential files,
-  and attaches provider-reported totals separately from streamed step usage.
+  commits Git-observed changed paths after a completed run; `step` commits only
+  at explicitly correlated, verified step boundaries (isolating newly changed
+  non-pre-existing paths and showing a skip reason for implicit/ambiguous
+  evidence) plus trailing changes at finalization. Pre-existing user changes
+  are preserved, commit messages are bounded/sanitized, executor commits are
+  reconciled and deduped, failed auto-commits restore the index, and history is
+  never rewritten.
+- **Sessions stay workspace-verified.** Session discovery/fetch requires a
+  non-empty directory matching the run workspace through the official OpenCode
+  session interface (or an owned loopback server for the explicit query), is
+  read-only, does not read credential files, rejects non-loopback HTTP URLs and
+  redirects, and attaches provider-reported totals separately from streamed
+  usage. Missing provider fields remain `unknown` instead of zero.
 - **Resume does not replay mutations.** Resuming continues the recorded session
   without redoing completed work; sessions without an ID are labelled as a
   fresh continuation.

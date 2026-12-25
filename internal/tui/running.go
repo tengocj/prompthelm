@@ -326,14 +326,11 @@ func (m *Model) updateRunning(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "p":
 		return m.executeCommandFrom("preview", ModeRunning)
 	case "s":
-		if m.isActiveRun(m.run) {
-			return m, m.setStatus("Run still active — summary is available when it finishes")
-		}
 		if m.run != nil {
-			if m.run.Summary == nil {
-				m.run.Summary = m.run.BuildSummary(m.now())
-			}
+			m.run.Summary = m.run.BuildSummary(m.now())
+			m.saveRunQuiet()
 			m.summaryReturn = ModeRunning
+			m.summaryScroll = 0
 			m.mode = ModeSummary
 		}
 	case "left", "h":
@@ -473,6 +470,10 @@ func eventStyleKey(e event.Event) (glyph, label, kind string) {
 	}
 }
 
+func eventRepeatKey(e event.Event) string {
+	return strings.Join([]string{string(e.Type), e.AgentID, e.Name, e.Status, e.Text}, "\x00")
+}
+
 func (m *Model) eventLines(events []event.Event, withAgent bool) []string {
 	var out []string
 	start := time.Time{}
@@ -482,7 +483,17 @@ func (m *Model) eventLines(events []event.Event, withAgent bool) []string {
 			start = m.run.CreatedAt
 		}
 	}
-	for _, e := range events {
+	for i := 0; i < len(events); i++ {
+		e := events[i]
+		// Collapse consecutive repeated events (for example retries or repeated
+		// tool output) into one row with an explicit repeat count, keeping the
+		// underlying events intact in the bounded journal for the logs view.
+		repeats := 1
+		key := eventRepeatKey(e)
+		for i+1 < len(events) && eventRepeatKey(events[i+1]) == key {
+			repeats++
+			i++
+		}
 		glyph, label, kind := eventStyleKey(e)
 		offset := ""
 		if !start.IsZero() && !e.Time.IsZero() {
@@ -493,6 +504,9 @@ func (m *Model) eventLines(events []event.Event, withAgent bool) []string {
 		text := redact.SanitizeLine(e.Text)
 		if text == "" {
 			text = string(e.Type)
+		}
+		if repeats > 1 {
+			text += fmt.Sprintf(" ×%d", repeats)
 		}
 		agent := ""
 		if withAgent || (m.selAgent == "" && m.run != nil && e.AgentID != "" && e.AgentID != m.run.RootAgentID) {
@@ -668,12 +682,18 @@ func (m *Model) agentSectionLinesAt(width, baseY int) []string {
 	renderAgent := func(a *state.Agent) string {
 		return m.agentRowLine(a, m.selAgent == a.ID, width, depths[a.ID])
 	}
+	foldX := func(a *state.Agent) int {
+		// The fold marker sits at the start of the row's indentation (before
+		// the selection arrow), so click zones follow actual tree depth.
+		return max(0, strWidth(m.agentIndent(depths[a.ID])))
+	}
 	rowIdx := 0
 	appendAgentRow := func(a *state.Agent) {
 		rowY := baseY + len(out)
 		out = append(out, renderAgent(a))
 		if m.hasAgentChildren(a.ID) {
-			m.agentZones = append(m.agentZones, clickZone{Y0: rowY, Y1: rowY, X0: 0, X1: 5, Kind: "agent-toggle", ID: a.ID, Index: rowIdx})
+			fx := foldX(a)
+			m.agentZones = append(m.agentZones, clickZone{Y0: rowY, Y1: rowY, X0: fx, X1: min(max(4, width), fx+4), Kind: "agent-toggle", ID: a.ID, Index: rowIdx})
 		}
 		m.agentZones = append(m.agentZones, clickZone{Y0: rowY, Y1: rowY, X0: 0, X1: max(4, width), Kind: "agent", ID: a.ID, Index: rowIdx})
 		rowIdx++
@@ -711,9 +731,22 @@ func (m *Model) agentSectionLinesAt(width, baseY int) []string {
 		for _, a := range bg {
 			items = append(items, renderAgent(a))
 		}
-		out = append(out, m.inlineSection("Background jobs (separate from active agents)", items, width)...)
-		for _, a := range bg {
-			rowY := baseY + len(out) - 1
+		bgStart := len(out)
+		const bgHeading = "Background jobs (separate from active agents)"
+		out = append(out, m.inlineSection(bgHeading, items, width)...)
+		for i, a := range bg {
+			rowY := baseY + bgStart + i
+			if m.hasAgentChildren(a.ID) {
+				// inlineSection puts the first job after the heading prefix and
+				// later jobs after a two-space indent; keep the fold zone on the
+				// visible marker position for both cases.
+				shift := 2
+				if i == 0 {
+					shift = strWidth(bgHeading) + 3
+				}
+				fx := shift + foldX(a)
+				m.agentZones = append(m.agentZones, clickZone{Y0: rowY, Y1: rowY, X0: fx, X1: min(max(4, width), fx+4), Kind: "agent-toggle", ID: a.ID, Index: rowIdx})
+			}
 			m.agentZones = append(m.agentZones, clickZone{Y0: rowY, Y1: rowY, X0: 0, X1: max(4, width), Kind: "agent", ID: a.ID, Index: rowIdx})
 			rowIdx++
 		}
@@ -768,22 +801,20 @@ func (m *Model) evidenceLines(width int) []string {
 	}
 	var out []string
 	active := len(run.ActiveAgents())
-	out = append(out, clipANSI(m.st.Heading.Render("Evidence")+" "+m.st.Muted.Render(fmt.Sprintf("· Active agents: %d · background: %d · inactive: %d", active, len(run.BackgroundJobs()), len(run.InactiveAgents()))), width))
-	// Usage (only when supplied). Streamed step usage is shown separately from
-	// scoped session totals so the same tokens are never counted twice.
-	// In the full-width stacked view keep usage on one clipped line so reported
-	// test evidence remains visible at 80x24; in narrow split columns wrap it.
-	lineOrWrap := func(text string, style func(...string) string) {
-		if width >= 72 {
-			out = append(out, clipANSI(style(clipPlain(text, width)), width))
-			return
-		}
+	evidenceHead := fmt.Sprintf("· Active agents: %d · background: %d · inactive: %d", active, len(run.BackgroundJobs()), len(run.InactiveAgents()))
+	if len(run.Tests) > 0 {
+		evidenceHead += fmt.Sprintf(" · tests %d reported", len(run.Tests))
+	}
+	out = append(out, clipANSI(m.st.Heading.Render("Evidence")+" "+m.st.Muted.Render(evidenceHead), width))
+	wrapLine := func(text string, style func(...string) string) {
 		for _, l := range wrapPlain(text, width) {
 			out = append(out, clipANSI(style(l), width))
 		}
 	}
+	// Usage (only when supplied). Streamed usage is shown separately from
+	// scoped session totals so the same tokens are never counted twice.
 	if run.Usage.Known() {
-		lineOrWrap("Usage: "+strings.Join(usageBreakdown(run.Usage), " · ")+" · source "+orDash(redact.SanitizeLine(run.Usage.Source)), m.st.Text.Render)
+		wrapLine("Usage: "+strings.Join(usageBreakdown(run.Usage), " · ")+" · source "+orDash(redact.SanitizeLine(run.Usage.Source)), m.st.Text.Render)
 	} else {
 		out = append(out, clipANSI(m.st.Muted.Render("Usage: tokens unknown · cost unknown (provider supplied none)"), width))
 	}
@@ -792,11 +823,10 @@ func (m *Model) evidenceLines(width int) []string {
 		if src == "" {
 			src = "session"
 		}
-		lineOrWrap("Session (scoped): "+strings.Join(usageBreakdown(*run.SessionUsage), " · ")+" · source "+src+" · separate from streamed usage", m.st.Subtle.Render)
-	} else if m.sessionErr != "" {
-		for _, l := range wrapPlain("Session fetch: "+redact.SanitizeLine(m.sessionErr), width) {
-			out = append(out, clipANSI(m.st.Warning.Render(l), width))
-		}
+		wrapLine("Session (scoped): "+strings.Join(usageBreakdown(*run.SessionUsage), " · ")+" · source "+src+" · separate from streamed usage", m.st.Subtle.Render)
+	}
+	if m.sessionErr != "" && (m.sessionErrRunID == "" || m.sessionErrRunID == run.ID) {
+		wrapLine("Session fetch: "+redact.SanitizeLine(m.sessionErr), m.st.Warning.Render)
 	}
 	// Tests (reported, never claimed Git-verified).
 	if len(run.Tests) == 0 {
@@ -814,13 +844,18 @@ func (m *Model) evidenceLines(width int) []string {
 			if !strings.Contains(strings.ToLower(status), "reported") {
 				status += " (reported)"
 			}
-			out = append(out, clipANSI(st.Render(glyph)+" "+m.st.Text.Render(clipPlain(redact.SanitizeLine(t.Name)+" — "+status, max(8, width-2))), width))
+			for _, l := range wrapPlain(redact.SanitizeLine(t.Name)+" — "+status, max(8, width-2)) {
+				out = append(out, clipANSI(st.Render(glyph)+" "+m.st.Text.Render(l), width))
+			}
 		}
 	}
 	// Commits (Git-verified) vs reported.
 	if len(run.Commits) > 0 {
 		for _, c := range run.Commits {
-			out = append(out, clipANSI(m.st.Success.Render("✓ COMMIT")+" "+m.st.Text.Render(clipPlain(c.Hash+" "+c.Subject+" (Git-verified)", max(8, width-12))), width))
+			label := redact.SanitizeLine(c.Hash) + " " + redact.SanitizeLine(c.Subject) + " (Git-verified)"
+			for _, l := range wrapPlain(label, max(8, width-12)) {
+				out = append(out, clipANSI(m.st.Success.Render("✓ COMMIT")+" "+m.st.Text.Render(l), width))
+			}
 		}
 	} else if !run.Demo {
 		label := "Commits: none observed (Git-verified)"
@@ -831,7 +866,10 @@ func (m *Model) evidenceLines(width int) []string {
 	}
 	if len(run.ChangedFiles) > 0 {
 		for _, f := range run.ChangedFiles {
-			out = append(out, clipANSI(m.st.Text.Render("  Δ "+clipPlain(f.Path+" ["+f.Status+"]", max(8, width-4)))+m.st.Subtle.Render(" Git-verified"), width))
+			label := redact.SanitizeLine(f.Path) + " [" + redact.SanitizeLine(f.Status) + "]"
+			for _, l := range wrapPlain(label, max(8, width-4)) {
+				out = append(out, clipANSI(m.st.Text.Render("  Δ "+l)+m.st.Subtle.Render(" Git-verified"), width))
+			}
 		}
 	} else {
 		// Reported file changes are labelled as not Git-verified while running.
@@ -843,7 +881,9 @@ func (m *Model) evidenceLines(width int) []string {
 				if name == "" {
 					name = redact.SanitizeLine(e.Text)
 				}
-				out = append(out, clipANSI(m.st.Warning.Render("○ FILE ")+m.st.Text.Render(clipPlain(name+" (reported, not Git-verified)", max(8, width-6))), width))
+				for _, l := range wrapPlain(name+" (reported, not Git-verified)", max(8, width-6)) {
+					out = append(out, clipANSI(m.st.Warning.Render("○ FILE ")+m.st.Text.Render(l), width))
+				}
 				if reported >= 3 {
 					break
 				}
@@ -858,19 +898,22 @@ func (m *Model) evidenceLines(width int) []string {
 		}
 	}
 	if run.PermissionDenied {
-		for _, l := range wrapPlain("▲ Permission request auto-rejected: non-interactive OpenCode cannot ask. Set permissions=auto (--auto) in /settings or run `opencode` interactively.", max(8, width)) {
-			out = append(out, clipANSI(m.st.Warning.Render(l), width))
-		}
+		wrapLine("▲ Permission request auto-rejected: non-interactive OpenCode cannot ask. Set permissions=auto (--auto) in /settings or run `opencode` interactively.", m.st.Warning.Render)
 	}
-	if run.Error != "" && run.Status != state.StatusCompleted {
-		for _, l := range wrapPlain("✕ "+redact.SanitizeLine(run.Error), max(8, width)) {
-			out = append(out, clipANSI(m.st.Danger.Render(l), width))
-		}
+	if run.Error != "" {
+		wrapLine("✕ "+redact.SanitizeLine(run.Error), m.st.Danger.Render)
+	}
+	if run.GitEvidenceError != "" {
+		wrapLine("▲ Git evidence: "+redact.SanitizeLine(run.GitEvidenceError), m.st.Warning.Render)
+	}
+	if run.StepSkipNote != "" {
+		wrapLine("▲ "+redact.SanitizeLine(run.StepSkipNote), m.st.Warning.Render)
 	}
 	if run.ResumeOf != "" {
 		out = append(out, clipANSI(m.st.Subtle.Render("Resume of "+redact.SanitizeLine(run.ResumeOf)+" · session "+orDash(redact.SanitizeLine(run.SessionID))), width))
 	}
-	// Observed completions and remaining work stay explicitly separated.
+	// Observed completions and remaining work stay explicitly separated and
+	// wrap across lines so evidence is never silently clipped.
 	for _, l := range agentsCompletedRemaining(run, width) {
 		out = append(out, clipANSI(m.st.Muted.Render(l), width))
 	}
@@ -1086,11 +1129,16 @@ func (m *Model) viewRunning() string {
 			headerBlock = append(headerBlock, m.st.Muted.Render(line))
 		}
 	}
+	tokenSummary := "tokens observed unknown"
+	if total := run.Usage.TokenTotal(); total != nil {
+		tokenSummary = fmt.Sprintf("tokens observed %d", *total)
+	}
 	metaParts := []string{
 		"workspace " + redact.SanitizeLine(run.Workspace),
 		"model " + orDash(redact.SanitizeLine(run.ExecutorModel)),
 		"permissions " + orDash(redact.SanitizeLine(run.Permissions)),
 		"auto-commit " + onOff(run.AutoCommit),
+		tokenSummary,
 	}
 	var metaLines []string
 	if w := m.w; w >= 100 || strWidth(metaParts[0])+3+strWidth(metaParts[1]) > width {
@@ -1104,7 +1152,11 @@ func (m *Model) viewRunning() string {
 	for _, line := range metaLines {
 		headerBlock = append(headerBlock, m.st.Muted.Render(line))
 	}
-	if run.Error != "" && run.Status != state.StatusCompleted {
+	blockerLine := "blockers: " + redact.SanitizeLine(m.runBlockerSummary(run))
+	for _, l := range wrapPlain(blockerLine, width) {
+		headerBlock = append(headerBlock, m.st.Muted.Render(l))
+	}
+	if run.Error != "" {
 		for _, l := range wrapPlain("✕ "+redact.SanitizeLine(run.Error), width) {
 			headerBlock = append(headerBlock, m.st.Danger.Render(l))
 		}
@@ -1115,7 +1167,7 @@ func (m *Model) viewRunning() string {
 	}
 	hints := "tab focus · ↑↓ select/scroll · enter drill · ←→ fold · f filter · / search · x failure · s summary · d diff · r runs · esc"
 	if active {
-		hints = "ctrl+c cancel · r runs · p payload · tab focus · ↑↓ select/scroll · enter drill · ←→ fold · f filter · / search · x failure · d diff · esc detach"
+		hints = "ctrl+c cancel · s summary · r runs · p payload · tab focus · ↑↓ select/scroll · enter drill · ←→ fold · f filter · / search · x failure · d diff · esc detach"
 	} else if m.running {
 		hints = "active " + redact.SanitizeLine(m.activeRun.ID) + " · ctrl+c cancels · r runs · p payload · ↑↓ scroll · ←→ fold · f filter · / search · x failure · s summary · d diff · esc"
 	}
@@ -1128,6 +1180,31 @@ func (m *Model) viewRunning() string {
 			rightW = 30
 		}
 		left := m.leftPaneLines(run, leftW, 2+len(headerBlock))
+		if len(left) > mh {
+			if m.narrowTopScroll < 0 {
+				m.narrowTopScroll = 0
+			}
+			maxStart := len(left) - mh
+			if m.narrowTopScroll > maxStart {
+				m.narrowTopScroll = maxStart
+			}
+			start := m.narrowTopScroll
+			left = append([]string(nil), left[start:start+mh]...)
+			if len(m.agentZones) > 0 {
+				visible := make([]clickZone, 0, len(m.agentZones))
+				for _, z := range m.agentZones {
+					y0, y1 := z.Y0-start, z.Y1-start
+					if y1 < 2+len(headerBlock) || y0 >= 2+len(headerBlock)+mh {
+						continue
+					}
+					z.Y0, z.Y1 = y0, y1
+					visible = append(visible, z)
+				}
+				m.agentZones = visible
+			}
+		} else if m.narrowTopScroll > 0 {
+			m.narrowTopScroll = 0
+		}
 		right := m.rightPaneLines(run, rightW, mh)
 		body := make([]string, 0, len(headerBlock)+mh)
 		for _, l := range headerBlock {
@@ -1170,8 +1247,21 @@ func (m *Model) viewRunning() string {
 			m.narrowTopScroll = maxStart
 		}
 		start := m.narrowTopScroll
+		m.narrowTopScroll = start
 		moreBelow := len(top) - (start + maxTop)
 		top = append([]string(nil), top[start:start+maxTop]...)
+		if len(m.agentZones) > 0 {
+			visible := make([]clickZone, 0, len(m.agentZones))
+			for _, z := range m.agentZones {
+				y0, y1 := z.Y0-start, z.Y1-start
+				if y1 < 2+len(headerBlock) || y0 >= 2+len(headerBlock)+len(top) {
+					continue
+				}
+				z.Y0, z.Y1 = y0, y1
+				visible = append(visible, z)
+			}
+			m.agentZones = visible
+		}
 		switch {
 		case start > 0 && moreBelow > 0:
 			summaryNote = fmt.Sprintf("↑ pgup · ↓%d pgdown", moreBelow)
@@ -1221,7 +1311,14 @@ func (m *Model) eventLinesNarrow(events []event.Event, width int) []string {
 			start = m.run.CreatedAt
 		}
 	}
-	for _, e := range events {
+	for i := 0; i < len(events); i++ {
+		e := events[i]
+		repeats := 1
+		key := eventRepeatKey(e)
+		for i+1 < len(events) && eventRepeatKey(events[i+1]) == key {
+			repeats++
+			i++
+		}
 		glyph, label, kind := eventStyleKey(e)
 		offset := ""
 		if !start.IsZero() && !e.Time.IsZero() {
@@ -1230,6 +1327,9 @@ func (m *Model) eventLinesNarrow(events []event.Event, width int) []string {
 		text := redact.SanitizeLine(e.Text)
 		if text == "" {
 			text = string(e.Type)
+		}
+		if repeats > 1 {
+			text += fmt.Sprintf(" ×%d", repeats)
 		}
 		agent := ""
 		if m.selAgent == "" && m.run != nil && e.AgentID != "" && e.AgentID != m.run.RootAgentID {
@@ -1535,6 +1635,45 @@ func (m *Model) jumpDrillFailure(agents []*state.Agent) tea.Cmd {
 		}
 	}
 	return m.setStatus("No failures observed in this run")
+}
+
+// runBlockerSummary summarizes observed blockers for the stable run header.
+func (m *Model) runBlockerSummary(run *state.Run) string {
+	if run == nil {
+		return "none observed"
+	}
+	var parts []string
+	if n := len(run.OpenApprovalWaits()); n > 0 {
+		parts = append(parts, fmt.Sprintf("%d approval wait(s)", n))
+	}
+	waiting, failed := 0, 0
+	for _, a := range run.AgentList() {
+		switch a.Status {
+		case state.AgentWaiting:
+			waiting++
+		case state.AgentFailed:
+			failed++
+		}
+	}
+	if waiting > 0 {
+		parts = append(parts, fmt.Sprintf("%d waiting agent(s)", waiting))
+	}
+	if failed > 0 {
+		parts = append(parts, fmt.Sprintf("%d failed agent(s)", failed))
+	}
+	if run.PermissionDenied {
+		parts = append(parts, "permission auto-rejected")
+	}
+	if run.GitEvidenceError != "" {
+		parts = append(parts, "Git evidence error")
+	}
+	if run.Error != "" {
+		parts = append(parts, "run error")
+	}
+	if len(parts) == 0 {
+		return "none observed"
+	}
+	return strings.Join(parts, " · ")
 }
 
 func mapRunStatus(s string) string {
@@ -2242,12 +2381,14 @@ func (m *Model) updateRuns(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		r := m.runs[m.runIdx]
 		if m.running && m.activeRun != nil && m.activeRun.ID == r.ID {
 			m.run = m.activeRun
+			m.syncCollapsedFromRun(m.run)
 			m.mode = ModeRunning
 			m.fromRuns = false
 			return m, nil
 		}
 		m.run = r
 		m.fromRuns = true
+		m.syncCollapsedFromRun(r)
 		m.selAgent = ""
 		m.agentIdx = 0
 		m.activityFocus = 0
@@ -2380,6 +2521,7 @@ func (m *Model) plannerIndexName() string {
 
 func (m *Model) viewRuns() string {
 	body := []string{m.st.Title.Render("Saved runs")}
+	m.runsZones = nil
 	if len(m.runs) == 0 {
 		body = append(body, "")
 		body = append(body, m.st.Muted.Render("No saved runs yet. Start in /home; runs are stored under "+m.opt.Paths.DataDir+"."))
@@ -2426,6 +2568,8 @@ func (m *Model) viewRuns() string {
 			session += " · resume of " + redact.SanitizeLine(r.ResumeOf)
 		}
 		line := fmt.Sprintf("%s%s %-10s %s  %s  %s%s", sel, g, label, redact.SanitizeLine(r.ID), r.CreatedAt.Local().Format("01-02 15:04"), redact.SanitizeLine(summary), session)
+		rowY := 2 + len(body)
+		m.runsZones = append(m.runsZones, clickZone{Y0: rowY, Y1: rowY + 1, X0: 0, X1: max(4, m.w), Kind: "run", Index: i})
 		if i == m.runIdx {
 			body = append(body, m.st.Selected.Render(clipPlain(line, max(10, m.w))))
 		} else {

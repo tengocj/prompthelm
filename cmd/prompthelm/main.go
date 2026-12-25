@@ -116,10 +116,10 @@ FLAGS / ENVIRONMENT
 TUI COMMANDS
   /help /home /run /connect /model /settings /agents /runs /diff /stop /resume
   /context /preview /brief /revise /approve /trust /copy /save /clear /demo /palette /quit
-  /hands-free /summary /sessions
+  /hands-free /summary /sessions /logs
   ctrl+k opens the searchable command palette; ctrl+c cancels active planning/execution.
   Mouse: click selects, double-click opens, wheel scrolls lists and run panes.
-  Git commit policy: off (default), end (after a completed run), step (at observed step boundaries).
+  Git commit policy: off (default), end (after a completed run), step (only at explicitly correlated planned step boundaries plus trailing changes).
 
 No telemetry is sent. Transcripts are opt-in. Docs: README.md and docs/.
 `, buildinfo.Version)

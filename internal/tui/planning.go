@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1702,10 +1703,15 @@ func (m *Model) startRun(tickSeq int) tea.Cmd {
 	run.UpdatedAt = now
 	m.runBase = git.Snapshot{}
 	m.stepBase = git.Snapshot{}
+	m.stepBases = map[string]git.Snapshot{}
 	if !demo {
 		m.runBase = git.Observe(context.Background(), run.Workspace)
 		m.stepBase = m.runBase
-		run.BaseHead = m.runBase.Head
+		m.stepBases[run.ID] = m.runBase
+		run.BaseHead = m.runBase.HeadFull
+		if run.BaseHead == "" {
+			run.BaseHead = m.runBase.Head
+		}
 		run.Branch = m.runBase.Branch
 		run.Preexisting = m.runBase.Paths()
 	}
@@ -1723,6 +1729,7 @@ func (m *Model) startRun(tickSeq int) tea.Cmd {
 		StartedAt: now,
 	}, now)
 	m.run = run
+	m.syncCollapsedFromRun(run)
 	m.activeRun = run
 	m.pendingResume = nil
 	m.approvalDirty = false
@@ -1794,9 +1801,9 @@ func (m *Model) cancelActiveRun() {
 	}
 }
 
-func (m *Model) ingestEvent(run *state.Run, e event.Event) {
+func (m *Model) ingestEvent(run *state.Run, e event.Event) tea.Cmd {
 	if run == nil {
-		return
+		return nil
 	}
 	maxEvents := m.svc.Settings.Retention.MaxEvents
 	if maxEvents <= 0 {
@@ -1804,17 +1811,16 @@ func (m *Model) ingestEvent(run *state.Run, e event.Event) {
 	}
 	added := run.Append(e, maxEvents)
 	if !added {
-		return
+		return nil
 	}
 	if e.Type == event.PermissionAsked && e.Status == "auto-rejected" {
 		m.status = "▲ Permission auto-rejected by non-interactive OpenCode — enable permissions=auto in /settings to allow tools"
 		m.errMsg = ""
 	}
-	if e.Type == event.StepCompleted && !run.Demo {
+	var stepCmd tea.Cmd
+	if e.Type == event.StepCompleted && !run.Demo && !state.IsModelTurn(e) {
 		if step := completedStepFor(run, e); step != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			m.stepBase = m.svc.FinalizeStep(ctx, run, step, m.stepBase)
-			cancel()
+			stepCmd = m.enqueueStepEvidence(run, step)
 		}
 	}
 	important := e.Type == event.AgentStarted || e.Type == event.AgentCompleted || e.Type == event.Error ||
@@ -1822,10 +1828,11 @@ func (m *Model) ingestEvent(run *state.Run, e event.Event) {
 	if important || run.EventsTotal%8 == 0 {
 		m.saveRunQuiet()
 	}
+	return stepCmd
 }
 
-// completedStepFor resolves the step boundary just closed by a StepCompleted
-// event, preferring an explicit numeric index when the provider supplies one.
+// completedStepFor resolves the not-yet-finalized planned step boundary just
+// closed by a StepCompleted event, preferring an explicit numeric index.
 func completedStepFor(run *state.Run, e event.Event) *state.StepBoundary {
 	if run == nil || len(run.Steps) == 0 {
 		return nil
@@ -1842,22 +1849,194 @@ func completedStepFor(run *state.Run, e event.Event) *state.StepBoundary {
 		}
 	}
 	if idx > 0 {
-		for i := len(run.Steps) - 1; i >= 0; i-- {
-			if run.Steps[i].Index == idx && run.Steps[i].Status == "completed" {
-				return &run.Steps[i]
-			}
+		if step := run.StepByIndex(idx); step != nil && step.Status == "completed" && step.FinalizedAt.IsZero() {
+			return step
 		}
+		return nil
 	}
 	for i := len(run.Steps) - 1; i >= 0; i-- {
-		if run.Steps[i].Status == "completed" {
+		if run.Steps[i].Status == "completed" && run.Steps[i].FinalizedAt.IsZero() {
 			return &run.Steps[i]
 		}
 	}
 	return nil
 }
 
+func stepKey(runID string, index int) string {
+	return fmt.Sprintf("%s:%d", runID, index)
+}
+
+func (m *Model) enqueueStepEvidence(run *state.Run, step *state.StepBoundary) tea.Cmd {
+	if run == nil || step == nil {
+		return nil
+	}
+	key := stepKey(run.ID, step.Index)
+	if m.stepPendingKeys == nil {
+		m.stepPendingKeys = map[string]bool{}
+	}
+	if m.stepPendingKeys[key] {
+		return nil
+	}
+	m.stepPendingKeys[key] = true
+	m.stepQueue = append(m.stepQueue, stepEvidenceTask{runID: run.ID, index: step.Index})
+	if m.stepEvidenceBusy {
+		return nil
+	}
+	return m.startNextStepEvidence()
+}
+
+// startNextStepEvidence collects Git evidence off the UI goroutine, one step
+// boundary at a time so each starts from the previous boundary's snapshot.
+func (m *Model) startNextStepEvidence() tea.Cmd {
+	if m.stepEvidenceBusy || len(m.stepQueue) == 0 {
+		return nil
+	}
+	task := m.stepQueue[0]
+	m.stepQueue = m.stepQueue[1:]
+	var run *state.Run
+	switch {
+	case m.activeRun != nil && m.activeRun.ID == task.runID:
+		run = m.activeRun
+	case m.run != nil && m.run.ID == task.runID:
+		run = m.run
+	default:
+		if loaded, err := m.svc.Store.LoadRun(task.runID); err == nil {
+			run = loaded
+		}
+	}
+	if run == nil {
+		delete(m.stepPendingKeys, stepKey(task.runID, task.index))
+		return m.startNextStepEvidence()
+	}
+	step := run.StepByIndex(task.index)
+	if step == nil {
+		delete(m.stepPendingKeys, stepKey(task.runID, task.index))
+		return m.startNextStepEvidence()
+	}
+	m.stepEvidenceBusy = true
+	before, ok := m.stepBases[run.ID]
+	if !ok {
+		before = m.stepBase
+	}
+	spec := app.StepSpec{
+		Workspace: run.Workspace,
+		BaseHead:  run.BaseHead,
+		Subject:   runSubjectForUI(run),
+		Policy:    runGitPolicyForUI(run),
+		StepIndex: step.Index,
+		StepLabel: step.Label,
+		Explicit:  step.Explicit,
+		AllowAuto: run.Status == state.StatusRunning || run.Status == state.StatusApproved || m.isActiveRun(run),
+		Before:    before,
+		Now:       m.now(),
+	}
+	runID, idx := task.runID, task.index
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		ev := app.CollectStepEvidence(ctx, spec)
+		return stepEvidenceMsg{runID: runID, index: idx, ev: ev}
+	}
+}
+
+func runSubjectForUI(r *state.Run) string {
+	if r != nil && r.Brief != nil {
+		if r.Brief.Title != "" {
+			return r.Brief.Title
+		}
+		if r.Brief.Objective != "" {
+			return r.Brief.Objective
+		}
+	}
+	if r != nil {
+		return r.Task
+	}
+	return ""
+}
+
+func runGitPolicyForUI(r *state.Run) string {
+	if r == nil {
+		return settings.GitPolicyOff
+	}
+	if r.GitPolicy == settings.GitPolicyStep || r.GitPolicy == settings.GitPolicyEnd {
+		return r.GitPolicy
+	}
+	if r.AutoCommit {
+		return settings.GitPolicyEnd
+	}
+	return settings.GitPolicyOff
+}
+
+func (m *Model) applyStepEvidenceMsg(msg stepEvidenceMsg) tea.Cmd {
+	m.stepEvidenceBusy = false
+	key := stepKey(msg.runID, msg.index)
+	delete(m.stepPendingKeys, key)
+	var run *state.Run
+	switch {
+	case m.activeRun != nil && m.activeRun.ID == msg.runID:
+		run = m.activeRun
+	case m.run != nil && m.run.ID == msg.runID:
+		run = m.run
+	default:
+		if loaded, err := m.svc.Store.LoadRun(msg.runID); err == nil {
+			run = loaded
+		}
+	}
+	if run != nil {
+		if step := run.StepByIndex(msg.index); step != nil {
+			app.ApplyStepEvidence(run, step, msg.ev)
+			if m.stepBases == nil {
+				m.stepBases = map[string]git.Snapshot{}
+			}
+			m.stepBases[run.ID] = msg.ev.After
+			if m.activeRun != nil && m.activeRun.ID == run.ID {
+				m.stepBase = msg.ev.After
+			}
+			run.Summary = run.BuildSummary(m.now())
+			if m.run != nil && m.run.ID == run.ID {
+				m.saveRunQuiet()
+			} else {
+				_ = m.svc.SaveRun(run, nil)
+			}
+		}
+	}
+	var cmds []tea.Cmd
+	if next := m.startNextStepEvidence(); next != nil {
+		cmds = append(cmds, next)
+	} else if m.pendingResult != nil && m.eventsClosed {
+		if fin := m.maybeFinalizeRun(); fin != nil {
+			cmds = append(cmds, fin)
+		}
+	}
+	return tea.Batch(cmds...)
+}
+
+func cloneRunForFinalize(r *state.Run) *state.Run {
+	if r == nil {
+		return nil
+	}
+	data, err := json.Marshal(r)
+	if err != nil {
+		cp := *r
+		return &cp
+	}
+	var cp state.Run
+	if err := json.Unmarshal(data, &cp); err != nil {
+		out := *r
+		return &out
+	}
+	cp.PrepareLoaded()
+	return &cp
+}
+
 func (m *Model) maybeFinalizeRun() tea.Cmd {
+	if m.finalizing {
+		return nil
+	}
 	if m.pendingResult == nil || !m.eventsClosed {
+		return nil
+	}
+	if m.stepEvidenceBusy || len(m.stepQueue) > 0 || m.pendingResult == nil {
 		return nil
 	}
 	run := m.activeRun
@@ -1873,19 +2052,29 @@ func (m *Model) maybeFinalizeRun() tea.Cmd {
 	m.running = false
 	m.cancelRun = nil
 	m.activeRun = nil
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-	defer cancel()
-	m.svc.FinalizeRunFrom(ctx, run, res, m.runBase)
-	// Persist an evidence-honest end-of-run summary and action menu source.
-	run.Summary = run.BuildSummary(m.now())
-	// Persist transcript only when opted in.
-	var transcript []byte
-	if m.svc.Settings.Privacy.Transcripts {
-		transcript = app.SanitizeTranscript(run)
-	}
-	_ = m.svc.SaveRun(run, transcript)
-	m.reloadRuns()
+	m.finalizing = true
+	m.finalizingRun = run
 	m.runEvCh = nil
+	before := m.runBase
+	cloned := cloneRunForFinalize(run)
+	if cloned == nil {
+		m.finalizing = false
+		return nil
+	}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		m.svc.FinalizeRunFrom(ctx, cloned, res, before)
+		return finalizeDoneMsg{run: cloned}
+	}
+}
+
+// finishRunStatus reports the finalized run outcome and attaches provider
+// session evidence when available.
+func (m *Model) finishRunStatus(run *state.Run) tea.Cmd {
+	if run == nil {
+		return nil
+	}
 	var msg string
 	switch run.Status {
 	case state.StatusCompleted:
@@ -1932,6 +2121,7 @@ func (m *Model) executeCommandFrom(id string, ret Mode) (tea.Model, tea.Cmd) {
 			return m, m.setError("No run yet — submit a task first")
 		}
 		m.run = target
+		m.syncCollapsedFromRun(target)
 		m.fromRuns = false
 		m.errMsg = ""
 		m.mode = ModeRunning
@@ -2008,25 +2198,52 @@ func (m *Model) executeCommandFrom(id string, ret Mode) (tea.Model, tea.Cmd) {
 		}
 	case "hands-free", "handsfree", "setup":
 		return m, m.setStatus(m.toggleHandsFree())
+	case "logs":
+		if m.run == nil {
+			return m, m.setError("No run yet — submit a task first")
+		}
+		if ret == "" || ret == ModeLogs {
+			ret = ModeRunning
+		}
+		m.logsReturn = ret
+		m.logsScroll = 0
+		m.logsText = ""
+		if m.svc.Settings.Privacy.Transcripts {
+			if data, err := m.svc.Store.LoadTranscript(m.run.ID); err == nil && len(data) > 0 {
+				m.logsText = redact.Clean(string(data))
+			}
+		}
+		if m.logsText == "" {
+			m.logsText = redact.Clean(string(app.SanitizeTranscript(m.run)))
+		}
+		m.mode = ModeLogs
 	case "summary":
 		if m.run == nil {
 			return m, m.setError("No run yet — submit a task first")
 		}
-		if m.run.Summary == nil {
-			m.run.Summary = m.run.BuildSummary(m.now())
+		m.run.Summary = m.run.BuildSummary(m.now())
+		m.saveRunQuiet()
+		if ret == "" || ret == ModeSummary {
+			ret = ModeRunning
 		}
 		m.summaryReturn = ret
+		m.summaryScroll = 0
 		m.mode = ModeSummary
 	case "sessions":
+		if ret == "" || ret == ModeSessions {
+			ret = ModeHome
+		}
 		m.sessionsReturn = ret
 		m.sessionsLoading = true
 		m.sessionsErr = ""
+		dir := m.sessionScopeDir()
+		if dir != m.sessionsScope {
+			m.sessions = nil
+			m.sessionIdx = 0
+			m.sessionsScope = dir
+		}
 		m.sessionIdx = 0
 		m.mode = ModeSessions
-		dir := m.workspace
-		if m.run != nil && m.run.Workspace != "" {
-			dir = m.run.Workspace
-		}
 		return m, m.discoverSessionsCmd(dir)
 	case "settings":
 		m.openSettings(ret)

@@ -14,13 +14,13 @@ approval, and reports only observed evidence from OpenCode and Git.
 | `internal/event` | Event types, usage merge helpers, dedup keys, hash |
 | `internal/state` | Bounded persisted `Run` model: agents, events, steps, commits, changed files, usage, approval hash, setup mode, persisted end-of-run summary |
 | `internal/planner` | Planner adapter interface and Codex CLI, Claude Code, offline demo adapters; prompt builder and capability probes |
-| `internal/executor` | OpenCode adapter (`opencode run --format json`), JSONL normalization, runtime model/agent discovery, workspace-scoped session discovery/fetch, demo executor |
+| `internal/executor` | OpenCode adapter (`opencode run --format json`), JSONL normalization, runtime model/agent discovery, workspace-verified session discovery/fetch, demo executor |
 | `internal/proc` | Arg-array subprocess runner with process-group cancellation, line splitting, bounded output |
 | `internal/git` | Git observation snapshots, changed-file detection, commits since base, working diff, selective auto-commit |
 | `internal/storage` | Path resolution, atomic restrictive file writes, run journal load/save/list, retention pruning, transcript storage |
 | `internal/settings` | Validated global settings, project overrides, trust list, favorites, key bindings, atomic saves |
 | `internal/redact` | Control-sequence sanitization, ANSI stripping/width helpers, secret redaction, bounded truncation |
-| `internal/tui` | Bubble Tea model, onboarding, home, planning, brief, context, preview, approval, run, settings, runs, summary, and sessions views, composer, theme, mouse/click zones, and activity rendering |
+| `internal/tui` | Bubble Tea model, onboarding, home, planning, brief, context, preview, approval, run, settings, runs, summary, sessions, and logs views, composer, theme, mouse/click zones, and activity rendering |
 
 ## Lifecycle
 
@@ -51,17 +51,22 @@ approval, and reports only observed evidence from OpenCode and Git.
 5. **Execution** — OpenCode runs with an argument array. `standard` permissions
    omit `--auto`; `auto` passes `--auto` only when configured. Stdout JSONL is
    normalized into run events; stderr permission auto-rejections become events
-   with recovery hints. Cancellation signals the process group. Observed
-   `step_start`/`step_finish` boundaries maintain `Run.Steps`; step usage merges
-   into run usage while scoped session totals are attached separately.
+   with recovery hints. Cancellation signals the process group. OpenCode
+   `step_start`/`step_finish` events are recorded as model turns
+   (`Run.ModelTurns`, usage merged into `Run.Usage`) and never create or complete
+   planned `Run.Steps`; planned step completion requires an explicitly
+   correlated index boundary. Scoped session totals are attached separately.
 6. **Finalization** — for real runs, Git is observed against the pre-run
    snapshot: commits since base and working-tree changes are recorded as
    Git-verified. With Git policy `off` only observation happens; `end` commits
    remaining non-pre-existing changed paths after a completed run; `step`
-   commits at each observed completed step boundary and commits trailing changes
-   at finalization. Executor commits are reconciled/deduped with trigger tags
-   (`executor`, `auto-step`, `auto-end`), pre-existing dirty paths are never
-   swept in, and committed paths keep their evidence with `Committed` set.
+   commits only at explicitly correlated, verified step boundaries (isolating
+   newly changed paths and recording a visible skip reason for implicit or
+   ambiguous evidence) and commits trailing changes at finalization. Executor
+   commits are reconciled/deduped with trigger tags (`executor`, `auto-step`,
+   `auto-end`), pre-existing dirty paths are never swept in, failed auto-commits
+   restore the index and surface the error, and committed paths keep their
+   evidence with `Committed` set.
    `Run.Summary` is built from observed facts (Completed vs Remaining, tests,
    Git commits/uncommitted paths, usage) and persisted. Reported tests/usage are
    kept distinct from verified evidence.
@@ -71,7 +76,9 @@ approval, and reports only observed evidence from OpenCode and Git.
    summary and action menu; `/sessions` discovers workspace-scoped OpenCode
    sessions and can attach provider totals separately from streamed usage.
    `/runs` can view activity or prepare a resume approval; resume continues the
-   OpenCode session without replaying completed mutations.
+   OpenCode session without replaying completed mutations. `/logs` shows the
+   separate sanitized detailed log within the same retention/privacy rules.
+   Repeated consecutive timeline events collapse with an explicit `×N` count.
 
 ## Event model and evidence
 
@@ -85,7 +92,9 @@ approval, and reports only observed evidence from OpenCode and Git.
   agents.
 - Test results from the executor are labelled **reported**. Commits and changed
   files are Git-observed (**Git-verified**). Demo runs are explicitly synthetic
-  and skip Git verification/auto-commit.
+  and skip Git verification/auto-commit. Missing usage fields stay `unknown`
+  while supplied zeroes remain zero; streamed usage and session usage are never
+  summed together.
 - Usage/cost fields are pointers; unknown values are shown as unknown. No
   synthetic progress, completion, or reasoning is invented.
 

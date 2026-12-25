@@ -353,7 +353,10 @@ func (s *Service) NewRun(now time.Time, demo bool, task string) *state.Run {
 	}
 	r.AutoCommit = s.Settings.AutoCommit
 	snap := git.Observe(context.Background(), s.Workspace)
-	r.BaseHead = snap.Head
+	r.BaseHead = snap.HeadFull
+	if r.BaseHead == "" {
+		r.BaseHead = snap.Head
+	}
 	r.Branch = snap.Branch
 	r.Preexisting = snap.Paths()
 	return r
@@ -413,84 +416,281 @@ func (s *Service) FinalizeRunFrom(ctx context.Context, r *state.Run, res executo
 		r.Summary = r.BuildSummary(now)
 		return
 	}
+	if !before.IsRepo && s != nil && s.Git.IsRepo && (r.Workspace == "" || normalizePathCompare(s.Workspace, r.Workspace)) {
+		before = s.Git
+	}
+	if before.HeadFull == "" && before.Head != "" {
+		before.HeadFull = before.Head
+	}
+	base := r.BaseHead
+	if before.HeadFull != "" {
+		base = before.HeadFull
+	}
 	// Git verification: commits and working changes are observed, not assumed.
-	if before.IsRepo || s.Git.IsRepo {
-		addObservedCommits(ctx, r, r.BaseHead, now, nil)
+	if before.IsRepo || (s != nil && s.Git.IsRepo) || r.Workspace != "" {
+		if errMsg := addObservedCommits(ctx, r, base, now, nil); errMsg != "" {
+			r.GitEvidenceError = errMsg
+		}
 		after := git.Observe(ctx, r.Workspace)
 		observed := git.ChangedSince(before, after)
+		if len(observed) == 0 && !after.IsRepo && before.IsRepo {
+			// A repository observed before the run disappeared or became
+			// unreadable; keep the error visible rather than claiming a clean
+			// working tree. Non-Git workspaces simply have no Git evidence.
+			if after.Err != "" {
+				r.GitEvidenceError = after.Err
+			}
+		}
 		r.ChangedFiles = mergeChangedFiles(r.ChangedFiles, observed)
 		policy := runGitPolicy(r)
 		if status == state.StatusCompleted && policy != settings.GitPolicyOff {
-			paths := committablePaths(observed)
+			paths, skipped := isolatedPaths(observed)
+			if len(skipped) > 0 {
+				r.SkippedPaths = appendUnique(r.SkippedPaths, skipped...)
+			}
 			if len(paths) > 0 {
 				msg := git.CommitMessage(runSubject(r))
 				if hash, err := git.AutoCommit(ctx, r.Workspace, msg, paths); err != nil {
 					r.Error = "auto-commit failed: " + redact.SanitizeLine(err.Error())
 					r.AutoCommitted = false
+					// Re-observe after AutoCommit restored the index so the
+					// evidence reflects the restored working tree.
+					after = git.Observe(ctx, r.Workspace)
 				} else if hash != "" {
 					r.AutoCommitted = true
 					c := state.Commit{Hash: hash, Subject: msg, Source: "git", Trigger: "auto-end", Time: now}
-					if policy == settings.GitPolicyStep {
-						if step := r.CurrentStep(); step != nil {
-							c.Step = step.Index
-							if step.Commit == "" {
-								step.Commit = hash
-							}
-							addStepCommit(step, c)
-						}
-					}
 					r.AddCommit(c)
-					markCommitted(r, paths)
+					markCommitted(r, nil, paths)
+					after = git.Observe(ctx, r.Workspace)
 				}
 			}
+			if policy == settings.GitPolicyStep && len(skipped) > 0 {
+				r.StepSkipNote = fmt.Sprintf("pre-existing dirty path(s) left uncommitted for review: %s", strings.Join(skipped, ", "))
+			}
 			// Reconcile any commits observed after the final auto-commit.
-			addObservedCommits(ctx, r, r.BaseHead, now, nil)
+			if errMsg := addObservedCommits(ctx, r, base, now, nil); errMsg != "" {
+				r.GitEvidenceError = errMsg
+			}
 		}
 	}
 	r.Finish(status, now, errMsg)
 	r.Summary = r.BuildSummary(now)
 }
 
+func normalizePathCompare(a, b string) bool {
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+// StepSpec is the immutable input for collecting Git evidence at one explicit
+// correlated step boundary. It is safe to execute off the UI goroutine.
+type StepSpec struct {
+	Workspace string
+	BaseHead  string
+	Subject   string
+	Policy    string
+	StepIndex int
+	StepLabel string
+	Explicit  bool
+	AllowAuto bool
+	Before    git.Snapshot
+	Now       time.Time
+}
+
+// StepEvidence is the Git observation collected for a step boundary. The
+// caller applies it to persisted run state on the owning goroutine.
+type StepEvidence struct {
+	After           git.Snapshot
+	Changed         []state.FileChange
+	ObservedCommits []state.Commit
+	CommittedPaths  []string
+	AutoCommit      *state.Commit
+	AutoCommitError string
+	SkipReason      string
+	SkippedPaths    []string
+	GitError        string
+	Now             time.Time
+}
+
+// CollectStepEvidence observes Git and optionally creates a step commit
+// without mutating run state. Only explicit correlated boundaries commit, and
+// only newly changed, non-pre-existing paths are isolated into the commit.
+func CollectStepEvidence(ctx context.Context, spec StepSpec) StepEvidence {
+	now := spec.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	ev := StepEvidence{Now: now}
+	before := spec.Before
+	if before.HeadFull == "" && before.Head != "" {
+		before.HeadFull = before.Head
+	}
+	after := git.Observe(ctx, spec.Workspace)
+	ev.After = after
+	changed := git.ChangedSince(before, after)
+	ev.Changed = changed
+	if !before.IsRepo && after.IsRepo {
+		// No baseline repository: all dirty paths are ambiguous, not new.
+		for i := range changed {
+			if changed[i].Status != "cleaned" {
+				changed[i].Preexisting = true
+			}
+		}
+		ev.Changed = changed
+	}
+	base := before.HeadFull
+	if base == "" {
+		base = spec.BaseHead
+	}
+	if after.IsRepo || before.IsRepo {
+		commits, err := git.CommitsSince(ctx, spec.Workspace, base)
+		if err != nil {
+			ev.GitError = redact.SanitizeLine(err.Error())
+		} else {
+			for _, c := range commits {
+				if c.Source == "" {
+					c.Source = "git"
+				}
+				if c.Trigger == "" {
+					c.Trigger = "executor"
+				}
+				if c.Time.IsZero() {
+					c.Time = now
+				}
+				ev.ObservedCommits = append(ev.ObservedCommits, c)
+			}
+		}
+	}
+	if spec.Policy != settings.GitPolicyStep {
+		return ev
+	}
+	if !spec.Explicit {
+		paths, skipped := isolatedPaths(changed)
+		if len(paths) > 0 || len(skipped) > 0 {
+			ev.SkipReason = "no explicit correlated step index; changes left uncommitted"
+			ev.SkippedPaths = append(ev.SkippedPaths, paths...)
+			ev.SkippedPaths = append(ev.SkippedPaths, skipped...)
+			sort.Strings(ev.SkippedPaths)
+		}
+		return ev
+	}
+	if !spec.AllowAuto {
+		return ev
+	}
+	paths, skipped := isolatedPaths(changed)
+	ev.SkippedPaths = append(ev.SkippedPaths, skipped...)
+	if len(paths) == 0 {
+		if len(skipped) > 0 {
+			ev.SkipReason = "only pre-existing paths changed; left uncommitted for review"
+		}
+		return ev
+	}
+	msg := git.StepCommitMessage(spec.Subject, spec.StepIndex, spec.StepLabel)
+	hash, err := git.AutoCommit(ctx, spec.Workspace, msg, paths)
+	if err != nil {
+		ev.AutoCommitError = redact.SanitizeLine(err.Error())
+		// AutoCommit restores the index on failure; observe the restored tree
+		// so the next boundary starts from an accurate baseline. If the commit
+		// actually landed before the error/timeout, reconcile it as evidence.
+		ev.After = git.Observe(ctx, spec.Workspace)
+		if base != "" {
+			if commits, cerr := git.CommitsSince(ctx, spec.Workspace, base); cerr == nil {
+				for _, c := range commits {
+					if c.Source == "" {
+						c.Source = "git"
+					}
+					if c.Trigger == "" {
+						c.Trigger = "executor"
+					}
+					if c.Time.IsZero() {
+						c.Time = now
+					}
+					ev.ObservedCommits = append(ev.ObservedCommits, c)
+				}
+			}
+		}
+		return ev
+	}
+	if hash == "" {
+		ev.After = git.Observe(ctx, spec.Workspace)
+		return ev
+	}
+	c := state.Commit{Hash: hash, Subject: msg, Source: "git", Trigger: "auto-step", Step: spec.StepIndex, Time: now}
+	ev.AutoCommit = &c
+	ev.CommittedPaths = paths
+	ev.After = git.Observe(ctx, spec.Workspace)
+	return ev
+}
+
+// ApplyStepEvidence merges collected evidence into run/step state. Duplicate
+// boundaries merge evidence instead of overwriting prior observations.
+func ApplyStepEvidence(r *state.Run, step *state.StepBoundary, ev StepEvidence) {
+	if r == nil || step == nil {
+		return
+	}
+	already := !step.FinalizedAt.IsZero() || step.Verified
+	mergeStep := func() {
+		if !already {
+			step.ChangedFiles = mergeChangedFiles(step.ChangedFiles, ev.Changed)
+		}
+		for _, c := range ev.ObservedCommits {
+			r.AddCommit(c)
+			addStepCommit(step, c)
+		}
+	}
+	mergeStep()
+	r.ChangedFiles = mergeChangedFiles(r.ChangedFiles, ev.Changed)
+	if ev.GitError != "" {
+		if r.GitEvidenceError == "" {
+			r.GitEvidenceError = ev.GitError
+		} else if !strings.Contains(r.GitEvidenceError, ev.GitError) {
+			r.GitEvidenceError += "; " + ev.GitError
+		}
+	}
+	if ev.SkipReason != "" && step.SkipReason == "" {
+		step.SkipReason = ev.SkipReason
+	}
+	step.SkippedPaths = appendUnique(step.SkippedPaths, ev.SkippedPaths...)
+	if ev.AutoCommit != nil && step.Commit == "" {
+		c := *ev.AutoCommit
+		r.AutoCommitted = true
+		r.AddCommit(c)
+		addStepCommit(step, c)
+		step.Commit = c.Hash
+		markCommitted(r, step, ev.CommittedPaths)
+	}
+	if ev.AutoCommitError != "" {
+		r.Error = "step auto-commit failed: " + ev.AutoCommitError
+		r.AutoCommitted = false
+		step.Source = "auto-commit failed"
+	}
+	if !already {
+		step.Verified = ev.After.IsRepo || step.Verified
+		step.FinalizedAt = ev.Now
+	}
+}
+
 // FinalizeStep records Git evidence at one observed step boundary and, when
-// the effective policy is "step", commits only newly changed paths for that
-// step. It returns the new baseline snapshot for the next step.
+// the effective policy is "step" and the boundary is explicitly correlated,
+// commits only newly changed paths for that step. It returns the new baseline
+// snapshot for the next step.
 func (s *Service) FinalizeStep(ctx context.Context, r *state.Run, step *state.StepBoundary, before git.Snapshot) git.Snapshot {
 	if r == nil || step == nil || r.Demo {
 		return before
 	}
-	now := time.Now().UTC()
-	after := git.Observe(ctx, r.Workspace)
-	changed := git.ChangedSince(before, after)
-	step.ChangedFiles = changed
-	r.ChangedFiles = mergeChangedFiles(r.ChangedFiles, changed)
-	if before.IsRepo || after.IsRepo {
-		addObservedCommits(ctx, r, before.HeadFull, now, step)
-	}
-	if runGitPolicy(r) != settings.GitPolicyStep || (r.Status != state.StatusRunning && r.Status != state.StatusApproved) {
-		return after
-	}
-	paths := committablePaths(changed)
-	if len(paths) == 0 {
-		return after
-	}
-	msg := git.StepCommitMessage(runSubject(r), step.Index, step.Label)
-	hash, err := git.AutoCommit(ctx, r.Workspace, msg, paths)
-	if err != nil {
-		r.Error = "step auto-commit failed: " + redact.SanitizeLine(err.Error())
-		r.AutoCommitted = false
-		step.Source = "auto-commit failed"
-		return after
-	}
-	if hash == "" {
-		return after
-	}
-	r.AutoCommitted = true
-	c := state.Commit{Hash: hash, Subject: msg, Source: "git", Trigger: "auto-step", Step: step.Index, Time: now}
-	r.AddCommit(c)
-	addStepCommit(step, c)
-	step.Commit = hash
-	markCommitted(r, paths)
-	return git.Observe(ctx, r.Workspace)
+	policy := runGitPolicy(r)
+	ev := CollectStepEvidence(ctx, StepSpec{
+		Workspace: r.Workspace,
+		BaseHead:  r.BaseHead,
+		Subject:   runSubject(r),
+		Policy:    policy,
+		StepIndex: step.Index,
+		StepLabel: step.Label,
+		Explicit:  step.Explicit,
+		AllowAuto: r.Status == state.StatusRunning || r.Status == state.StatusApproved,
+		Before:    before,
+	})
+	ApplyStepEvidence(r, step, ev)
+	return ev.After
 }
 
 func runGitPolicy(r *state.Run) string {
@@ -529,9 +729,6 @@ func runSubject(r *state.Run) string {
 func committablePaths(changed []state.FileChange) []string {
 	var paths []string
 	for _, fc := range changed {
-		// Skip paths that were already dirty before the run: committing them as
-		// a whole file could sweep unrelated pre-existing hunks. They remain
-		// Git-verified changed evidence for manual review.
 		if fc.Status != "cleaned" && !fc.Preexisting && fc.Path != "" {
 			paths = append(paths, fc.Path)
 		}
@@ -540,13 +737,32 @@ func committablePaths(changed []state.FileChange) []string {
 	return paths
 }
 
-func addObservedCommits(ctx context.Context, r *state.Run, base string, now time.Time, step *state.StepBoundary) {
+// isolatedPaths splits newly changed paths from ambiguous pre-existing or
+// cleaned paths so step commits never sweep unrelated user hunks.
+func isolatedPaths(changed []state.FileChange) (commit, skipped []string) {
+	for _, fc := range changed {
+		if fc.Path == "" || fc.Status == "cleaned" {
+			// Cleaned paths were committed/reverted and are not left dirty.
+			continue
+		}
+		if fc.Preexisting {
+			skipped = append(skipped, fc.Path)
+			continue
+		}
+		commit = append(commit, fc.Path)
+	}
+	sort.Strings(commit)
+	sort.Strings(skipped)
+	return commit, skipped
+}
+
+func addObservedCommits(ctx context.Context, r *state.Run, base string, now time.Time, step *state.StepBoundary) string {
 	if r == nil || base == "" {
-		return
+		return ""
 	}
 	commits, err := git.CommitsSince(ctx, r.Workspace, base)
 	if err != nil {
-		return
+		return redact.SanitizeLine(err.Error())
 	}
 	for _, c := range commits {
 		if c.Source == "" {
@@ -563,6 +779,7 @@ func addObservedCommits(ctx context.Context, r *state.Run, base string, now time
 			addStepCommit(step, c)
 		}
 	}
+	return ""
 }
 
 func addStepCommit(step *state.StepBoundary, c state.Commit) {
@@ -570,14 +787,41 @@ func addStepCommit(step *state.StepBoundary, c state.Commit) {
 		return
 	}
 	for _, existing := range step.Commits {
-		if existing.Hash == c.Hash {
+		if sameCommit(existing.Hash, c.Hash) {
 			return
 		}
 	}
 	step.Commits = append(step.Commits, c)
 }
 
-func markCommitted(r *state.Run, paths []string) {
+func sameCommit(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if len(a) >= 7 && len(b) >= 7 {
+		return strings.HasPrefix(a, b) || strings.HasPrefix(b, a)
+	}
+	return false
+}
+
+func appendUnique(dst []string, items ...string) []string {
+	seen := make(map[string]bool, len(dst))
+	for _, d := range dst {
+		seen[d] = true
+	}
+	for _, it := range items {
+		if it == "" || seen[it] {
+			continue
+		}
+		seen[it] = true
+		dst = append(dst, it)
+	}
+	return dst
+}
+
+// markCommitted flags only the current step boundary and run-level evidence,
+// never unrelated earlier steps that happened to touch the same path.
+func markCommitted(r *state.Run, step *state.StepBoundary, paths []string) {
 	if r == nil || len(paths) == 0 {
 		return
 	}
@@ -590,10 +834,10 @@ func markCommitted(r *state.Run, paths []string) {
 			r.ChangedFiles[i].Committed = true
 		}
 	}
-	for si := range r.Steps {
-		for i := range r.Steps[si].ChangedFiles {
-			if set[r.Steps[si].ChangedFiles[i].Path] {
-				r.Steps[si].ChangedFiles[i].Committed = true
+	if step != nil {
+		for i := range step.ChangedFiles {
+			if set[step.ChangedFiles[i].Path] {
+				step.ChangedFiles[i].Committed = true
 			}
 		}
 	}
@@ -615,6 +859,13 @@ func mergeChangedFiles(existing, observed []state.FileChange) []state.FileChange
 			// recorded as committed evidence instead of being downgraded to a
 			// "cleaned" observation. A path observed dirty again is a new change.
 			if f.Status == "cleaned" && prev.Committed {
+				continue
+			}
+			// Re-applying the same evidence for an already-committed path must
+			// be idempotent: keep the committed flag when the dirty observation
+			// matches the previously recorded state. A genuinely new change
+			// (different status or new content metadata) clears it.
+			if prev.Committed && !f.Preexisting && f.Status == prev.Status {
 				continue
 			}
 			f.Committed = false

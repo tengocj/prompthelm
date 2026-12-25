@@ -357,3 +357,32 @@ func containsString(list []string, want string) bool {
 	}
 	return false
 }
+
+func TestPrepareLoadedRebuildsModelTurnSeenAndSummaryReconcilesSkippedPaths(t *testing.T) {
+	r := &Run{
+		ID:         "run-loaded",
+		Status:     StatusCompleted,
+		ModelTurns: 0,
+		Events: []event.Event{
+			{Time: time.Now(), Type: event.StepCompleted, Data: map[string]any{"kind": "model_turn", "turn": 1}},
+			{Time: time.Now(), Type: event.StepCompleted, Data: map[string]any{"kind": "model_turn", "turn": 2}},
+		},
+		Steps:        []StepBoundary{{Index: 1, Label: "implement", Status: "completed", SkipReason: "no explicit correlated step index; changes left uncommitted", SkippedPaths: []string{"open.txt"}}},
+		ChangedFiles: []FileChange{{Path: "open.txt", Status: "M"}, {Path: "done.txt", Status: "M", Committed: true}},
+	}
+	r.PrepareLoaded()
+	if r.ModelTurns != 2 || !r.ModelTurnSeen[1] || !r.ModelTurnSeen[2] {
+		t.Fatalf("model turn seen not rebuilt: turns=%d seen=%v", r.ModelTurns, r.ModelTurnSeen)
+	}
+	// A later duplicate turn event must not increment the count again.
+	r.Append(event.Event{Time: time.Now(), Type: event.StepCompleted, Data: map[string]any{"kind": "model_turn", "turn": 1}}, 100)
+	if r.ModelTurns != 2 {
+		t.Fatalf("duplicate turn double counted after load: %d", r.ModelTurns)
+	}
+	s := r.BuildSummary(time.Now())
+	for _, u := range s.Uncommitted {
+		if u == "done.txt" {
+			t.Fatalf("committed path reported uncommitted: %+v", s.Uncommitted)
+		}
+	}
+}

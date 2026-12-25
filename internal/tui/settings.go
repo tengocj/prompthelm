@@ -657,6 +657,9 @@ func (m *Model) syncActiveFromSettings(key string) {
 	case "theme":
 		m.st = m.stylesForTheme(eff.Display.Theme)
 	}
+	if key != "theme" && m.run != nil && !m.running {
+		m.saveRunQuiet()
+	}
 	if key != "theme" && m.brief != nil {
 		m.invalidateApproval("settings changed (" + key + ")")
 	}

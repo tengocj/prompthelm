@@ -79,25 +79,32 @@ opencode run --format json [--model <provider/model[#variant]>] \
 - **Stream parsing** consumes JSONL from `opencode run --format json` and
   normalizes: `step_start`, `text`, `reasoning`, `tool_use` (including delegated
   child agents and reported tests), retry/error events, background waits, and
-  `step_finish` (usage/cost). `step_finish` closes the current observed step
-  boundary (`Run.Steps`); step usage merges into run usage. Unknown event types
+  `step_finish` (usage/cost). `step_start`/`step_finish` are tagged as model
+  turns (`Run.ModelTurns`), merge usage into `Run.Usage`, and never create or
+  complete planned steps (`Run.Steps`); only explicit correlated planned step
+  boundaries do. Unknown event types
   and plain stdout are tolerated as sanitized info events. Events are deduped by
   stable IDs/hash keys and scoped to the run ID. Callback emission is serialized
   so stdout/stderr concurrency is race-free.
 - **Git evidence and commits** — Git observation runs against the pre-run
   snapshot regardless of policy. Policy `off` only reports; `end` commits
   remaining changed non-pre-existing paths after a completed run; `step`
-  commits observed changes at each completed step boundary and trailing changes
-  at finalization. Executor-created commits are reconciled with
+  commits only at explicitly correlated verified step boundaries (isolating
+  newly changed non-pre-existing paths, with visible skip reasons for implicit
+  or ambiguous evidence) and trailing changes at finalization. Executor-created
+  commits are reconciled with
   `trigger=executor`; PromptHelm commits use `auto-step`/`auto-end` and carry
   their step index/subject. Path staging is explicit; pre-existing dirty paths
   are not swept in; duplicate hashes are deduped.
-- **Session discovery and usage** — `DiscoverSessions` lists sessions scoped to
-  the workspace through the OpenCode session interface; `FetchSession` reads one
-  session's provider-reported usage/cost. Helpers are read-only, bounded, and
-  never read credential files; an owned local server is started only for an
-  explicit query when needed and closed afterwards. UI attaches session totals
-  as separate `Session (scoped)` evidence, never summed with streamed usage.
+- **Session discovery and usage** — `DiscoverSessions` lists sessions whose
+  directory matches the workspace through the OpenCode session interface;
+  `FetchSession` verifies the same workspace scope and reads one session's
+  provider-reported usage/cost. Missing fields keep `Known` false so the UI
+  renders `unknown` rather than zero. Helpers are read-only, bounded, reject
+  non-loopback HTTP URLs/redirects, and never read credential files; an owned
+  local server is started only for an explicit query when needed and closed
+  afterwards. UI attaches session totals as separate `Session (scoped)`
+  evidence, never summed with streamed usage.
 - **Permissions** — OpenCode noninteractive runs cannot answer prompts in
   `standard` mode. Auto-rejected permission stderr is surfaced as a structured
   event and recovery hint to switch to `permissions=auto` in `/settings`.

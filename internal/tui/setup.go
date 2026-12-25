@@ -4,7 +4,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"sort"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -196,9 +198,27 @@ func (m *Model) handleMouse(mm tea.MouseMsg) (tea.Model, tea.Cmd) {
 		}
 		return nil
 	}
+	isDouble := func(kind string, idx int) bool {
+		now := m.now()
+		double := m.lastClickMode == m.mode && m.lastClickKind == kind && m.lastClickRow == idx &&
+			m.lastClickY == mm.Y && now.Sub(m.lastClickAt) <= 600*time.Millisecond
+		m.lastClickMode, m.lastClickKind = m.mode, kind
+		m.lastClickRow, m.lastClickY, m.lastClickAt = idx, mm.Y, now
+		if double {
+			m.lastClickKind = ""
+			m.lastClickAt = time.Time{}
+		}
+		return double
+	}
+	clearClick := func() {
+		m.lastClickKind = ""
+		m.lastClickAt = time.Time{}
+	}
+	tracked := false
 	switch m.mode {
 	case ModeModels:
 		if z := hit(m.modelZones); z != nil {
+			tracked = true
 			if z.Kind == "model-star" && z.ID != "" {
 				if err := m.toggleModelFavorite(z.ID); err != nil {
 					return m, m.setError("save favorite: " + err.Error())
@@ -208,60 +228,67 @@ func (m *Model) handleMouse(mm tea.MouseMsg) (tea.Model, tea.Cmd) {
 			if z.Index < 0 || z.Index >= len(m.filteredModels()) {
 				return m, nil
 			}
-			double := m.lastClickY == mm.Y && m.lastClickRow == z.Index
+			double := isDouble("model", z.Index)
 			m.modelIdx = z.Index
-			m.lastClickY, m.lastClickRow = mm.Y, z.Index
 			if double {
-				m.lastClickY, m.lastClickRow = -1, -1
 				return m.chooseModel(m.filteredModels())
 			}
 		}
 	case ModeAgents:
 		if z := hit(m.agentPickZones); z != nil && z.Index >= 0 && z.Index < len(m.agentPickRows()) {
-			double := m.lastClickY == mm.Y && m.lastClickRow == z.Index
+			tracked = true
+			double := isDouble("agent-pick", z.Index)
 			m.agentPickIdx = z.Index
-			m.lastClickY, m.lastClickRow = mm.Y, z.Index
 			if double {
-				m.lastClickY, m.lastClickRow = -1, -1
 				return m.chooseAgent(m.agentPickRows())
 			}
 		}
 	case ModeRunning:
 		if z := hit(m.agentZones); z != nil {
 			if z.Kind == "agent-toggle" && z.ID != "" {
+				clearClick()
 				m.toggleAgentCollapsed(z.ID)
 				return m, nil
 			}
+			tracked = true
 			if z.ID != "" {
-				double := m.lastClickY == mm.Y && m.lastClickRow == z.Index
+				double := isDouble("agent", z.Index)
 				m.selectedAgentID(z.ID)
-				m.lastClickY, m.lastClickRow = mm.Y, z.Index
 				if double {
-					m.lastClickY, m.lastClickRow = -1, -1
 					return m.openDrillFor(z.ID)
 				}
 			}
 		}
+	case ModeSessions:
+		if z := hit(m.sessionZones); z != nil && z.Index >= 0 && z.Index < len(m.sessions) {
+			tracked = true
+			double := isDouble("session", z.Index)
+			m.sessionIdx = z.Index
+			if double {
+				return m.attachSelectedSession()
+			}
+		}
 	case ModeSettings:
 		if z := hit(m.settingsZones); z != nil && z.Index >= 0 && z.Index < len(m.settingDefs()) {
-			double := m.lastClickY == mm.Y && m.lastClickRow == z.Index
+			tracked = true
+			double := isDouble("setting", z.Index)
 			m.setIdx = z.Index
-			m.lastClickY, m.lastClickRow = mm.Y, z.Index
 			if double {
-				m.lastClickY, m.lastClickRow = -1, -1
 				return m.activateSetting()
 			}
 		}
 	case ModeRuns:
 		if z := hit(m.runsZones); z != nil && z.Index >= 0 && z.Index < len(m.runs) {
-			double := m.lastClickY == mm.Y && m.lastClickRow == z.Index
+			tracked = true
+			double := isDouble("run", z.Index)
 			m.runIdx = z.Index
-			m.lastClickY, m.lastClickRow = mm.Y, z.Index
 			if double {
-				m.lastClickY, m.lastClickRow = -1, -1
 				return m.updateRuns(tea.KeyMsg{Type: tea.KeyEnter})
 			}
 		}
+	}
+	if !tracked {
+		clearClick()
 	}
 	return m, nil
 }
@@ -309,6 +336,54 @@ func (m *Model) handleWheel(up bool) (tea.Model, tea.Cmd) {
 		} else if m.runIdx < len(m.runs)-1 {
 			m.runIdx++
 		}
+	case ModeSessions:
+		if up {
+			if m.sessionIdx > 0 {
+				m.sessionIdx--
+			}
+		} else if m.sessionIdx < len(m.sessions)-1 {
+			m.sessionIdx++
+		}
+	case ModeSummary:
+		if up {
+			if m.summaryScroll > 0 {
+				m.summaryScroll--
+			}
+		} else {
+			m.summaryScroll++
+		}
+	case ModeAgentDrill:
+		if up {
+			if m.drillScroll > 0 {
+				m.drillScroll--
+			}
+		} else {
+			m.drillScroll++
+		}
+	case ModeHelp:
+		if up {
+			if m.helpScroll > 0 {
+				m.helpScroll--
+			}
+		} else {
+			m.helpScroll++
+		}
+	case ModeDiff:
+		if up {
+			if m.diffScroll > 0 {
+				m.diffScroll--
+			}
+		} else {
+			m.diffScroll++
+		}
+	case ModeLogs:
+		if up {
+			if m.logsScroll > 0 {
+				m.logsScroll--
+			}
+		} else {
+			m.logsScroll++
+		}
 	case ModeRunning:
 		if up {
 			if m.activityFocus == 1 && m.timelineScroll > 0 {
@@ -331,6 +406,36 @@ func (m *Model) toggleAgentCollapsed(id string) {
 		m.agentCollapsed = map[string]bool{}
 	}
 	m.agentCollapsed[id] = !m.agentCollapsed[id]
+	m.persistCollapsedAgents()
+}
+
+func (m *Model) syncCollapsedFromRun(run *state.Run) {
+	m.agentCollapsed = map[string]bool{}
+	if run == nil {
+		return
+	}
+	for _, id := range run.CollapsedAgents {
+		if id != "" {
+			m.agentCollapsed[id] = true
+		}
+	}
+}
+
+func (m *Model) persistCollapsedAgents() {
+	if m.run == nil {
+		return
+	}
+	ids := make([]string, 0, len(m.agentCollapsed))
+	for id, collapsed := range m.agentCollapsed {
+		if collapsed {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	m.run.CollapsedAgents = ids
+	if !m.isActiveRun(m.run) || m.activeRun == m.run {
+		m.saveRunQuiet()
+	}
 }
 
 // selectedAgentID selects an observed agent id and syncs the row index.
@@ -371,7 +476,8 @@ func (m *Model) openDrillFor(id string) (tea.Model, tea.Cmd) {
 var _ = redact.SanitizeLine
 
 // agentsCompletedRemaining renders an explicit evidence section separating
-// observed completions from remaining or unresolved work.
+// observed completions from remaining or unresolved work. Items wrap across
+// lines rather than joining into one clipped line.
 func agentsCompletedRemaining(run *state.Run, width int) []string {
 	if run == nil {
 		return nil
@@ -412,13 +518,32 @@ func agentsCompletedRemaining(run *state.Run, width int) []string {
 			remaining = append(remaining, "reported test fail: "+t.Name)
 		}
 	}
-	out := make([]string, 0, 2+len(completed)+len(remaining))
-	if len(completed) > 0 {
-		out = append(out, clipPlain("Completed · "+strings.Join(completed, " · "), width))
+	clean := func(v string) string { return redact.SanitizeLine(v) }
+	var out []string
+	addSection := func(prefix string, items []string) {
+		if len(items) == 0 {
+			return
+		}
+		w := max(8, width)
+		for i, it := range items {
+			head := prefix
+			if i == 0 {
+				head = prefix + " · "
+			} else {
+				head = strings.Repeat(" ", strWidth(prefix)) + " · "
+			}
+			lines := wrapPlain(clean(it), max(8, w-strWidth(head)))
+			if len(lines) == 0 {
+				lines = []string{""}
+			}
+			out = append(out, head+lines[0])
+			for _, l := range lines[1:] {
+				out = append(out, strings.Repeat(" ", strWidth(head))+l)
+			}
+		}
 	}
-	if len(remaining) > 0 {
-		out = append(out, clipPlain("Remaining · "+strings.Join(remaining, " · "), width))
-	}
+	addSection("Completed", completed)
+	addSection("Remaining", remaining)
 	if len(out) == 0 {
 		out = append(out, "Completed · none observed yet · Remaining · none observed yet")
 	}

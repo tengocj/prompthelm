@@ -93,9 +93,12 @@ You can also launch it with `prompthelm --demo`. In the interactive demo:
      run panes.
    - `s` (or `/summary`) opens the persisted summary and action menu, which
      separates **Completed (observed)** from **Remaining / unresolved** and shows
-     Git/usage evidence honestly.
-   - `/sessions` discovers workspace-scoped OpenCode sessions; attaching one
+     Git/usage evidence honestly (`↑↓` / `pgup` / `pgdown` scroll long summaries
+     without losing your place).
+   - `/sessions` discovers workspace-verified OpenCode sessions; attaching one
      records session totals separately from streamed step usage.
+   - `/logs` opens the separate sanitized run log built from the bounded
+     journal (or the opt-in stored transcript when transcripts are enabled).
    - `d` opens the observed Git diff (`r` opens saved runs, `p` opens the
      approved prompt).
    - `esc` returns to the run or home; `ctrl+c` cancels an active run.
@@ -471,12 +474,19 @@ prompthelm settings set hands_free true --project --dir .
 ## Live run and agent inspector
 
 The run view shows observed activity only; it never invents progress or hidden
-reasoning. The compact header shows the run ID, status, phase, elapsed time,
+reasoning. The stable header shows the run ID, status, phase, elapsed time,
 last update, distinct agent counts (`live`, `waiting`, `done`, `failed`,
-`inactive`), approval waits, source, workspace, model, permissions, and
-auto-commit/commit policy. Evidence lines separate streamed step usage from
-scoped session totals, list reported tests and Git-verified commits/changes, and
-summarize Completed versus Remaining observations.
+`inactive`), approval waits, source, workspace, model, permissions,
+auto-commit/commit policy, observed token total (or `unknown`), and current
+blockers. Evidence lines separate streamed model-turn usage from scoped session
+totals, list reported tests and Git-verified commits/changes, surface failures
+and skipped Git evidence, and summarize Completed versus Remaining observations.
+Repeated consecutive events collapse into one row with a `×N` count; the full
+unsanitized-free detail remains available in the separate `/logs` view.
+OpenCode `step_start`/`step_finish` events are model turns, not planned step
+completions; only explicitly correlated planned step boundaries can trigger
+per-step Git commits, and ambiguous/pre-existing changes are skipped with a
+visible reason.
 
 The frames in this section are real offline-demo terminal renders (synthetic
 data), abbreviated to 80 columns where the terminal is wider, with the
@@ -610,9 +620,10 @@ Evidence labels:
   frame.
 - **Usage vs session evidence** — streamed OpenCode `step_finish` usage is
   shown as `Usage:`; `/sessions` (or `prompthelm` session discovery via the
-  workspace-scoped OpenCode session list/export) can attach provider-supplied
+  workspace-verified OpenCode session list/export) can attach provider-supplied
   session totals shown as `Session (scoped): ... · separate from streamed
-  usage`. The two are never summed together, so tokens are not double counted.
+  usage`. The two are never summed together, so tokens are not double counted;
+  missing provider fields stay `unknown` instead of rendering as zero.
 - **Agent folding and mouse** — `←` / `→` (or `h` / `l`) fold/expand agent
   subtrees; clicking selects, double-clicking opens/chooses, clicking a star in
   the model picker toggles a favorite, and the wheel scrolls lists and run
@@ -693,8 +704,9 @@ or still holds the untouched demo prefill; otherwise it types into the composer.
 | Screen | Keys |
 |---|---|
 | Run activity | `tab` / `shift+tab` / `a` switch focus (Agents ↔ timeline) · `↑↓` / `j` / `k` select agent or scroll · `pgup` / `pgdown` / `space` page · `home` / `end` top/end of the focused pane · `enter` open agent drill-down · `←` / `→` or `h` / `l` fold/expand agent subtree · `f` cycle filter (`all`, `tools`, `errors`, `text`, `tests`) · `/` search observed events · `x` jump to failure · `s` summary · `d` Git diff · `r` saved runs · `p` payload · `esc` detach/back · `ctrl+c` cancel active run |
-| Summary | `enter` or `v` view run · `d` Git diff · `r` saved runs · `n` new task · `c` copy summary · `esc` back |
+| Summary | `↑↓` / `j` / `k`, `pgup` / `pgdown` / `space`, `home` / `end` scroll · `enter` or `v` view run · `d` Git diff · `r` saved runs · `n` new task · `c` copy summary · `esc` back |
 | Sessions (`/sessions`) | `↑↓` / `j` / `k`, `home` / `end` select · `enter` attach session evidence to the current run · `r` refresh discovery · `esc` back |
+| Run logs (`/logs`) | `↑↓` / `j` / `k`, `pgup` / `pgdown` / `space`, `home` / `end` scroll · `esc` back |
 | Agent drill-down | `↑↓` / `j` / `k`, `home` / `end` select agent · `f` cycle filter · `/` search agent events · `x` jump to failure · `pgup` / `pgdown` / `space` scroll · `esc` or `q` back to run |
 | Run search | Type query · `enter` apply · `ctrl+u` clear · `ctrl+w` delete previous word · `esc` cancel |
 | Saved runs browser | `↑↓` / `j` / `k`, `home` / `end`, `pgup` / `pgdown` move · `enter` view run · `r` prepare resume/retry · `d` Git diff · `R` refresh · `esc` back |
@@ -731,8 +743,9 @@ Type these at the Home composer (or find them in the `ctrl+k` palette).
 | `/diff` | Show the observed Git working-tree diff |
 | `/settings` | Edit settings (global or repository scope) |
 | `/hands-free` | Toggle hands-free setup mode for this session (shows global/repository/session scope) |
-| `/summary` | Open the end-of-run summary, evidence, and action menu |
-| `/sessions` | Discover workspace-scoped OpenCode sessions and attach session usage evidence |
+| `/summary` | Open the persisted end-of-run summary, evidence, and action menu |
+| `/sessions` | Discover workspace-verified OpenCode sessions and attach session usage evidence |
+| `/logs` | Show the detailed sanitized run log separately from the overview |
 | `/trust` | Trust or untrust this repository's settings |
 | `/stop` | Cancel the active planning or execution |
 | `/resume` | Open saved runs to resume/retry a session |
