@@ -165,14 +165,15 @@ func (m *Model) actions() []action {
 		}
 		submit := "Refine follow-up"
 		if m.steerTarget != nil && m.steerTargetLive(m.steerTarget) {
-			if m.steerWaitRunID == m.steerTarget.ID {
-				submit = "Waiting…"
-			} else {
-				submit = "Stop & refine"
-			}
+			submit = "Queue follow-up"
+		}
+		viewLabel := "Detailed view"
+		if m.steerDetailed {
+			viewLabel = "Simple view"
 		}
 		return []action{
 			primaryAction(submit, "enter"),
+			secondaryAction(viewLabel, "ctrl+d"),
 			secondaryAction("Prompt", "ctrl+p"),
 			secondaryAction("Back", "esc"),
 		}

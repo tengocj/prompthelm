@@ -91,6 +91,7 @@ func (m *Model) clearSteeringState() {
 	m.steerTarget = nil
 	m.steerWaitRunID = ""
 	m.steerShowPrompt = false
+	m.steerDetailed = false
 	m.steerReturn = ""
 	m.steerScroll = 0
 	m.steerComposer.Reset()
@@ -250,8 +251,9 @@ func steerApprovedPrompt(r *state.Run) string {
 }
 
 // openSteer opens the steering screen for the currently viewed run. Live
-// injection is not supported by the runner, so an active run is stopped and
-// waited on explicitly before any revision or continuation is prepared.
+// injection is not supported by the runner, so follow-ups submitted while the
+// run is active are queued without interrupting it and dispatch only after the
+// predecessor run finalizes authoritatively.
 func (m *Model) openSteer(ret Mode) (tea.Model, tea.Cmd) {
 	target := m.run
 	if target == nil {
@@ -288,9 +290,9 @@ func (m *Model) openSteer(ret Mode) (tea.Model, tea.Cmd) {
 	m.mode = ModeSteer
 	switch {
 	case m.steerWaitRunID == target.ID:
-		return m, m.setStatus("Waiting for run " + redact.SanitizeLine(target.ID) + " to terminate before refining follow-up")
+		return m, m.setStatus("Waiting for run " + redact.SanitizeLine(target.ID) + " to finalize before refining follow-up")
 	case m.steerTargetLive(target):
-		return m, m.setStatus("Live injection unsupported — enter stops this run, waits for termination, then refines your follow-up")
+		return m, m.setStatus("Active run continues — type a follow-up and press enter to queue it for after this run finalizes")
 	default:
 		return m, m.setStatus("Review approved prompt and verified work, then type a follow-up; the planner refines it into an editable brief")
 	}
@@ -547,9 +549,9 @@ func (m *Model) adoptSteerContext(target *state.Run) error {
 	return nil
 }
 
-// handleSteerSubmit either stops/waits for a live target run or prepares the
-// continuation approval. Repeated enter while waiting never launches a second
-// run or revises before termination.
+// handleSteerSubmit queues a follow-up when the target run is still active
+// (without cancelling, pausing, or altering the active run) or prepares the
+// continuation approval when the target has finalized.
 func (m *Model) handleSteerSubmit() (tea.Model, tea.Cmd) {
 	target := m.steerTarget
 	if target == nil {
@@ -565,24 +567,10 @@ func (m *Model) handleSteerSubmit() (tea.Model, tea.Cmd) {
 	}
 	val := strings.TrimSpace(m.steerComposer.Value())
 	if m.steerTargetLive(target) {
-		// enter stops and waits even before a follow-up is typed; revision and
-		// launch always wait for termination/finalization.
-		if m.steerWaitRunID != target.ID {
-			m.steerWaitRunID = target.ID
-			m.errMsg = ""
-			note := "enter waits for termination before revising"
-			if val == "" {
-				note = "type a follow-up after termination, then press enter to continue"
-			}
-			if m.running && m.activeRun != nil && m.activeRun.ID == target.ID {
-				m.cancelActiveRun()
-				m.status = "Stopping run " + redact.SanitizeLine(target.ID) + " — live injection unsupported; waiting for termination (" + note + ")"
-				return m, nil
-			}
-			m.status = "Waiting for run " + redact.SanitizeLine(target.ID) + " to finish finalizing before revising (" + note + ")"
-			return m, nil
+		if val == "" {
+			return m, m.setError("Type a follow-up first — enter queues it without interrupting the active run")
 		}
-		return m, m.setStatus("Waiting for run " + redact.SanitizeLine(target.ID) + " to terminate — enter will not launch early")
+		return m.queueLiveFollowUp(target, val)
 	}
 	if m.steerWaitRunID == target.ID {
 		m.steerWaitRunID = ""
@@ -591,6 +579,30 @@ func (m *Model) handleSteerSubmit() (tea.Model, tea.Cmd) {
 		return m, m.setError("Type a follow-up or change of direction first")
 	}
 	return m.applySteerFollowUp(target, val)
+}
+
+// queueLiveFollowUp persists and authorizes a follow-up for an active run. It
+// leaves execution, evidence collection, and Git finalization untouched and
+// never runs planning until queueAfterRunFinalized sees the authoritative
+// predecessor completion.
+func (m *Model) queueLiveFollowUp(target *state.Run, val string) (tea.Model, tea.Cmd) {
+	item, updated, _, err := m.enqueueAuthorizedLiveFollowUp(val)
+	if err != nil {
+		// Keep the draft so a transient store failure never loses typed work.
+		return m, m.setError("Queue follow-up: " + err.Error())
+	}
+	m.steerWaitRunID = ""
+	m.steerComposer.Reset()
+	m.steerComposer.Focus(true)
+	waiting := queuePendingCount(updated)
+	label := redact.SanitizeLine(target.ID)
+	phase := "after run " + label + " finalizes"
+	if !m.isActiveRun(target) && m.finalizing {
+		phase = "after finalization completes"
+	}
+	m.qNotices = appendNotice(m.qNotices, fmt.Sprintf("queued follow-up #%s — %d waiting; starts %s", redact.SanitizeLine(item.ID), waiting, phase))
+	msg := fmt.Sprintf("Queued follow-up #%s — %d waiting; starts %s (active run continues unchanged)", redact.SanitizeLine(item.ID), waiting, phase)
+	return m, m.setStatus(msg)
 }
 
 // applySteerFollowUp refines the operator's ordinary-language follow-up with
@@ -704,6 +716,13 @@ func (m *Model) scrollSteerBy(delta int) {
 
 func (m *Model) updateSteer(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
+	if key == "ctrl+d" {
+		m.steerDetailed = !m.steerDetailed
+		if m.steerDetailed {
+			return m, m.setStatus("Detailed technical follow-up view — ctrl+d returns to the simple view")
+		}
+		return m, m.setStatus("Simple follow-up view — ctrl+d opens the detailed technical view")
+	}
 	if m.steerShowPrompt {
 		// Prompt inspect is read-only: printable keys never edit the hidden
 		// follow-up draft and enter never submits.
@@ -771,6 +790,64 @@ func (m *Model) updateSteer(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *Model) steerAddQueueLines(body []string, width int) []string {
+	if m.qState == nil || !m.queueHasLiveWork(m.qState) {
+		return body
+	}
+	lines := m.queueStatusViewLines(width)
+	if len(lines) == 0 {
+		return body
+	}
+	style := m.st.Text.Render
+	if m.qState.Paused || queueNeedsAttention(m.qState) {
+		style = m.st.Warning.Render
+	}
+	for _, l := range lines {
+		body = append(body, style(clipANSI(l, width)))
+	}
+	body = append(body, m.st.Subtle.Render(clipPlain("Review, edit, reorder, or remove queued follow-ups in /queue.", width)))
+	return body
+}
+
+func (m *Model) steerApprovalLines(target *state.Run, width int) []string {
+	var lines []string
+	resetLine := "Approval reset — a new approval is required before launch"
+	if target.ApprovalHash != "" {
+		resetLine = "Approval reset — previous approval " + shortHash(target.ApprovalHash) + " is not reused; a new approval is required before launch"
+	}
+	for _, l := range wrapPlain(resetLine, width) {
+		lines = append(lines, m.st.Muted.Render(l))
+	}
+	modeNote := "Manual review — each refined follow-up pauses for your explicit approval before launch."
+	if m.handsFreeEnabled() {
+		modeNote = "Hands-free — each refined follow-up auto-approves under the authorized batch consent."
+	}
+	for _, l := range wrapPlain(modeNote, width) {
+		lines = append(lines, m.st.Subtle.Render(l))
+	}
+	return lines
+}
+
+func (m *Model) steerSummaryInline(body []string, width int, heading string, items []string, limit int, style func(string) string) []string {
+	clean := sanitizeSummaryLines(items, 0)
+	if len(clean) == 0 {
+		return body
+	}
+	extra := 0
+	if limit > 0 && len(clean) > limit {
+		extra = len(clean) - limit
+		clean = clean[:limit]
+	}
+	text := "  " + heading + ": " + strings.Join(clean, "; ")
+	if extra > 0 {
+		text += fmt.Sprintf(" … +%d more (ctrl+d details)", extra)
+	}
+	for _, l := range wrapPlain(text, width) {
+		body = append(body, style(clipANSI(l, width)))
+	}
+	return body
+}
+
 func (m *Model) viewSteer() string {
 	width := max(10, m.w)
 	target := m.steerTarget
@@ -796,7 +873,7 @@ func (m *Model) viewSteer() string {
 	body := []string{m.st.Title.Render("Follow up · " + redact.SanitizeLine(target.ID))}
 	status := string(target.Status)
 	if live {
-		status = "running (live — no injection channel)"
+		status = "active (live — follow-up queues until finalization)"
 	}
 	body = append(body, clipANSI(m.st.Muted.Render(clipPlain(fmt.Sprintf("%s · model %s · workspace %s · prompt %s",
 		redact.SanitizeLine(status), orDash(redact.SanitizeLine(target.ExecutorModel)),
@@ -816,10 +893,32 @@ func (m *Model) viewSteer() string {
 			body = append(body, m.st.Subtle.Render(l))
 		}
 	}
+	viewToggle := "View: simple · ctrl+d detailed technical view"
+	if m.steerDetailed {
+		viewToggle = "View: detailed technical · ctrl+d simple view"
+	}
+	body = append(body, m.st.Subtle.Render(clipPlain(viewToggle, width)))
+	body = m.steerAddQueueLines(body, width)
 
-	// Follow-up composer.
+	if live {
+		warn := "▲ Active run is still running — enter queues and authorizes this follow-up without interrupting it; it is dispatched only after process exit, stream drain, evidence, and Git finalization (manual approval still applies). The active run continues unchanged."
+		if waiting && m.running {
+			warn = "◆ Waiting for active run finalization — queued follow-ups start only after process exit, stream drain, evidence, and Git finalization; no early launch."
+		} else if waiting {
+			warn = "◆ Waiting for run finalization — queued follow-ups start only after termination and finalization complete."
+		}
+		for _, l := range wrapPlain(warn, width) {
+			body = append(body, m.st.Warning.Render(l))
+		}
+	}
+
+	// Follow-up composer stays near the top in both views.
 	body = append(body, clipANSI(m.st.Heading.Render("Follow up · ordinary-language correction"), width))
-	for _, l := range wrapPlain("Planner "+m.planner+" refines sanitized evidence; changes shown before approval.", width) {
+	helper := "Planner " + m.planner + " refines sanitized evidence; changes shown before approval."
+	if live {
+		helper = "Queued without interrupting the active run; planner " + m.planner + " refines it after finalization and changes are shown before approval."
+	}
+	for _, l := range wrapPlain(helper, width) {
 		body = append(body, m.st.Muted.Render(l))
 	}
 	compLines := strings.Split(m.steerComposer.View(m.st), "\n")
@@ -831,128 +930,144 @@ func (m *Model) viewSteer() string {
 		body = append(body, prefix+l)
 	}
 
-	// Verified outcome of the original run: changes/tests/commits/remaining/
-	// tokens/next actions. The original run itself is preserved.
-	sum := m.steerSummary(target)
-	if sum != nil {
-		body = append(body, clipANSI(m.st.Heading.Render("Verified work · original run preserved"), width))
-		for _, l := range wrapPlain(redact.SanitizeLine(sum.Outcome), width) {
-			body = append(body, m.st.Text.Render(l))
-		}
-		addInline := func(heading string, items []string, limit int, style func(string) string) {
-			clean := sanitizeSummaryLines(items, 0)
-			if len(clean) == 0 {
-				body = append(body, m.st.Muted.Render(clipPlain("  "+heading+": none observed", width)))
-				return
-			}
-			extra := 0
-			if limit > 0 && len(clean) > limit {
-				extra = len(clean) - limit
-				clean = clean[:limit]
-			}
-			text := "  " + heading + ": " + strings.Join(clean, "; ")
-			if extra > 0 {
-				text += fmt.Sprintf(" … +%d more in /summary", extra)
-			}
-			for _, l := range wrapPlain(text, width) {
-				body = append(body, style(clipANSI(l, width)))
-			}
-		}
-		addInline("Completed (observed)", sum.Completed, 3, func(s string) string { return m.st.Text.Render(s) })
-		addInline("Remaining / unresolved", sum.Remaining, 3, func(s string) string { return m.st.Warning.Render(s) })
-		addInline("Failed", sum.Failed, 2, func(s string) string { return m.st.Danger.Render(s) })
-		addInline("Blocked", sum.Blocked, 2, func(s string) string { return m.st.Warning.Render(s) })
-		addInline("Tests (reported)", sum.TestResults, 3, func(s string) string { return m.st.Text.Render(s) })
-		addInline("Git-verified paths & hashes", sum.GitPaths, 3, func(s string) string { return m.st.Subtle.Render(s) })
-		if len(sum.Commits) > 0 {
-			addInline("Commits", sum.Commits, 2, func(s string) string { return m.st.Subtle.Render(s) })
-		}
-		if len(sum.Uncommitted) > 0 {
-			addInline("Uncommitted paths", sum.Uncommitted, 2, func(s string) string { return m.st.Subtle.Render(s) })
-		}
-		addInline("Next actions", sum.NextActions, 3, func(s string) string { return m.st.Subtle.Render(s) })
-	}
-
-	// Continuation plan and safe stop barrier.
-	body = append(body, clipANSI(m.st.Heading.Render("Continuation plan"), width))
-	switch {
-	case live && waiting && m.running:
-		for _, l := range wrapPlain("◆ Stopping run — live injection unsupported; waiting for process termination and finalization before revising. Original run is being preserved as its own record.", width) {
-			body = append(body, m.st.Warning.Render(l))
-		}
-	case live && waiting:
-		for _, l := range wrapPlain("◆ Waiting for run finalization — no revision or continuation starts before termination completes.", width) {
-			body = append(body, m.st.Warning.Render(l))
-		}
-	case live:
-		for _, l := range wrapPlain("▲ Live injection unsupported — enter stops this run and waits for termination before revising/continuing.", width) {
-			body = append(body, m.st.Warning.Render(l))
-		}
-	}
 	modeLine := "Fresh continuation — " + reason
 	modeStyle := m.st.Warning.Render
 	if resume {
 		modeLine = "Session resume — " + reason
 		modeStyle = m.st.Accent.Render
 	}
-	for _, l := range wrapPlain(modeLine, width) {
-		body = append(body, modeStyle(l))
-	}
-	if resume {
-		for _, l := range wrapPlain("Resume session "+redact.SanitizeLine(target.SessionID)+" — approving the refined prompt reuses it in the same workspace/model; changing either falls back to fresh.", width) {
-			body = append(body, m.st.Subtle.Render(l))
+	sum := m.steerSummary(target)
+	if !m.steerDetailed {
+		// Concise plain-language default: outcome, unresolved items, the
+		// continuation mode, and the critical approval requirement. Detailed
+		// evidence stays one toggle away.
+		// Keep the continuation mode and approval requirement visible without
+		// scrolling; they are critical in both views.
+		for _, l := range wrapPlain(modeLine, width) {
+			body = append(body, modeStyle(l))
 		}
-	}
-	resetLine := "Approval reset — previous approval is not reused; a new approval is required before launch"
-	if target.ApprovalHash != "" {
-		resetLine = "Approval reset — previous approval " + shortHash(target.ApprovalHash) + " is not reused; a new approval is required before launch"
-	}
-	for _, l := range wrapPlain(resetLine, width) {
-		body = append(body, m.st.Muted.Render(l))
-	}
-
-	// Live delta preview against the approved source prompt.
-	body = append(body, clipANSI(m.st.Heading.Render("Prompt delta · vs approved source prompt"), width))
-	if previewPrompt == "" {
-		body = append(body, m.st.Muted.Render(clipPlain("Type a follow-up to preview added/removed lines against the approved prompt.", width)))
+		body = append(body, m.steerApprovalLines(target, width)...)
+		if sum != nil {
+			body = append(body, clipANSI(m.st.Heading.Render("Run outcome"), width))
+			outcome := redact.SanitizeLine(sum.Outcome)
+			if strings.TrimSpace(outcome) == "" {
+				outcome = redact.SanitizeLine(sum.Headline)
+			}
+			for _, l := range wrapPlain(outcome, width) {
+				body = append(body, m.st.Text.Render(l))
+			}
+			body = m.steerSummaryInline(body, width, "Remaining / unresolved", sum.Remaining, 2, func(s string) string { return m.st.Warning.Render(s) })
+			body = m.steerSummaryInline(body, width, "Failed", sum.Failed, 2, func(s string) string { return m.st.Danger.Render(s) })
+			body = m.steerSummaryInline(body, width, "Blocked", sum.Blocked, 2, func(s string) string { return m.st.Warning.Render(s) })
+			body = m.steerSummaryInline(body, width, "Next actions", sum.NextActions, 2, func(s string) string { return m.st.Subtle.Render(s) })
+		}
+		body = append(body, m.st.Subtle.Render(clipPlain("ctrl+d shows verified Git paths/commits, continuation plan, prompt delta, and the approved prompt.", width)))
 	} else {
-		delta, added, removed := steerDelta(oldPrompt, previewPrompt)
-		body = append(body, m.st.Muted.Render(clipPlain(fmt.Sprintf("+%d added · -%d removed line(s) (approval will show the exact prompt)", added, removed), width)))
-		for i, l := range delta {
-			if i >= 24 {
-				body = append(body, m.st.Muted.Render(clipPlain(fmt.Sprintf("… %d more delta line(s) — approve to inspect the exact prompt", len(delta)-24), width)))
-				break
+		// Verified outcome of the original run: changes/tests/commits/remaining/
+		// tokens/next actions. The original run itself is preserved.
+		if sum != nil {
+			body = append(body, clipANSI(m.st.Heading.Render("Verified work · original run preserved"), width))
+			for _, l := range wrapPlain(redact.SanitizeLine(sum.Outcome), width) {
+				body = append(body, m.st.Text.Render(l))
 			}
-			style := m.st.Text.Render
-			if strings.HasPrefix(l, "+ ") {
-				style = m.st.Success.Render
-			} else if strings.HasPrefix(l, "- ") {
-				style = m.st.Warning.Render
+			addInline := func(heading string, items []string, limit int, style func(string) string) {
+				clean := sanitizeSummaryLines(items, 0)
+				if len(clean) == 0 {
+					body = append(body, m.st.Muted.Render(clipPlain("  "+heading+": none observed", width)))
+					return
+				}
+				extra := 0
+				if limit > 0 && len(clean) > limit {
+					extra = len(clean) - limit
+					clean = clean[:limit]
+				}
+				text := "  " + heading + ": " + strings.Join(clean, "; ")
+				if extra > 0 {
+					text += fmt.Sprintf(" … +%d more in /summary", extra)
+				}
+				for _, l := range wrapPlain(text, width) {
+					body = append(body, style(clipANSI(l, width)))
+				}
 			}
-			for _, w := range wrapPlain(l, width) {
-				body = append(body, style(clipANSI(w, width)))
+			addInline("Completed (observed)", sum.Completed, 3, func(s string) string { return m.st.Text.Render(s) })
+			addInline("Remaining / unresolved", sum.Remaining, 3, func(s string) string { return m.st.Warning.Render(s) })
+			addInline("Failed", sum.Failed, 2, func(s string) string { return m.st.Danger.Render(s) })
+			addInline("Blocked", sum.Blocked, 2, func(s string) string { return m.st.Warning.Render(s) })
+			addInline("Tests (reported)", sum.TestResults, 3, func(s string) string { return m.st.Text.Render(s) })
+			addInline("Git-verified paths & hashes", sum.GitPaths, 3, func(s string) string { return m.st.Subtle.Render(s) })
+			if len(sum.Commits) > 0 {
+				addInline("Commits", sum.Commits, 2, func(s string) string { return m.st.Subtle.Render(s) })
 			}
+			if len(sum.Uncommitted) > 0 {
+				addInline("Uncommitted paths", sum.Uncommitted, 2, func(s string) string { return m.st.Subtle.Render(s) })
+			}
+			addInline("Next actions", sum.NextActions, 3, func(s string) string { return m.st.Subtle.Render(s) })
 		}
-	}
 
-	// Inspectable approved prompt: ctrl+p opens the full scrollable prompt.
-	promptLines := strings.Split(oldPrompt, "\n")
-	body = append(body, clipANSI(m.st.Heading.Render(fmt.Sprintf("Approved prompt · %d line(s) · ctrl+p inspect full", len(promptLines))), width))
-	shown := 0
-	for _, l := range promptLines {
-		if shown >= 4 {
-			break
+		// Continuation plan and safe barrier.
+		body = append(body, clipANSI(m.st.Heading.Render("Continuation plan"), width))
+		if live && waiting && m.running {
+			for _, l := range wrapPlain("◆ Waiting for active run — queued follow-ups start only after termination, stream drain, evidence, and Git finalization.", width) {
+				body = append(body, m.st.Warning.Render(l))
+			}
+		} else if live && waiting {
+			for _, l := range wrapPlain("◆ Waiting for run finalization — no revision or continuation starts before termination completes.", width) {
+				body = append(body, m.st.Warning.Render(l))
+			}
 		}
-		for _, w := range wrapPlain(redact.SanitizeLine(l), width) {
+		for _, l := range wrapPlain(modeLine, width) {
+			body = append(body, modeStyle(l))
+		}
+		if resume {
+			for _, l := range wrapPlain("Resume session "+redact.SanitizeLine(target.SessionID)+" — approving the refined prompt reuses it in the same workspace/model; changing either falls back to fresh.", width) {
+				body = append(body, m.st.Subtle.Render(l))
+			}
+		}
+		body = append(body, m.steerApprovalLines(target, width)...)
+
+		// Live delta preview against the approved source prompt.
+		body = append(body, clipANSI(m.st.Heading.Render("Prompt delta · vs approved source prompt"), width))
+		if previewPrompt == "" {
+			body = append(body, m.st.Muted.Render(clipPlain("Type a follow-up to preview added/removed lines against the approved prompt.", width)))
+		} else {
+			delta, added, removed := steerDelta(oldPrompt, previewPrompt)
+			body = append(body, m.st.Muted.Render(clipPlain(fmt.Sprintf("+%d added · -%d removed line(s) (approval will show the exact prompt)", added, removed), width)))
+			for i, l := range delta {
+				if i >= 24 {
+					body = append(body, m.st.Muted.Render(clipPlain(fmt.Sprintf("… %d more delta line(s) — approve to inspect the exact prompt", len(delta)-24), width)))
+					break
+				}
+				style := m.st.Text.Render
+				if strings.HasPrefix(l, "+ ") {
+					style = m.st.Success.Render
+				} else if strings.HasPrefix(l, "- ") {
+					style = m.st.Warning.Render
+				}
+				for _, w := range wrapPlain(l, width) {
+					body = append(body, style(clipANSI(w, width)))
+				}
+			}
+		}
+
+		// Inspectable approved prompt: ctrl+p opens the full scrollable prompt.
+		promptLines := strings.Split(oldPrompt, "\n")
+		body = append(body, clipANSI(m.st.Heading.Render(fmt.Sprintf("Approved prompt · %d line(s) · ctrl+p inspect full", len(promptLines))), width))
+		shown := 0
+		for _, l := range promptLines {
 			if shown >= 4 {
 				break
 			}
-			body = append(body, clipANSI(m.st.Text.Render(w), width))
-			shown++
+			for _, w := range wrapPlain(redact.SanitizeLine(l), width) {
+				if shown >= 4 {
+					break
+				}
+				body = append(body, clipANSI(m.st.Text.Render(w), width))
+				shown++
+			}
 		}
-	}
-	if len(promptLines) > 4 {
-		body = append(body, m.st.Muted.Render(clipPlain("… ctrl+p opens the full approved prompt", width)))
+		if len(promptLines) > 4 {
+			body = append(body, m.st.Muted.Render(clipPlain("… ctrl+p opens the full approved prompt", width)))
+		}
 	}
 
 	mh := m.bodyHeight()
@@ -967,9 +1082,16 @@ func (m *Model) viewSteer() string {
 	if off+mh < len(body) && len(win) > 0 {
 		win[len(win)-1] = m.st.Subtle.Render(clipPlain("↓ more below — pgdown", max(8, width)))
 	}
-	hints := "enter stop & wait / refine follow-up with planner · ctrl+j newline · ctrl+p inspect prompt · pgup/pgdn scroll · esc back"
+	viewLabel := "ctrl+d details"
+	if m.steerDetailed {
+		viewLabel = "ctrl+d simple view"
+	}
+	hints := "enter refine follow-up with planner · " + viewLabel + " · ctrl+p inspect prompt · ctrl+j newline · pgup/pgdn scroll · esc back"
+	if live {
+		hints = "enter queue follow-up (run continues) · " + viewLabel + " · ctrl+p inspect prompt · ctrl+j newline · pgup/pgdn scroll · esc back"
+	}
 	if live && waiting {
-		hints = "waiting for termination — no early launch · ctrl+p inspect prompt · pgup/pgdn scroll · esc back"
+		hints = "waiting for finalization — no early launch · " + viewLabel + " · ctrl+p inspect prompt · pgup/pgdn scroll · esc back"
 	}
 	return m.frame(win, hints)
 }

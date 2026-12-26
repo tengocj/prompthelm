@@ -14,6 +14,7 @@ import (
 	"github.com/prompthelm/prompthelm/internal/event"
 	"github.com/prompthelm/prompthelm/internal/executor"
 	"github.com/prompthelm/prompthelm/internal/git"
+	"github.com/prompthelm/prompthelm/internal/queue"
 	"github.com/prompthelm/prompthelm/internal/settings"
 	"github.com/prompthelm/prompthelm/internal/state"
 )
@@ -48,9 +49,23 @@ func TestSteeringDemoFlowInspectDeltaApprovalResetAndPersistence(t *testing.T) {
 		t.Fatalf("u from run mode=%s err=%q", m.Mode(), m.errMsg)
 	}
 	view := plainView(m)
-	for _, want := range []string{"Follow up ·", "Verified work", "Continuation plan", "Fresh continuation", "Approval reset", "Follow up: describe", "Approved prompt", "Next actions"} {
+	for _, want := range []string{"Follow up ·", "View: simple", "Run outcome", "Fresh continuation", "Approval reset", "Follow up: describe", "Next actions"} {
 		if !strings.Contains(view, want) {
-			t.Errorf("steer view missing %q:\n%s", want, view)
+			t.Errorf("simple steer view missing %q:\n%s", want, view)
+		}
+	}
+	if strings.Contains(view, "Verified work") || strings.Contains(view, "Approved prompt") {
+		t.Errorf("default steer view should stay concise:\n%s", view)
+	}
+	// The detailed technical view remains one clearly labeled toggle away.
+	sendAndPump(m, "ctrl+d")
+	if m.Mode() != ModeSteer {
+		t.Fatalf("ctrl+d changed mode=%s", m.Mode())
+	}
+	dview := plainView(m)
+	for _, want := range []string{"View: detailed technical", "Verified work", "Continuation plan", "Fresh continuation", "Approval reset", "Approved prompt", "Next actions"} {
+		if !strings.Contains(dview, want) {
+			t.Errorf("detailed steer view missing %q:\n%s", want, dview)
 		}
 	}
 	sendAndPump(m, "ctrl+p")
@@ -204,7 +219,7 @@ func TestSteeringDemoFlowInspectDeltaApprovalResetAndPersistence(t *testing.T) {
 	_ = ws
 }
 
-func TestSteeringLiveStopWaitBarrierAndNoDuplicateContinuation(t *testing.T) {
+func TestSteeringLiveQueueWaitBarrierAndNoDuplicateContinuation(t *testing.T) {
 	m, ws := newTestModel(t, true)
 	pump(m, m.Init())
 	now := time.Now().UTC()
@@ -236,48 +251,78 @@ func TestSteeringLiveStopWaitBarrierAndNoDuplicateContinuation(t *testing.T) {
 	if m.Mode() != ModeSteer {
 		t.Fatalf("u on live run mode=%s err=%q", m.Mode(), m.errMsg)
 	}
-	if !strings.Contains(plainView(m), "Live injection unsupported") {
-		t.Fatalf("live steer screen missing injection note:\n%s", plainView(m))
+	liveView := plainView(m)
+	if !strings.Contains(liveView, "Active run is still running") || !strings.Contains(liveView, "continues unchanged") {
+		t.Fatalf("live steer screen missing non-interrupting note:\n%s", liveView)
+	}
+	if !strings.Contains(liveView, "View: simple") || !strings.Contains(liveView, "Approval reset") {
+		t.Fatalf("live simple steer view missing toggle/approval reset:\n%s", liveView)
 	}
 	send(m, "change direction: handle zero divisor explicitly")
-	sendAndPump(m, "enter")
-	if cancelCalls != 1 {
-		t.Fatalf("cancel calls=%d want 1", cancelCalls)
+	// Switching the follow-up view preserves the draft, target, and mode.
+	sendAndPump(m, "ctrl+d")
+	if m.Mode() != ModeSteer || m.steerComposer.Value() != "change direction: handle zero divisor explicitly" {
+		t.Fatalf("view toggle lost draft/mode: mode=%s draft=%q", m.Mode(), m.steerComposer.Value())
 	}
-	if m.steerWaitRunID != old.ID || !m.running {
-		t.Fatalf("stop barrier not active: wait=%q running=%v", m.steerWaitRunID, m.running)
+	if !strings.Contains(plainView(m), "Verified work") {
+		t.Fatalf("detailed view missing verified work:\n%s", plainView(m))
 	}
-	if m.pendingResume != nil || m.Mode() != ModeSteer {
-		t.Fatalf("revision happened before termination: pending=%v mode=%s", m.pendingResume, m.Mode())
+	sendAndPump(m, "ctrl+d")
+	if m.steerComposer.Value() != "change direction: handle zero divisor explicitly" {
+		t.Fatalf("toggle back lost draft: %q", m.steerComposer.Value())
 	}
-	if !strings.Contains(plainView(m), "waiting") {
-		t.Fatalf("waiting state not visible:\n%s", plainView(m))
-	}
-	// Repeated enter while the process/finalization is still live must not
-	// launch or build a second continuation.
-	sendAndPump(m, "enter")
-	if cancelCalls != 1 || m.pendingResume != nil || m.Mode() != ModeSteer {
-		t.Fatalf("duplicate enter launched early: cancel=%d pending=%v mode=%s", cancelCalls, m.pendingResume, m.Mode())
-	}
-	if runs, _ := m.svc.Store.ListRuns(); len(runs) != 1 {
-		t.Fatalf("duplicate run created while waiting: %d", len(runs))
-	}
-	// Leaving and reopening steer for the same target preserves the waiting
-	// barrier and the follow-up draft.
+	// Leaving and reopening steer for the same target preserves the draft.
 	sendAndPump(m, "esc")
 	if m.Mode() != ModeRunning {
-		t.Fatalf("esc waiting steer mode=%s", m.Mode())
+		t.Fatalf("esc steer mode=%s", m.Mode())
 	}
 	sendAndPump(m, "u")
-	if m.Mode() != ModeSteer || m.steerWaitRunID != old.ID {
-		t.Fatalf("reopen steer mode=%s wait=%q", m.Mode(), m.steerWaitRunID)
+	if m.Mode() != ModeSteer || m.steerTarget == nil || m.steerTarget.ID != old.ID {
+		t.Fatalf("reopen steer mode=%s target=%+v", m.Mode(), m.steerTarget)
 	}
 	if got := m.steerComposer.Value(); got != "change direction: handle zero divisor explicitly" {
 		t.Fatalf("steer draft lost on reopen: %q", got)
 	}
+	// Submitting while live queues without cancelling or altering the run.
+	sendAndPump(m, "enter")
+	if cancelCalls != 0 {
+		t.Fatalf("live queue cancelled active run %d time(s)", cancelCalls)
+	}
+	if !m.running || m.activeRun == nil || m.activeRun.ID != old.ID || m.steerWaitRunID != "" {
+		t.Fatalf("active run disturbed: running=%v active=%+v wait=%q", m.running, m.activeRun, m.steerWaitRunID)
+	}
+	if m.pendingResume != nil || m.Mode() != ModeSteer {
+		t.Fatalf("revision happened before finalization: pending=%v mode=%s", m.pendingResume, m.Mode())
+	}
+	if m.qState == nil || len(m.qState.Items) != 1 {
+		t.Fatalf("live follow-up queue=%+v err=%q", m.qState, m.qErr)
+	}
+	item := m.qState.Items[0]
+	if item.Status != queue.StatusPending || item.Attempts != 0 || !m.qState.Armed || m.qState.ActiveItemID != "" {
+		t.Fatalf("live follow-up not waiting/authorized: queue=%+v item=%+v", m.qState, item)
+	}
+	if strings.TrimSpace(m.steerComposer.Value()) != "" {
+		t.Fatalf("queued draft not cleared: %q", m.steerComposer.Value())
+	}
+	queueView := plainView(m)
+	if !strings.Contains(queueView, "Follow-ups:") || !strings.Contains(queueView, "1 waiting in order") || !strings.Contains(queueView, "authorized") {
+		t.Fatalf("live queue confirmation/order missing:\n%s", queueView)
+	}
+	if !strings.Contains(queueView, "change direction: handle zero") {
+		t.Fatalf("queued request snippet missing:\n%s", queueView)
+	}
+	// Repeated empty enter rejects without extra queue items or cancellation.
+	sendAndPump(m, "enter")
+	if cancelCalls != 0 || len(m.qState.Items) != 1 || !strings.Contains(m.errMsg, "Type a follow-up") {
+		t.Fatalf("empty repeat submit changed state: cancel=%d items=%d err=%q", cancelCalls, len(m.qState.Items), m.errMsg)
+	}
+	if runs, _ := m.svc.Store.ListRuns(); len(runs) != 1 {
+		t.Fatalf("extra run created while queueing: %d", len(runs))
+	}
 
-	// Simulate process cancellation completing finalization off-UI.
-	m.pendingResult = &executor.RunResult{Cancelled: true}
+	// Authoritative finalization releases the queue: the first follow-up is
+	// refined into an editable brief, and approval remains explicit.
+	m.pendingResult = &executor.RunResult{ExitCode: 0, Completed: true}
 	m.eventsClosed = true
 	cmd := m.maybeFinalizeRun()
 	if cmd == nil {
@@ -287,51 +332,34 @@ func TestSteeringLiveStopWaitBarrierAndNoDuplicateContinuation(t *testing.T) {
 	if m.running || m.finalizing || m.finalizingRun != nil {
 		t.Fatalf("run still live after finalization: running=%v finalizing=%v", m.running, m.finalizing)
 	}
-	if m.steerWaitRunID != "" {
-		t.Fatalf("wait marker not cleared: %q", m.steerWaitRunID)
-	}
-	if m.steerTarget == nil || m.steerTarget.ID != old.ID || m.steerTarget.Status != state.StatusCancelled {
-		t.Fatalf("steer target not finalized: %+v", m.steerTarget)
-	}
-	if m.steerTarget.Summary == nil || m.steerTarget.Summary.Outcome == "" || len(m.steerTarget.Summary.NextActions) == 0 || m.steerTarget.Summary.Usage == "" {
-		t.Fatalf("cancelled finalization missing concise outcome: %+v", m.steerTarget.Summary)
-	}
-	if !strings.Contains(m.steerTarget.Summary.Outcome, "cancelled") {
-		t.Fatalf("cancelled outcome not explicit: %q", m.steerTarget.Summary.Outcome)
-	}
-	if m.Mode() != ModeSteer {
-		t.Fatalf("finalization left steer mode=%s", m.Mode())
-	}
-	view := plainView(m)
-	if !strings.Contains(view, "cancelled") || !strings.Contains(view, "Next actions") {
-		t.Fatalf("steer view after stop missing verified outcome:\n%s", view)
-	}
-	loaded, err := m.svc.Store.LoadRun(old.ID)
+	completed, err := m.svc.Store.LoadRun(old.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded.Status != state.StatusCancelled || loaded.Summary == nil || loaded.Summary.Outcome == "" || len(loaded.Summary.NextActions) == 0 || loaded.Summary.Usage == "" {
-		t.Fatalf("cancelled summary not persisted: %+v", loaded)
+	if completed.Status != state.StatusCompleted || completed.Prompt != old.Prompt || completed.PromptHash != event.Hash(old.Prompt) || completed.ApprovalHash != old.ApprovalHash {
+		t.Fatalf("completed predecessor not preserved: %+v", completed)
 	}
-
-	// Only after termination does enter refine the continuation into an
-	// editable brief; approval is still an explicit press of a.
-	sendAndPump(m, "enter")
+	if completed.Summary == nil || completed.Summary.Outcome == "" || len(completed.Summary.NextActions) == 0 || completed.Summary.Usage == "" {
+		t.Fatalf("completed finalization missing concise outcome: %+v", completed.Summary)
+	}
 	if m.Mode() != ModeBrief {
-		t.Fatalf("continue after stop mode=%s err=%q", m.Mode(), m.errMsg)
+		t.Fatalf("queued follow-up did not refine after finalization: mode=%s err=%q view:\n%s", m.Mode(), m.errMsg, plainView(m))
 	}
 	if m.pendingResume == nil || m.pendingResume.ID != old.ID {
-		t.Fatalf("pending source missing: %+v", m.pendingResume)
+		t.Fatalf("queued follow-up source missing: %+v", m.pendingResume)
 	}
-	if m.continuationMode != "fresh" || !strings.HasPrefix(m.prompt, "Start a fresh continuation") {
-		t.Fatalf("fresh continuation not explicit: mode=%q prompt=%q", m.continuationMode, m.prompt)
+	if m.qClaim == nil || m.qClaim.ItemID != item.ID || m.qState.Items[0].Status != queue.StatusRunning {
+		t.Fatalf("queued follow-up not claimed/starting: claim=%+v queue=%+v", m.qClaim, m.qState)
+	}
+	if m.running {
+		t.Fatal("queued follow-up launched before explicit approval")
 	}
 	if runs, _ := m.svc.Store.ListRuns(); len(runs) != 1 {
 		t.Fatalf("continuation launched before approval: %d runs", len(runs))
 	}
 	sendAndPump(m, "a")
 	if m.Mode() != ModeApproval {
-		t.Fatalf("continue brief approval mode=%s err=%q", m.Mode(), m.errMsg)
+		t.Fatalf("continuation brief approval mode=%s err=%q", m.Mode(), m.errMsg)
 	}
 	if m.approvalHash == "" || m.approvalHash == old.ApprovalHash || m.approvalHash != m.approvalFingerprint() {
 		t.Fatalf("approval not reset: old=%q new=%q fingerprint=%q", old.ApprovalHash, m.approvalHash, m.approvalFingerprint())
@@ -341,6 +369,12 @@ func TestSteeringLiveStopWaitBarrierAndNoDuplicateContinuation(t *testing.T) {
 	if cont == nil || cont.ID == old.ID || cont.ResumeOf != old.ID {
 		t.Fatalf("continuation run wrong: %+v", cont)
 	}
+	if m.qState == nil || len(m.qState.Items) != 1 || m.qState.Items[0].Status != queue.StatusSucceeded {
+		t.Fatalf("queued follow-up did not complete: %+v notices=%v err=%q", m.qState, m.qNotices, m.qErr)
+	}
+	if m.qClaim != nil || m.running {
+		t.Fatalf("queue flow left active work: claim=%+v running=%v", m.qClaim, m.running)
+	}
 	if runs, _ := m.svc.Store.ListRuns(); len(runs) != 2 {
 		t.Fatalf("expected original+continuation runs, got %d", len(runs))
 	}
@@ -348,8 +382,8 @@ func TestSteeringLiveStopWaitBarrierAndNoDuplicateContinuation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if kept.Status != state.StatusCancelled || kept.Prompt != old.Prompt || kept.Summary == nil || !strings.Contains(kept.Summary.Outcome, "cancelled") {
-		t.Fatalf("original cancelled run not preserved: %+v", kept)
+	if kept.Status != state.StatusCompleted || kept.Prompt != old.Prompt || kept.Summary == nil || kept.Summary.Outcome == "" {
+		t.Fatalf("original completed run not preserved: %+v", kept)
 	}
 }
 
@@ -741,12 +775,18 @@ func TestSteeringInspectReadOnlyEntryPointsVisibilityAndEmptyStop(t *testing.T) 
 		t.Fatalf("unexpected draft %q", m.steerComposer.Value())
 	}
 	sendAndPump(m, "enter")
-	if cancelled != 1 || m.steerWaitRunID != live.ID || m.pendingResume != nil || m.Mode() != ModeSteer {
-		t.Fatalf("empty live stop: cancel=%d wait=%q pending=%v mode=%s err=%q", cancelled, m.steerWaitRunID, m.pendingResume, m.Mode(), m.errMsg)
+	if cancelled != 0 || m.steerWaitRunID != "" || m.pendingResume != nil || m.Mode() != ModeSteer {
+		t.Fatalf("empty live submit: cancel=%d wait=%q pending=%v mode=%s err=%q", cancelled, m.steerWaitRunID, m.pendingResume, m.Mode(), m.errMsg)
+	}
+	if !strings.Contains(m.errMsg, "Type a follow-up") {
+		t.Fatalf("empty live submit error=%q", m.errMsg)
+	}
+	if items := m.qState.Items; len(items) != 0 {
+		t.Fatalf("empty live submit queued item: %+v", items)
 	}
 }
 
-func TestSteeringExecDoneBarrierWaitsForFinalizeBeforeRevising(t *testing.T) {
+func TestSteeringExecDoneBarrierQueuesUntilFinalize(t *testing.T) {
 	m, ws := newTestModel(t, true)
 	pump(m, m.Init())
 	now := time.Now().UTC()
@@ -773,35 +813,66 @@ func TestSteeringExecDoneBarrierWaitsForFinalizeBeforeRevising(t *testing.T) {
 	sendAndPump(m, "u")
 	send(m, "revise after stop")
 	sendAndPump(m, "enter")
-	if cancelled != 1 || m.steerWaitRunID != old.ID {
-		t.Fatalf("stop not requested: cancel=%d wait=%q", cancelled, m.steerWaitRunID)
+	if cancelled != 0 {
+		t.Fatalf("queueing cancelled active run: cancel=%d", cancelled)
+	}
+	if m.qState == nil || len(m.qState.Items) != 1 || m.qState.Items[0].Status != queue.StatusPending {
+		t.Fatalf("first follow-up not queued: %+v err=%q", m.qState, m.qErr)
 	}
 	// execDone arrives before events close: process ended but finalization is
-	// still pending. Enter must wait, not open approval or clear the barrier.
-	m.Update(execDoneMsg{runID: old.ID, res: executor.RunResult{Cancelled: true}})
+	// still pending. Nothing may dispatch yet; a rapid second submission is
+	// accepted and both stay in FIFO order.
+	m.Update(execDoneMsg{runID: old.ID, res: executor.RunResult{ExitCode: 0, Completed: true}})
 	if m.running || m.pendingResult == nil {
 		t.Fatalf("setup execDone state failed: running=%v pending=%v", m.running, m.pendingResult)
 	}
+	send(m, "second queued correction")
 	sendAndPump(m, "enter")
-	if m.pendingResume != nil || m.Mode() != ModeSteer || m.steerWaitRunID != old.ID {
-		t.Fatalf("revision escaped before finalization: pending=%v mode=%s wait=%q err=%q", m.pendingResume, m.Mode(), m.steerWaitRunID, m.errMsg)
+	if cancelled != 0 || len(m.qState.Items) != 2 {
+		t.Fatalf("rapid second queue: cancel=%d items=%+v err=%q", cancelled, m.qState.Items, m.errMsg)
 	}
-	// Closing events triggers finalization; only finalizeDone releases barrier.
+	if m.pendingResume != nil || m.qState.Items[0].Status != queue.StatusPending || m.qState.Items[1].Status != queue.StatusPending || m.qState.ActiveItemID != "" {
+		t.Fatalf("revision escaped before finalization: pending=%v queue=%+v", m.pendingResume, m.qState)
+	}
+	if m.Mode() != ModeSteer {
+		t.Fatalf("mode before finalization=%s", m.Mode())
+	}
+	// Closing events triggers finalization; only finalizeDone releases the
+	// queue and prepares the first follow-up brief for explicit approval.
 	_, finCmd := m.Update(execClosedMsg{runID: old.ID})
 	if finCmd == nil {
 		t.Fatal("finalize command missing")
 	}
 	pump(m, finCmd)
-	if m.steerWaitRunID != "" || m.steerTarget == nil || m.steerTarget.Status != state.StatusCancelled {
-		t.Fatalf("finalization did not release barrier: wait=%q target=%+v", m.steerWaitRunID, m.steerTarget)
+	if cancelled != 0 {
+		t.Fatalf("finalization path cancelled active run: %d", cancelled)
 	}
-	sendAndPump(m, "enter")
+	if m.steerTarget == nil || m.steerTarget.ID != old.ID || m.steerTarget.Status != state.StatusCompleted {
+		t.Fatalf("finalization did not update target: %+v", m.steerTarget)
+	}
 	if m.Mode() != ModeBrief || m.pendingResume == nil || m.pendingResume.ID != old.ID {
-		t.Fatalf("continuation brief not prepared after finalize: mode=%s err=%q pending=%v", m.Mode(), m.errMsg, m.pendingResume)
+		t.Fatalf("first follow-up brief not prepared after finalize: mode=%s err=%q pending=%v", m.Mode(), m.errMsg, m.pendingResume)
+	}
+	if m.qState.Items[0].Status != queue.StatusRunning || m.qState.Items[1].Status != queue.StatusPending || m.qState.Items[1].Attempts != 0 {
+		t.Fatalf("FIFO queue state after finalize: %+v", m.qState.Items)
+	}
+	if !strings.Contains(m.brief.Objective, "revise after stop") || strings.Contains(m.brief.Objective, "second queued correction") {
+		t.Fatalf("first follow-up brief wrong objective: %q", m.brief.Objective)
 	}
 	sendAndPump(m, "a")
 	if m.Mode() != ModeApproval {
 		t.Fatalf("continuation approval not prepared: mode=%s err=%q", m.Mode(), m.errMsg)
+	}
+	sendAndPump(m, "enter")
+	if m.qState.Items[0].Status != queue.StatusSucceeded {
+		t.Fatalf("first queued follow-up did not complete: %+v notices=%v err=%q", m.qState.Items[0], m.qNotices, m.qErr)
+	}
+	// The second follow-up now refines against the latest finalized run.
+	if m.Mode() != ModeBrief || m.pendingResume == nil || m.pendingResume.ID != m.Run().ID {
+		t.Fatalf("second follow-up did not use latest predecessor: mode=%s pending=%+v run=%s", m.Mode(), m.pendingResume, m.Run().ID)
+	}
+	if !strings.Contains(m.brief.Objective, "second queued correction") {
+		t.Fatalf("second follow-up brief wrong objective: %q", m.brief.Objective)
 	}
 }
 
@@ -883,4 +954,360 @@ func TestSteeringCrossWorkspacePreviewMatchesApprovalAndPreservesBrief(t *testin
 	if err != nil || string(contBrief) != m.prompt {
 		t.Fatalf("continuation brief not saved separately: %q err=%v", contBrief, err)
 	}
+}
+
+func findRunByQueueItem(t *testing.T, m *Model, itemID string) *state.Run {
+	t.Helper()
+	runs, err := m.svc.Store.ListRuns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range runs {
+		if r.QueueItemID == itemID {
+			return r
+		}
+	}
+	return nil
+}
+
+func newLiveQueuedSteerModel(t *testing.T) (*Model, *state.Run) {
+	t.Helper()
+	m, ws := newTestModel(t, true)
+	m.svc.Trusted = true
+	pump(m, m.Init())
+	now := time.Now().UTC()
+	old := m.svc.NewRun(now.Add(-time.Minute), true, "live queued steering task")
+	old.Status = state.StatusRunning
+	old.Workspace = ws
+	old.Planner = settings.PlannerDemo
+	old.ExecutorModel = "demo/synthetic"
+	old.ApprovalHash = strings.Repeat("e", 64)
+	old.Prompt = "# Live\n\nOriginal approved prompt."
+	old.PromptHash = event.Hash(old.Prompt)
+	old.RootAgentID = "executor:main"
+	old.EnsureAgent(state.Agent{ID: old.RootAgentID, Name: "main", Role: "executor", Status: state.AgentActive, StartedAt: now}, now)
+	if err := m.svc.SaveRun(old, nil); err != nil {
+		t.Fatal(err)
+	}
+	m.run = old
+	m.activeRun = old
+	m.running = true
+	m.mode = ModeRunning
+	m.workspace = ws
+	m.planner = settings.PlannerDemo
+	m.model = "demo/synthetic"
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	return m, old
+}
+
+func TestSteeringLiveRapidFollowUpsFIFOAndLatestPredecessorContext(t *testing.T) {
+	m, old := newLiveQueuedSteerModel(t)
+	cancelCalls := 0
+	m.cancelRun = func() { cancelCalls++ }
+	sendAndPump(m, "u")
+	if m.Mode() != ModeSteer {
+		t.Fatalf("u on live run mode=%s err=%q", m.Mode(), m.errMsg)
+	}
+
+	const firstReq = "first live correction"
+	const secondReq = "second live correction"
+	send(m, firstReq)
+	sendAndPump(m, "enter")
+	if m.Mode() != ModeSteer {
+		t.Fatalf("first live submit mode=%s err=%q", m.Mode(), m.errMsg)
+	}
+	send(m, secondReq)
+	sendAndPump(m, "enter")
+	if cancelCalls != 0 {
+		t.Fatalf("rapid live queueing cancelled active run %d time(s)", cancelCalls)
+	}
+	if !m.running || m.activeRun == nil || m.activeRun.ID != old.ID || m.pendingResume != nil {
+		t.Fatalf("active run disturbed while queueing: running=%v active=%+v pending=%+v", m.running, m.activeRun, m.pendingResume)
+	}
+	if m.qState == nil || len(m.qState.Items) != 2 || !m.qState.Armed || m.qState.ActiveItemID != "" || m.qClaim != nil {
+		t.Fatalf("rapid live queue state wrong: queue=%+v claim=%+v err=%q", m.qState, m.qClaim, m.qErr)
+	}
+	if m.qState.Items[0].Request != firstReq || m.qState.Items[1].Request != secondReq {
+		t.Fatalf("live queue FIFO order wrong: %+v", m.qState.Items)
+	}
+	for i, it := range m.qState.Items {
+		if it.Status != queue.StatusPending || it.Attempts != 0 {
+			t.Fatalf("live queue item %d not waiting: %+v", i, it)
+		}
+	}
+	view := plainView(m)
+	flatView := strings.Join(strings.Fields(view), " ")
+	for _, want := range []string{"Follow-ups:", "2 waiting in order", "first live correction", "second live correction", "authorized"} {
+		if !strings.Contains(flatView, want) {
+			t.Fatalf("live steer queue status missing %q:\n%s", want, view)
+		}
+	}
+	// Queue status and frame bounds remain usable across supported terminal
+	// geometries in simple view, detailed view, and the live run screen.
+	for _, detailed := range []bool{false, true} {
+		if m.steerDetailed != detailed {
+			sendAndPump(m, "ctrl+d")
+		}
+		for _, size := range interfaceSizes {
+			m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
+			assertFrameBounds(t, m)
+			v := plainView(m)
+			flat := strings.Join(strings.Fields(v), " ")
+			if !strings.Contains(flat, "Follow-ups:") || !strings.Contains(flat, "2 waiting in order") {
+				t.Errorf("steer detailed=%v %dx%d missing queue status:\n%s", detailed, size[0], size[1], v)
+			}
+		}
+	}
+	if m.steerDetailed {
+		sendAndPump(m, "ctrl+d")
+	}
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	sendAndPump(m, "esc")
+	if m.Mode() != ModeRunning {
+		t.Fatalf("esc steer mode=%s", m.Mode())
+	}
+	for _, size := range interfaceSizes {
+		m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
+		assertFrameBounds(t, m)
+		v := plainView(m)
+		flat := strings.Join(strings.Fields(v), " ")
+		if !strings.Contains(flat, "Follow-ups:") || !strings.Contains(flat, "2 waiting in order") {
+			t.Errorf("running %dx%d missing queue status:\n%s", size[0], size[1], v)
+		}
+	}
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	// Finalizing the original run releases only the first queued follow-up.
+	m.pendingResult = &executor.RunResult{ExitCode: 0, Completed: true}
+	m.eventsClosed = true
+	cmd := m.maybeFinalizeRun()
+	if cmd == nil {
+		t.Fatal("finalize command missing")
+	}
+	pump(m, cmd)
+	if m.Mode() != ModeBrief || m.pendingResume == nil || m.pendingResume.ID != old.ID {
+		t.Fatalf("first queued follow-up not prepared: mode=%s pending=%+v err=%q", m.Mode(), m.pendingResume, m.errMsg)
+	}
+	if m.qState.Items[0].Status != queue.StatusRunning || m.qState.Items[1].Status != queue.StatusPending || m.qState.Items[1].Attempts != 0 {
+		t.Fatalf("queue after predecessor finalization wrong: %+v", m.qState.Items)
+	}
+	firstItemID := m.qState.Items[0].ID
+	if m.qClaim == nil || m.qClaim.ItemID != firstItemID {
+		t.Fatalf("first queue claim wrong: %+v", m.qClaim)
+	}
+	sendAndPump(m, "a")
+	if m.Mode() != ModeApproval {
+		t.Fatalf("first continuation approval mode=%s err=%q", m.Mode(), m.errMsg)
+	}
+	sendAndPump(m, "enter")
+	firstCont := findRunByQueueItem(t, m, firstItemID)
+	if firstCont == nil {
+		t.Fatal("first continuation run not persisted")
+	}
+	if firstCont.ResumeOf != old.ID || firstCont.FollowUp != firstReq {
+		t.Fatalf("first continuation lineage wrong: %+v", firstCont)
+	}
+	if m.qState.Items[0].Status != queue.StatusSucceeded || m.qState.Items[1].Status != queue.StatusRunning || m.qClaim == nil || m.qClaim.ItemID != m.qState.Items[1].ID {
+		t.Fatalf("second queued follow-up not claimed after first success: queue=%+v claim=%+v err=%q", m.qState, m.qClaim, m.qErr)
+	}
+	secondItemID := m.qState.Items[1].ID
+	// The second follow-up refines against the latest finalized predecessor
+	// (the first continuation), not the original run.
+	if m.Mode() != ModeBrief || m.pendingResume == nil || m.pendingResume.ID != firstCont.ID {
+		t.Fatalf("second follow-up not based on latest predecessor: mode=%s pending=%+v latest=%s err=%q", m.Mode(), m.pendingResume, firstCont.ID, m.errMsg)
+	}
+	fc := m.followUpContext
+	if fc == nil || fc.SourceRunID != firstCont.ID || fc.SourceStatus != string(state.StatusCompleted) {
+		t.Fatalf("latest predecessor context wrong: %+v", fc)
+	}
+	if len(fc.Completed) == 0 || !strings.Contains(strings.Join(fc.Evidence, "|"), "status: completed") {
+		t.Fatalf("latest predecessor completed evidence missing: %+v", fc)
+	}
+	if !strings.Contains(m.brief.Objective, secondReq) {
+		t.Fatalf("second follow-up objective missing request: %q", m.brief.Objective)
+	}
+	if !strings.Contains(m.brief.Render(), "Preserve completed work (do not replay)") {
+		t.Fatalf("second follow-up missing no-replay constraint:\n%s", m.brief.Render())
+	}
+	sendAndPump(m, "a")
+	if m.Mode() != ModeApproval {
+		t.Fatalf("second continuation approval mode=%s err=%q", m.Mode(), m.errMsg)
+	}
+	sendAndPump(m, "enter")
+	if m.qState.Items[0].Status != queue.StatusSucceeded || m.qState.Items[1].Status != queue.StatusSucceeded {
+		t.Fatalf("both queued follow-ups did not succeed: %+v notices=%v err=%q", m.qState.Items, m.qNotices, m.qErr)
+	}
+	if m.qClaim != nil || m.running {
+		t.Fatalf("queue flow left active work: claim=%+v running=%v", m.qClaim, m.running)
+	}
+	secondCont := findRunByQueueItem(t, m, secondItemID)
+	if secondCont == nil {
+		t.Fatal("second continuation run not persisted")
+	}
+	if secondCont.ResumeOf != firstCont.ID || secondCont.FollowUp != secondReq {
+		t.Fatalf("second continuation lineage wrong: %+v", secondCont)
+	}
+	if secondCont.ID == firstCont.ID || secondCont.ID == old.ID {
+		t.Fatalf("continuations reused run IDs: %+v %+v", secondCont, firstCont)
+	}
+	runs, err := m.svc.Store.ListRuns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 3 {
+		t.Fatalf("expected original plus two continuations, got %d", len(runs))
+	}
+	kept, err := m.svc.Store.LoadRun(old.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kept.Status != state.StatusCompleted || kept.Prompt != old.Prompt || kept.ApprovalHash != old.ApprovalHash {
+		t.Fatalf("original run mutated by queued follow-ups: %+v", kept)
+	}
+	// A repeated completion notification for the final run dispatches nothing.
+	if dup := m.queueAfterRunFinalized(secondCont); dup != nil {
+		t.Fatal("duplicate finalization returned extra dispatch command")
+	}
+	if runs, _ := m.svc.Store.ListRuns(); len(runs) != 3 {
+		t.Fatalf("duplicate finalization launched extra run: %d", len(runs))
+	}
+}
+
+func TestSteeringLiveQueuePendingReviewCancelAndRestart(t *testing.T) {
+	t.Run("pending tasks edit and remove without interrupting active run", func(t *testing.T) {
+		m, old := newLiveQueuedSteerModel(t)
+		cancelCalls := 0
+		m.cancelRun = func() { cancelCalls++ }
+		sendAndPump(m, "u")
+		for _, req := range []string{"pending first", "pending second", "pending third"} {
+			send(m, req)
+			sendAndPump(m, "enter")
+		}
+		if len(m.qState.Items) != 3 {
+			t.Fatalf("three live requests not queued: %+v err=%q", m.qState, m.qErr)
+		}
+		m.openQueue(ModeSteer)
+		qview := plainView(m)
+		for _, want := range []string{"pending first", "pending second", "pending third"} {
+			if !strings.Contains(qview, want) {
+				t.Fatalf("queue review view missing %q:\n%s", want, qview)
+			}
+		}
+		m.qIdx = 1
+		send(m, "e")
+		send(m, "ctrl+u")
+		send(m, "pending second edited")
+		sendAndPump(m, "enter")
+		if m.qState.Items[1].Request != "pending second edited" {
+			t.Fatalf("pending edit not persisted: %+v err=%q", m.qState.Items[1], m.qErr)
+		}
+		if m.qState.Items[0].Request != "pending first" || m.qState.Items[2].Request != "pending third" {
+			t.Fatalf("editing one task changed another: %+v", m.qState.Items)
+		}
+		if !m.running || m.activeRun == nil || m.activeRun.ID != old.ID || cancelCalls != 0 {
+			t.Fatalf("editing pending task disturbed active run: running=%v active=%+v cancel=%d", m.running, m.activeRun, cancelCalls)
+		}
+		m.qIdx = 2
+		sendAndPump(m, "d")
+		if len(m.qState.Items) != 2 || m.qState.Items[0].Request != "pending first" || m.qState.Items[1].Request != "pending second edited" {
+			t.Fatalf("removing one pending task changed others: %+v", m.qState.Items)
+		}
+		if strings.Contains(plainView(m), "pending third") {
+			t.Fatalf("removed pending task still visible:\n%s", plainView(m))
+		}
+		if !m.running || m.activeRun == nil || m.activeRun.ID != old.ID || cancelCalls != 0 {
+			t.Fatalf("removing pending task disturbed active run: running=%v active=%+v cancel=%d", m.running, m.activeRun, cancelCalls)
+		}
+		if runs, _ := m.svc.Store.ListRuns(); len(runs) != 1 {
+			t.Fatalf("pending review launched extra run: %d", len(runs))
+		}
+	})
+
+	t.Run("cancellation pauses without losing tasks and duplicates do not dispatch", func(t *testing.T) {
+		m, old := newLiveQueuedSteerModel(t)
+		cancelCalls := 0
+		m.cancelRun = func() { cancelCalls++ }
+		sendAndPump(m, "u")
+		for _, req := range []string{"cancel-safe first", "cancel-safe second"} {
+			send(m, req)
+			sendAndPump(m, "enter")
+		}
+		if len(m.qState.Items) != 2 {
+			t.Fatalf("live requests not queued: %+v err=%q", m.qState, m.qErr)
+		}
+		// Pending accepted work survives a restart even before the active run
+		// finalizes; no daemon or extra model state is required.
+		restarted := New(Options{Paths: m.opt.Paths, Workspace: m.workspace, Demo: true, NoColor: true, Now: time.Now})
+		restarted.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+		pump(restarted, restarted.Init())
+		if restarted.qState == nil || len(restarted.qState.Items) != 2 || restarted.running || restarted.qClaim != nil {
+			t.Fatalf("restart lost pending live queue: queue=%+v running=%v claim=%+v err=%q", restarted.qState, restarted.running, restarted.qClaim, restarted.qErr)
+		}
+		for i, want := range []string{"cancel-safe first", "cancel-safe second"} {
+			if restarted.qState.Items[i].Status != queue.StatusPending || restarted.qState.Items[i].Request != want {
+				t.Fatalf("restarted pending item %d wrong: %+v", i, restarted.qState.Items[i])
+			}
+		}
+		restarted.openQueue(ModeHome)
+		rv := plainView(restarted)
+		for _, want := range []string{"cancel-safe first", "cancel-safe second"} {
+			if !strings.Contains(rv, want) {
+				t.Fatalf("restarted queue view missing %q:\n%s", want, rv)
+			}
+		}
+
+		// Explicit cancellation disarms/pauses accepted tasks and never
+		// dispatches them; finalization keeps them visible for review.
+		m.cancelActiveRun()
+		if cancelCalls != 1 || m.qState.Armed || len(m.qState.Items) != 2 {
+			t.Fatalf("cancel state wrong: cancel=%d queue=%+v err=%q", cancelCalls, m.qState, m.qErr)
+		}
+		cancelled := *old
+		cancelled.Status = state.StatusCancelled
+		cancelled.Error = "cancelled"
+		cancelled.Summary = cancelled.BuildSummary(m.now())
+		m.running = false
+		m.activeRun = nil
+		m.run = &cancelled
+		pump(m, m.queueAfterRunFinalized(&cancelled))
+		if m.qClaim != nil || m.running || m.qState == nil || !m.qState.Paused || len(m.qState.Items) != 2 {
+			t.Fatalf("cancelled finalization lost/pushed work: claim=%+v running=%v queue=%+v err=%q", m.qClaim, m.running, m.qState, m.qErr)
+		}
+		for i, it := range m.qState.Items {
+			if it.Status != queue.StatusPending || it.Attempts != 0 {
+				t.Fatalf("cancelled finalization changed item %d: %+v", i, it)
+			}
+		}
+		if cmd := m.maybeDispatchQueued(); cmd != nil {
+			t.Fatal("paused queue returned dispatch command after cancellation")
+		}
+		m.mode = ModeRunning
+		statusView := plainView(m)
+		flatStatus := strings.Join(strings.Fields(statusView), " ")
+		for _, want := range []string{"Follow-ups:", "2 waiting in order", "cancel-safe first", "cancel-safe second", "queue paused — needs attention", "not authorized"} {
+			if !strings.Contains(flatStatus, want) {
+				t.Fatalf("cancelled run queue status missing %q:\n%s", want, statusView)
+			}
+		}
+		m.mode = ModeSummary
+		summaryView := plainView(m)
+		flatSummary := strings.Join(strings.Fields(summaryView), " ")
+		for _, want := range []string{"Run summary", "Follow-ups:", "2 waiting in order", "queue paused — needs attention"} {
+			if !strings.Contains(flatSummary, want) {
+				t.Fatalf("cancelled summary queue status missing %q:\n%s", want, summaryView)
+			}
+		}
+		if dup := m.queueAfterRunFinalized(&cancelled); dup != nil {
+			t.Fatal("duplicate cancelled finalization returned dispatch command")
+		}
+		if len(m.qState.Items) != 2 || m.qState.Items[0].Attempts != 0 || m.qState.Items[1].Attempts != 0 {
+			t.Fatalf("duplicate cancelled finalization altered queue: %+v", m.qState.Items)
+		}
+		// A fresh restart sees the retained, paused tasks for review.
+		restarted2 := New(Options{Paths: m.opt.Paths, Workspace: m.workspace, Demo: true, NoColor: true, Now: time.Now})
+		pump(restarted2, restarted2.Init())
+		if restarted2.qState == nil || len(restarted2.qState.Items) != 2 || !restarted2.qState.Paused {
+			t.Fatalf("restart after cancellation lost paused queue: %+v err=%q", restarted2.qState, restarted2.qErr)
+		}
+	})
 }

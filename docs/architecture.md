@@ -193,7 +193,8 @@ Automated tests keep the contract honest without paid provider calls:
   data, missing OpenCode CLI, failed/cancelled summaries, fresh continuation
   fallback, and persisted next actions are covered in
   `internal/tui/verification_test.go` and `internal/state` tests.
-- **Steering** — live stop/wait barrier, read-only prompt inspection, stale
+- **Steering** — non-interrupting live follow-up queueing, finalization
+  barrier, quick/simple vs detailed views, read-only prompt inspection, stale
   approval reset, cross-workspace compatibility, prompt delta, repaired legacy
   summaries, source brief preservation, and persisted outcomes in
   `internal/tui/steering_test.go`.

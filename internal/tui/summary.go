@@ -178,6 +178,16 @@ func (m *Model) viewSummary() string {
 	width := max(10, m.w)
 	body := []string{m.st.Title.Render("Run summary")}
 	body = append(body, clipANSI(m.st.Muted.Render(clipPlain(redact.SanitizeLine(run.ID)+" · "+string(run.Status), width)), width))
+	if queueLines := m.queueStatusViewLines(width); len(queueLines) > 0 {
+		style := m.st.Accent.Render
+		if queueNeedsAttention(m.qState) {
+			style = m.st.Warning.Render
+		}
+		for _, line := range queueLines {
+			body = append(body, style(clipANSI(line, width)))
+		}
+		body = append(body, m.st.Subtle.Render(clipPlain("Review, edit, reorder, or remove queued follow-ups in /queue.", width)))
+	}
 	body = append(body, "")
 	headline := redact.SanitizeLine(s.Headline)
 	success := s.Status == string(state.StatusCompleted) && s.FailedAgents == 0 &&

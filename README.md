@@ -47,11 +47,16 @@ changes, and remaining blockers stay visible.
 
 ### Follow up without replaying completed work
 
-![Animated walkthrough of a follow-up: press u, type a correction, review the refined brief, approve it, and watch a linked continuation run complete](docs/media/follow-up.gif)
+![Animated walkthrough of a follow-up: press u, toggle the concise and detailed views with ctrl+d, type a correction, review the refined brief, approve it, and watch a linked continuation run complete](docs/media/follow-up.gif)
 
 Press `u` on a completed run, describe the correction, review the refined
 brief, and approve it. The continuation records its link to the original run
-and starts a fresh synthetic session while preserving the original run.
+and starts a fresh synthetic session while preserving the original run. While a
+run is still active, pressing `u`, typing a follow-up, and pressing `enter`
+queues and authorizes it without stopping the run; it starts automatically only
+after the predecessor finalizes. The default follow-up view is concise, and
+`ctrl+d` toggles the detailed technical view (verified paths/commits,
+continuation plan, prompt delta, and approved prompt) without losing the draft.
 
 Try the same flow locally with a throwaway synthetic workspace:
 
@@ -162,7 +167,9 @@ You can also launch it with `prompthelm --demo`. In the interactive demo:
      planner refines it into an editable brief, press `a` and `enter` to
      approve a linked continuation run (the demo emits a `resume_of` link,
      nested verifier, resolved blocker, and reported passing tests) without
-     modifying the original run.
+     modifying the original run. During an active run, `enter` instead queues
+     the follow-up without interrupting the run; `ctrl+d` toggles the concise
+     and detailed follow-up views while preserving the draft.
    - `/sessions` discovers workspace-verified OpenCode sessions; attaching one
      records session totals separately from streamed step usage.
    - `/logs` opens the separate sanitized run log built from the bounded
@@ -619,9 +626,17 @@ run and survives restarts:
 - Consent is explicit: `enter` opens a preview of the exact finite pending
   batch and the execution scope (workspace, planner/executor model, agent
   policy, permissions, Git policy, concurrency, selected context). Pressing
-  `enter` there authorizes and arms that exact batch. Later additions, edits,
-  reorders, or scope/settings changes invalidate authorization and require
-  re-authorization rather than silently expanding the batch.
+  `enter` there authorizes and arms that exact batch. Submitting a non-empty
+  follow-up from `/steer` while a run is active also queues and authorizes the
+  updated pending batch without interrupting that run; manual-mode approval of
+  each refined brief remains explicit. Later additions, edits, reorders, or
+  scope/settings changes invalidate authorization and require re-authorization
+  rather than silently expanding the batch.
+- The run screen and both follow-up views show queued status when work is
+  waiting, starting/running, paused, or needs attention, including count FIFO
+  order, request snippets, and authorization state. Review, edit, reorder,
+  remove, or cancel pending items in `/queue` without disturbing the active run
+  or other queued tasks.
 - After each successful run finalizes (including stream drain and Git
   evidence), the next authorized item is claimed durably before side effects.
   In hands-free mode it refines and executes sequentially. In manual mode each
@@ -854,20 +869,27 @@ Evidence labels:
   the model picker toggles a favorite, and the wheel scrolls lists and run
   panes. Mouse reporting is enabled in the TUI.
 - **Steering and follow-ups** — `u` in the run view or summary (or `/steer`)
-  opens steering for the viewed run: inspect the exact approved prompt,
-  verified completed/remaining work, changes, tests, commits, tokens, and next
-  actions. Live prompt injection is not supported by the runner, so with an
-  active run `enter` stops it and waits for process termination and
-  finalization before any revision is prepared; repeated `enter` while waiting
-  never launches early or duplicates. The follow-up/change of direction is
-  appended to the approved brief, the prompt delta is shown, and stale approval
-  is reset (a new approval hash binds the follow-up, continuation mode, and
-  reason). A continuation is a new run linked with `resume_of`; the original
-  run is preserved and never replayed silently. It resumes the recorded
-  OpenCode session only when the source run is terminal and the workspace and
-  model still match; otherwise it starts an explicitly labelled fresh
-  continuation with the visible reason. Follow-ups and persisted outcome fields
-  are sanitized; opt-in transcripts remain redacted.
+  opens steering for the viewed run. The default view is concise and
+  plain-language (outcome, unresolved/failed/blocked items, next actions, and
+  the approval requirement); `ctrl+d` toggles the detailed technical view
+  (verified completed/remaining work, changes, tests, commits, tokens,
+  continuation plan, prompt delta, and the exact approved prompt) without
+  losing the draft or target. With an active run, `enter` validates a non-empty
+  follow-up, persists and authorizes it in the durable FIFO queue without
+  cancelling, pausing, restarting, or altering the active run. Repeated
+  submissions queue in order. Only after the predecessor's process exit,
+  stream drain, evidence collection, and Git finalization does the queue claim
+  and refine the next item against the latest finalized predecessor context;
+  duplicates never dispatch twice. After a completed run, `enter` refines the
+  follow-up with the planner. The follow-up/change of direction is appended to
+  the approved brief, the prompt delta is shown, and stale approval is reset (a
+  new approval hash binds the follow-up, continuation mode, and reason).
+  A continuation is a new run linked with `resume_of`; the original run is
+  preserved and never replayed silently. It resumes the recorded OpenCode
+  session only when the source run is terminal and the workspace and model
+  still match; otherwise it starts an explicitly labelled fresh continuation
+  with the visible reason. Follow-ups and persisted outcome fields are
+  sanitized; opt-in transcripts remain redacted.
 - **End-of-run summary** — `s` in the run view or `/summary` opens the persisted
   summary: headline/outcome status, Completed (observed), Remaining / unresolved,
   Next actions, Git evidence (verified commits and uncommitted paths, or none
@@ -951,7 +973,7 @@ or still holds the untouched demo prefill; otherwise it types into the composer.
 |---|---|
 | Run activity | `1`-`5` or click tab strip switch monitor tabs (Activity/Logs, Details, Tests, Changes, Commits) · `[` / `]` select plan step · `tab` / `shift+tab` / `a` switch focus (Agents ↔ timeline) · `↑↓` / `j` / `k` select agent or scroll · `pgup` / `pgdown` / `space` page · `home` / `end` top/end of the focused pane · on other tabs scroll with `↑↓` / `pgup` / `pgdown` / `space` / `home` / `end` and click the tab strip to switch tabs · `enter` open agent drill-down · `←` / `→` or `h` / `l` fold/expand agent subtree · `f` open filter chooser (arrows/`1`-`5` move highlight · `enter` apply · `esc` cancel · choose All to reset) · `/` search observed events · `x` jump to failure · `s` summary · `u` steer · `d` Git diff · `r` saved runs · `p` planner payload preview · `esc` detach/back · `ctrl+c` cancel active run |
 | Summary | `↑↓` / `j` / `k`, `pgup` / `pgdown` / `space` scroll · `g` top · `end` / `G` bottom (pinned across resize) · `enter` or `v` view run · `u` steer/follow-up · `d` Git diff · `r` saved runs · `n` or `home` new task · `c` copy summary · `esc` / `q` back |
-| Steer | Type follow-up (multi-line `ctrl+j` / `alt+enter` / `shift+enter`) · `enter` stop & wait for a live run (even with an empty draft), or prepare the continuation approval · `ctrl+p` inspect full approved prompt (read-only: typing never edits the draft; `↑↓` / `j` / `k` / `space` / `pgup` / `pgdown` / `home` / `end` scroll) · `↑↓` / `pgup` / `pgdown` / `home` / `end` / wheel scroll compose view · `esc` back (draft preserved for the same run) |
+| Steer | Type follow-up (multi-line `ctrl+j` / `alt+enter` / `shift+enter`) · `enter` queue & authorize a non-empty follow-up for a live run without interrupting it, or prepare the continuation approval for a completed run · `ctrl+d` toggle concise/detailed view (draft/target preserved) · `ctrl+p` inspect full approved prompt (read-only: typing never edits the draft; `↑↓` / `j` / `k` / `space` / `pgup` / `pgdown` / `home` / `end` scroll) · `↑↓` / `pgup` / `pgdown` / `home` / `end` / wheel scroll compose view · `esc` back (draft preserved for the same run) |
 | Sessions (`/sessions`) | `↑↓` / `j` / `k`, `home` / `end` select · `enter` attach session evidence to the current run · `r` / `ctrl+r` refresh discovery · `esc` / `q` back |
 | Run logs (`/logs`) | `↑↓` / `j` / `k`, `pgup` / `pgdown` / `space`, `home` / `end` scroll · `esc` / `q` / `enter` back |
 | Agent drill-down | `↑↓` / `j` / `k`, `home` / `end` select agent · `f` open filter chooser (arrows/`1`-`5` move highlight · `enter` apply · `esc` cancel · choose All to reset; preserves selected agent) · `/` search agent events · `x` jump to failure · `pgup` / `pgdown` / `space` scroll · `esc` or `q` back to run |
@@ -996,7 +1018,7 @@ Type these at the Home composer (or find them in the `ctrl+k` palette).
 | `/summary` | Open the persisted end-of-run summary, evidence, and action menu |
 | `/sessions` | Discover workspace-verified OpenCode sessions and attach session usage evidence |
 | `/logs` | Show the detailed sanitized run log separately from the overview |
-| `/steer` | Inspect the approved prompt and continue the current run with a follow-up/change of direction (`/followup` / `/follow-up` alias) |
+| `/steer` | Queue a live follow-up or inspect the approved prompt and continue a run (`/followup` / `/follow-up` alias) |
 | `/queue` | Durable FIFO follow-up queue, hands-free batch consent, and keep-awake toggle |
 | `/trust` | Trust or untrust this repository's settings |
 | `/stop` | Cancel the active planning or execution |
@@ -1112,14 +1134,18 @@ you trust the repository**:
   - Review the prompt and press `enter` to approve. The new run is linked as a
     resume/retry of the earlier one.
 - **Steer or change direction:** from a run press `u` (or `/steer`), or open the
-  summary and press `u`. Review the approved prompt (`ctrl+p` full), verified
-  work, and outcome, then type a follow-up. With a live run, `enter` stops it
-  and waits for termination/finalization before revising; the original run is
-  kept as its own record. Review the delta and the new approval (the prior
-  approval is always reset). The continuation resumes the recorded session only
-  when the run status is terminal and workspace/model still match; otherwise
-  the UI and exact prompt explain the fresh fallback. The old run is never
-  mutated or replayed silently.
+  summary and press `u`. The default view is concise; `ctrl+d` toggles the
+  detailed technical view, and `ctrl+p` inspects the full approved prompt. Type
+  a follow-up. With a live run, a non-empty `enter` queues and authorizes it
+  without stopping the run; it starts only after the active run finalizes, in
+  FIFO order, and each follow-up receives the latest finalized predecessor
+  context. Empty submissions are rejected and leave the draft untouched.
+  Cancellation pauses retained queued work for review. After a completed run,
+  `enter` refines the follow-up into the editable brief; review the delta and
+  the new approval (the prior approval is always reset). The continuation
+  resumes the recorded session only when the run status is terminal and
+  workspace/model still match; otherwise the UI and exact prompt explain the
+  fresh fallback. The old run is never mutated or replayed silently.
 - **Stale running journals:** if a saved run still says running but no live
   process is attached (for example after the terminal was killed), the runs
   browser shows a hint after two minutes; treat it as interrupted and press `r`

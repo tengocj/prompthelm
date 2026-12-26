@@ -887,8 +887,10 @@ func (m *Model) queueAfterRunFinalized(run *state.Run) tea.Cmd {
 		})
 		m.stopQueueKeepAwake()
 		m.qNotices = appendNotice(m.qNotices, "stop after current honored — queue paused; no extra work launched")
-	} else if !success && m.qState.Armed && m.qState.ActiveItemID == "" {
-		// An active initial run failed/cancelled while a batch is armed.
+	} else if !success && m.qState.ActiveItemID == "" {
+		// An active initial run failed/cancelled while queued work waits: keep
+		// the accepted requests, but pause for explicit review (even if cancel
+		// had already disarmed the queue).
 		hasPending := false
 		for _, it := range m.qState.Items {
 			if it.Status == queue.StatusPending || it.Status == queue.StatusPaused {
@@ -1194,6 +1196,208 @@ func (m *Model) queueAutoApproveFollowUp() (bool, tea.Cmd) {
 	}
 	m.tickSeq++
 	return true, tea.Batch(m.setStatus("Queued follow-up — brief auto-approved; running"), m.startRun(m.tickSeq))
+}
+
+// enqueueAuthorizedLiveFollowUp persists an active-run follow-up request and, in
+// one atomic queue update, authorizes the finite pending batch and arms it so
+// dispatch happens automatically after authoritative predecessor finalization.
+// The request is persisted before any planning or execution side effect.
+func (m *Model) enqueueAuthorizedLiveFollowUp(request string) (queue.Item, *queue.Queue, queue.Consent, error) {
+	now := m.now()
+	base := m.queueConsentBase()
+	var item queue.Item
+	var snap queue.Consent
+	updated, err := m.queueStore().Update(m.workspace, func(q *queue.Queue) error {
+		it, e := q.Enqueue(request, now)
+		if e != nil {
+			return e
+		}
+		item = it
+		snap = q.Authorize(base, now)
+		q.StopAfterCurrent = false
+		q.ResumeQueue(now)
+		q.SetArmed(true, now)
+		return nil
+	})
+	if err != nil {
+		m.qErr = redact.SanitizeLine(err.Error())
+		return item, nil, snap, err
+	}
+	m.qState = updated
+	m.qWorkspace = m.workspace
+	m.qErr = ""
+	m.clampQueueIdx()
+	return item, updated, snap, nil
+}
+
+// queueSnippet condenses a queued request for one-line status/order display.
+func queueSnippet(request string, maxWidth int) string {
+	s := strings.Join(strings.Fields(redact.Clean(request)), " ")
+	if maxWidth > 0 {
+		s = clipPlain(s, maxWidth)
+	}
+	return s
+}
+
+func (m *Model) queueItemIsRunning(it queue.Item) bool {
+	if !m.running {
+		return false
+	}
+	if m.activeRun != nil && m.activeRun.QueueItemID != "" && m.activeRun.QueueItemID == it.ID {
+		return true
+	}
+	if m.run != nil && m.run.QueueItemID != "" && m.run.QueueItemID == it.ID {
+		return true
+	}
+	return false
+}
+
+// queueHasLiveWork reports whether the queue has anything worth surfacing on
+// run/follow-up screens: waiting, starting/running, paused, or needs-attention
+// items. Fully succeeded/cancelled batches stay in /queue history.
+func (m *Model) queueHasLiveWork(q *queue.Queue) bool {
+	if q == nil {
+		return false
+	}
+	for _, it := range q.Items {
+		switch it.Status {
+		case queue.StatusPending, queue.StatusRunning, queue.StatusPaused:
+			return true
+		case queue.StatusFailed:
+			if it.NeedsReview {
+				return true
+			}
+		}
+		if it.NeedsReview {
+			return true
+		}
+	}
+	return false
+}
+
+// queueStatusSummaryText renders count, FIFO order, starting/running state,
+// needs-attention items, authorization, and pause state in plain language.
+func (m *Model) queueStatusSummaryText(q *queue.Queue) string {
+	if q == nil || len(q.Items) == 0 {
+		return ""
+	}
+	var running, waiting, attention []string
+	for _, it := range q.Items {
+		snip := queueSnippet(it.Request, 42)
+		switch it.Status {
+		case queue.StatusRunning:
+			state := "starting"
+			if m.queueItemIsRunning(it) {
+				state = "running"
+			}
+			running = append(running, fmt.Sprintf("%s #%s: %s", state, redact.SanitizeLine(it.ID), snip))
+		case queue.StatusPending:
+			waiting = append(waiting, snip)
+		case queue.StatusPaused:
+			reason := strings.TrimSpace(it.NeedsReviewReason)
+			if reason == "" {
+				reason = "paused for review"
+			}
+			attention = append(attention, fmt.Sprintf("#%s %s — %s", redact.SanitizeLine(it.ID), snip, redact.SanitizeLine(reason)))
+		case queue.StatusFailed:
+			if it.NeedsReview || it.NeedsReviewReason != "" {
+				reason := strings.TrimSpace(it.NeedsReviewReason)
+				if reason == "" {
+					reason = "failed; retry or skip"
+				}
+				attention = append(attention, fmt.Sprintf("#%s %s — %s", redact.SanitizeLine(it.ID), snip, redact.SanitizeLine(reason)))
+			}
+		default:
+			if it.NeedsReview {
+				attention = append(attention, fmt.Sprintf("#%s %s — %s", redact.SanitizeLine(it.ID), snip, redact.SanitizeLine(orDash(it.NeedsReviewReason))))
+			}
+		}
+	}
+	parts := make([]string, 0, 6)
+	if len(running) > 0 {
+		parts = append(parts, strings.Join(running, " · "))
+	}
+	if len(waiting) > 0 {
+		limit := 4
+		shown := waiting
+		if len(shown) > limit {
+			shown = shown[:limit]
+		}
+		listed := make([]string, 0, len(shown))
+		for i, snip := range shown {
+			listed = append(listed, fmt.Sprintf("#%d %s", i+1, snip))
+		}
+		line := fmt.Sprintf("%d waiting in order: %s", len(waiting), strings.Join(listed, " → "))
+		if len(waiting) > limit {
+			line += fmt.Sprintf(" … +%d more", len(waiting)-limit)
+		}
+		parts = append(parts, line)
+	} else if len(running) == 0 && len(attention) == 0 {
+		parts = append(parts, "no follow-ups waiting")
+	}
+	if len(attention) > 0 {
+		parts = append(parts, fmt.Sprintf("%d needs attention: %s", len(attention), strings.Join(attention, " · ")))
+	}
+	if q.Paused {
+		if len(attention) > 0 {
+			parts = append(parts, "queue paused")
+		} else {
+			parts = append(parts, "queue paused — needs attention")
+		}
+	}
+	if q.StopAfterCurrent {
+		parts = append(parts, "stops after current")
+	}
+	if q.Armed {
+		parts = append(parts, "authorized")
+	} else {
+		parts = append(parts, "not authorized — review /queue")
+	}
+	return strings.Join(parts, " · ")
+}
+
+// queueNeedsAttention reports whether any visible queue state requires operator
+// review (paused queue/item or a needs-review item).
+func queueNeedsAttention(q *queue.Queue) bool {
+	if q == nil {
+		return false
+	}
+	if q.Paused {
+		return true
+	}
+	for _, it := range q.Items {
+		if it.Status == queue.StatusPaused || it.NeedsReview || it.NeedsReviewReason != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// queuePendingCount counts waiting requests in the current queue snapshot.
+func queuePendingCount(q *queue.Queue) int {
+	if q == nil {
+		return 0
+	}
+	n := 0
+	for _, it := range q.Items {
+		if it.Status == queue.StatusPending || it.Status == queue.StatusPaused {
+			n++
+		}
+	}
+	return n
+}
+
+// queueStatusViewLines returns wrapped, bounded status lines for run/follow-up
+// views when there is live queued follow-up work.
+func (m *Model) queueStatusViewLines(width int) []string {
+	if m.qState == nil || !m.queueHasLiveWork(m.qState) {
+		return nil
+	}
+	summary := m.queueStatusSummaryText(m.qState)
+	if strings.TrimSpace(summary) == "" {
+		return nil
+	}
+	return wrapPlain("Follow-ups: "+summary, max(20, width))
 }
 
 // ---- Views ----

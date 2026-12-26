@@ -1448,6 +1448,15 @@ func (m *Model) viewRunning() string {
 	for _, line := range blockerLines {
 		headerBlock = append(headerBlock, clipANSI(line, width))
 	}
+	if queueLines := m.queueStatusViewLines(width); len(queueLines) > 0 {
+		queueStyle := m.st.Accent.Render
+		if queueNeedsAttention(m.qState) {
+			queueStyle = m.st.Warning.Render
+		}
+		for _, line := range queueLines {
+			headerBlock = append(headerBlock, queueStyle(clipANSI(line, width)))
+		}
+	}
 	// Current task, current planned/observed step, and observed tokens stay on
 	// one stable line right below the blockers so they are read first without
 	// inventing progress.

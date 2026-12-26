@@ -189,9 +189,23 @@ func TestFollowUpHistoricalLineageSurvivesRestart(t *testing.T) {
 		t.Fatalf("restarted history follow-up mode=%s err=%q", restarted.Mode(), restarted.errMsg)
 	}
 	steerView := plainView(restarted)
-	for _, want := range []string{"Follow up · " + cont.ID, "Follow up of " + orig.ID, "handle negative divisors explicitly", "Verified work", "Approved prompt"} {
+	for _, want := range []string{"Follow up · " + cont.ID, "Follow up of " + orig.ID, "handle negative divisors explicitly", "View: simple", "Run outcome", "Approval reset"} {
 		if !strings.Contains(steerView, want) {
 			t.Errorf("restarted follow-up view missing %q:\n%s", want, steerView)
+		}
+	}
+	sendAndPump(restarted, "ctrl+d")
+	detailed := plainView(restarted)
+	for _, want := range []string{"View: detailed technical", "Verified work", "Approval reset"} {
+		if !strings.Contains(detailed, want) {
+			t.Errorf("restarted detailed follow-up view missing %q:\n%s", want, detailed)
+		}
+	}
+	sendAndPump(restarted, "pgdown")
+	detailedScrolled := plainView(restarted)
+	for _, want := range []string{"Continuation plan", "Prompt delta", "Approved prompt"} {
+		if !strings.Contains(detailedScrolled, want) {
+			t.Errorf("restarted detailed follow-up view missing %q after scroll:\n%s", want, detailedScrolled)
 		}
 	}
 }

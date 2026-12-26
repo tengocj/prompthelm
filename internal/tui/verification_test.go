@@ -16,6 +16,7 @@ import (
 	"github.com/prompthelm/prompthelm/internal/event"
 	"github.com/prompthelm/prompthelm/internal/executor"
 	"github.com/prompthelm/prompthelm/internal/git"
+	"github.com/prompthelm/prompthelm/internal/queue"
 	"github.com/prompthelm/prompthelm/internal/settings"
 	"github.com/prompthelm/prompthelm/internal/state"
 	"github.com/prompthelm/prompthelm/internal/storage"
@@ -162,7 +163,8 @@ case "$1" in
     if [ "$mode" = "sleep" ]; then
       printf '{"type":"text","timestamp":1700000000003,"sessionID":"%s","part":{"id":"t1","messageID":"m1","text":"working before interruption"}}\n' "$sid"
       printf '{"type":"tool_use","timestamp":1700000000004,"sessionID":"%s","part":{"id":"call-3","tool":"task","state":{"status":"running","input":{"subagent_type":"reviewer","description":"review in progress"},"title":"review"}}}\n' "$sid"
-      sleep 30
+      sleep 1
+      printf '{"type":"step_finish","timestamp":1700000000005,"sessionID":"%s","part":{"id":"p1","reason":"stop","cost":0.02,"tokens":{"input":50,"output":10,"total":60}}}\n' "$sid"
       exit 0
     fi
     printf '{"type":"text","timestamp":1700000000003,"sessionID":"%s","part":{"id":"t1","messageID":"m1","text":"implementation complete run %s"}}\n' "$sid" "$n"
@@ -539,9 +541,9 @@ func TestVerificationInterruptionCorrectionAndSummaryWithFakeCLI(t *testing.T) {
 	}
 	oldID := m.activeRun.ID
 	const followUp = "Also handle negative divisors explicitly."
-	steered := false
+	queued := false
 	pumpInteractive(t, m, startCmd, func(msg tea.Msg, spawn func(tea.Cmd)) {
-		if steered {
+		if queued {
 			return
 		}
 		evMsg, ok := msg.(execEventMsg)
@@ -549,9 +551,9 @@ func TestVerificationInterruptionCorrectionAndSummaryWithFakeCLI(t *testing.T) {
 			return
 		}
 		if m.Mode() != ModeRunning || len(m.Run().Agents) < 2 || !strings.Contains(plainView(m), "tester") {
-			t.Fatalf("live nested activity not visible before interruption: mode=%s agents=%+v view:\n%s", m.Mode(), m.Run().Agents, plainView(m))
+			t.Fatalf("live nested activity not visible before queueing: mode=%s agents=%+v view:\n%s", m.Mode(), m.Run().Agents, plainView(m))
 		}
-		steered = true
+		queued = true
 		for _, k := range []string{"u"} {
 			if _, cmd := m.Update(testKey(k)); cmd != nil {
 				spawn(cmd)
@@ -560,57 +562,55 @@ func TestVerificationInterruptionCorrectionAndSummaryWithFakeCLI(t *testing.T) {
 		if m.Mode() != ModeSteer {
 			t.Fatalf("u on live run mode=%s err=%q", m.Mode(), m.errMsg)
 		}
-		if !strings.Contains(plainView(m), "Live injection unsupported") {
-			t.Fatalf("live steer note missing:\n%s", plainView(m))
+		if !strings.Contains(plainView(m), "Active run is still running") {
+			t.Fatalf("live follow-up note missing:\n%s", plainView(m))
 		}
 		send(m, followUp)
 		if _, cmd := m.Update(testKey("enter")); cmd != nil {
 			spawn(cmd)
 		}
+		if !m.running || m.activeRun == nil || m.activeRun.ID != oldID {
+			t.Errorf("queueing interrupted active run: running=%v active=%v", m.running, m.activeRun)
+		}
+		if m.qState == nil || len(m.qState.Items) != 1 || !m.qState.Armed || m.qState.Items[0].Status != queue.StatusPending {
+			t.Errorf("follow-up not queued/authorized: %+v err=%q", m.qState, m.qErr)
+		}
 	})
-	if !steered {
-		t.Fatal("never observed live event to interrupt")
+	if !queued {
+		t.Fatal("never observed live event to queue follow-up")
 	}
-	if m.Mode() != ModeSteer {
-		t.Fatalf("after interruption mode=%s err=%q view:\n%s", m.Mode(), m.errMsg, plainView(m))
+	// The active run finalized normally; the queued follow-up refined into an
+	// editable brief and waits for explicit approval (manual mode).
+	if m.Mode() != ModeBrief {
+		t.Fatalf("after active run finalized mode=%s err=%q view:\n%s", m.Mode(), m.errMsg, plainView(m))
 	}
-	old := m.steerTarget
-	if old == nil || old.ID != oldID {
-		t.Fatalf("steer target mismatch: %+v", old)
+	old, err := m.svc.Store.LoadRun(oldID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if old.Status != state.StatusCancelled {
-		t.Fatalf("interrupted run status=%s want cancelled (err=%q)", old.Status, old.Error)
+	if old.Status != state.StatusCompleted {
+		t.Fatalf("active run status=%s want completed (err=%q)", old.Status, old.Error)
 	}
 	if old.Prompt != originalPrompt || old.PromptHash != event.Hash(originalPrompt) || old.ApprovalHash != originalHash {
-		t.Fatalf("original prompt mutated after interruption: prompt=%v hash=%v approval=%v", old.Prompt == originalPrompt, old.PromptHash == event.Hash(originalPrompt), old.ApprovalHash == originalHash)
+		t.Fatalf("original prompt mutated after queueing: prompt=%v hash=%v approval=%v", old.Prompt == originalPrompt, old.PromptHash == event.Hash(originalPrompt), old.ApprovalHash == originalHash)
 	}
 	if old.Summary == nil || old.Summary.Outcome == "" || len(old.Summary.NextActions) == 0 || old.Summary.Usage == "" {
-		t.Fatalf("cancelled summary incomplete: %+v", old.Summary)
+		t.Fatalf("completed summary incomplete: %+v", old.Summary)
 	}
-	if !strings.Contains(old.Summary.Outcome, "cancelled") {
-		t.Fatalf("cancelled outcome not explicit: %q", old.Summary.Outcome)
+	if !strings.Contains(old.Summary.Outcome, "completed") {
+		t.Fatalf("completed outcome not explicit: %q", old.Summary.Outcome)
 	}
-	// Nested activity observed before interruption.
 	if len(old.Agents) < 2 {
-		t.Fatalf("nested activity missing before interruption: %+v", old.Agents)
+		t.Fatalf("nested activity missing before queueing: %+v", old.Agents)
 	}
 	if delivered := readFlowFile(t, os.Getenv("VERIFY_OC_PROMPT")+".1"); delivered != originalPrompt {
 		t.Fatalf("interrupted run prompt bytes differ:\ndelivered=%q\napproved=%q", delivered, originalPrompt)
 	}
-	view := plainView(m)
-	for _, want := range []string{"cancelled", "Next actions", "original run preserved", "Verified work"} {
-		if !strings.Contains(view, want) {
-			t.Fatalf("steer after stop missing %q:\n%s", want, view)
-		}
-	}
-	// Second continuation run completes normally with the steer follow-up.
-	t.Setenv("VERIFY_OC_MODE", "normal")
-	sendAndPump(m, "enter")
-	if m.Mode() != ModeBrief {
-		t.Fatalf("continuation brief mode=%s err=%q view:\n%s", m.Mode(), m.errMsg, plainView(m))
-	}
 	if m.pendingResume == nil || m.pendingResume.ID != oldID {
 		t.Fatalf("continuation source missing: %+v", m.pendingResume)
+	}
+	if m.qState == nil || m.qState.Items[0].Status != queue.StatusRunning || m.running {
+		t.Fatalf("queued follow-up state after finalize: queue=%+v running=%v", m.qState, m.running)
 	}
 	if m.continuationMode != "session" {
 		t.Fatalf("continuation mode=%q reason=%q", m.continuationMode, m.continuationReason)
@@ -659,11 +659,14 @@ func TestVerificationInterruptionCorrectionAndSummaryWithFakeCLI(t *testing.T) {
 	if second.Summary == nil || !strings.Contains(second.Summary.Outcome, "completed") || len(second.Summary.NextActions) == 0 {
 		t.Fatalf("continuation summary missing outcome: %+v", second.Summary)
 	}
+	if m.qState == nil || len(m.qState.Items) != 1 || m.qState.Items[0].Status != queue.StatusSucceeded {
+		t.Fatalf("queued follow-up not marked succeeded: %+v notices=%v err=%q", m.qState, m.qNotices, m.qErr)
+	}
 	loadedOld, err := m.svc.Store.LoadRun(oldID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loadedOld.Status != state.StatusCancelled || loadedOld.Prompt != originalPrompt || loadedOld.ApprovalHash != originalHash || loadedOld.Summary == nil {
+	if loadedOld.Status != state.StatusCompleted || loadedOld.Prompt != originalPrompt || loadedOld.ApprovalHash != originalHash || loadedOld.Summary == nil {
 		t.Fatalf("original run was mutated by continuation: %+v", loadedOld)
 	}
 }

@@ -783,3 +783,80 @@ func TestQueueMouseSmallFramesClearConsentAndKeepAwake(t *testing.T) {
 		t.Fatalf("non-darwin keep-awake line=%q", m.queueKeepAwakeLine())
 	}
 }
+
+func TestQueueStatusSummaryCoversWaitingOrderRunningStartingAndAttention(t *testing.T) {
+	m, _ := newQueueTestModel(t)
+	now := m.now()
+	q := &queue.Queue{
+		Workspace: m.workspace,
+		Armed:     true,
+		CreatedAt: now,
+		UpdatedAt: now,
+		Items: []queue.Item{
+			{ID: "q1", Request: "first queued task", Status: queue.StatusPending},
+			{ID: "q2", Request: "second queued task", Status: queue.StatusPending},
+		},
+	}
+	m.qState = q
+	text := m.queueStatusSummaryText(q)
+	for _, want := range []string{"2 waiting in order: #1 first queued task → #2 second queued task", "authorized"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("waiting queue summary missing %q: %q", want, text)
+		}
+	}
+	if lines := m.queueStatusViewLines(80); len(lines) == 0 || !strings.Contains(strings.Join(lines, " "), "Follow-ups:") {
+		t.Fatalf("queue status view lines missing: %v", lines)
+	}
+
+	// Claimed/starting item: not yet running.
+	q.Items[0].Status = queue.StatusRunning
+	q.ActiveItemID = "q1"
+	text = m.queueStatusSummaryText(q)
+	if !strings.Contains(text, "starting #q1: first queued task") || !strings.Contains(text, "1 waiting in order: #1 second queued task") {
+		t.Fatalf("starting queue summary wrong: %q", text)
+	}
+	// Active run attached to the queue item reports running.
+	run := &state.Run{ID: "run-q1", QueueItemID: "q1"}
+	m.running = true
+	m.activeRun = run
+	m.run = run
+	text = m.queueStatusSummaryText(q)
+	if !strings.Contains(text, "running #q1: first queued task") {
+		t.Fatalf("running queue summary wrong: %q", text)
+	}
+	// Failure/needs-review and paused/disarmed state are explicit.
+	m.running = false
+	m.activeRun = nil
+	m.run = nil
+	q.ActiveItemID = ""
+	q.Items[0].Status = queue.StatusFailed
+	q.Items[0].NeedsReview = true
+	q.Items[0].NeedsReviewReason = "item failed; retry explicitly or skip"
+	q.Paused = true
+	q.Armed = false
+	text = m.queueStatusSummaryText(q)
+	for _, want := range []string{"1 needs attention:", "#q1 first queued task — item failed; retry explicitly or skip", "queue paused", "not authorized"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("failed queue summary missing %q: %q", want, text)
+		}
+	}
+	// Paused queue with pending work is labeled needs attention.
+	q.Items[0].Status = queue.StatusPending
+	q.Items[0].NeedsReview = false
+	q.Items[0].NeedsReviewReason = ""
+	text = m.queueStatusSummaryText(q)
+	for _, want := range []string{"2 waiting in order", "queue paused — needs attention", "not authorized"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("paused queue summary missing %q: %q", want, text)
+		}
+	}
+	// Terminal-only history is not surfaced as live status.
+	for i := range q.Items {
+		q.Items[i].Status = queue.StatusSucceeded
+	}
+	q.Paused = false
+	if m.queueHasLiveWork(q) {
+		// Succeeded-only should not surface.
+		t.Fatalf("succeeded history incorrectly live: %+v", q)
+	}
+}

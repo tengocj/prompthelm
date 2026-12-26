@@ -379,6 +379,7 @@ type Model struct {
 	steerReturn         Mode
 	steerScroll         int
 	steerShowPrompt     bool
+	steerDetailed       bool
 	steerWaitRunID      string
 	steerFollowUp       string
 	followUpOriginal    string
@@ -1779,7 +1780,7 @@ var paletteItems = []paletteItem{
 	{"summary", "/summary", "End-of-run summary, evidence, and action menu"},
 	{"sessions", "/sessions", "Discover workspace-scoped OpenCode sessions and usage"},
 	{"logs", "/logs", "Detailed sanitized run log (separate from run overview)"},
-	{"steer", "/steer", "Follow up on a run: inspect verified work and refine a continuation"},
+	{"steer", "/steer", "Follow up: queue live runs or inspect verified work and refine a continuation"},
 	{"queue", "/queue", "Durable FIFO follow-up queue and hands-free batch consent"},
 	{"trust", "/trust", "Trust or untrust this repository's settings"},
 	{"stop", "/stop", "Cancel the active planning or execution"},
@@ -1991,8 +1992,9 @@ func (m *Model) viewHelp() string {
 	add("  Any material change re-binds; hash shown on approval.")
 	add("  Hands-free (h or /hands-free): opt-in auto-plan/approve/run.")
 	add("  Git policy: off observe-only; end after run; step per boundary.")
-	add("  Follow up: u on run/summary/runs or /steer (/followup alias).")
-	add("  Enter stops/waits live runs; planner refines an editable brief; approval resets.")
+	add("  Follow up: u or /steer; live enter queues; completed refines.")
+	add("  ctrl+d toggles concise/detailed view; approval always resets.")
+	add("  Queue: run/follow-up show count/order/state; /queue edits.")
 	add("  Resume session only if compatible (same workspace/model consent).")
 	body = append(body, m.st.Heading.Render("Slash commands (type at home composer)"))
 	for _, it := range paletteItems {
@@ -2025,7 +2027,8 @@ func (m *Model) viewHelp() string {
 	add("       s summary · u follow up · d git diff · r runs · p payload · ctrl+c cancel · esc back")
 	add("       filter chooser: ↑↓/1-5 highlight · enter apply · esc cancel · 1/All resets; click rows/actions")
 	add("  summary: ↑↓/pg scroll · enter/v run · u follow up · d diff · r runs · n home · c copy · esc back")
-	add("  follow up: type correction · enter stop & wait / refine with planner · ctrl+p prompt · esc back")
+	add("  follow up: type correction · enter queues during an active run (run continues) or refines a completed run with the planner · ctrl+d simple/detailed view · ctrl+p prompt · esc back")
+	add("  queued follow-ups: run screen and follow-up view show count/order/status; review, edit, or remove in /queue · automatic FIFO dispatch starts only after the predecessor run finalizes")
 	add("  queue (/queue): a add · enter consent · e edit · [ ] reorder · p pause · t retry · d remove · c/C cancel")
 	add("       space pause queue · s stop after current · x clear · K keep-awake · r reload · esc back")
 	add("  queue consent: enter authorize finite batch · K keep-awake · pgup/pgdn scroll · esc back")
