@@ -20,6 +20,51 @@ legible at 80x24 and uses split panes on wider terminals. It has no server and
 sends no telemetry. Existing CLI logins are reused as-is. Transcripts are
 opt-in.
 
+## See it in action
+
+These short animations are recorded from the real TUI using the built-in
+offline demo. Every task, event, workspace, and model label is synthetic
+(`demo/synthetic`); no real CLI, account, network, model provider, or private
+repository is involved.
+
+### Plan, approve, and run
+
+![Animated walkthrough of the offline demo: PromptHelm asks a clarifying question, builds an editable brief, shows the approval screen, and streams a synthetic run to completion](docs/media/guided-demo.gif)
+
+The guided demo asks a clarifying question, turns the answer into an editable
+brief, shows the exact approval and binding hash, then streams a synthetic run
+with parent, child, background, and approval-wait activity. The bundled demo
+needs no planner CLI, OpenCode install, account, or network.
+
+### Inspect activity, tests, changes, and the summary
+
+![Animated walkthrough of the run inspector: filter the timeline to errors, switch to the Tests and Changes tabs, and open the end-of-run summary](docs/media/inspect-run.gif)
+
+Press `f` to filter the timeline (for example to `Errors`), `3` / `4` / `5` for
+the Tests, Changes, and Commits tabs, and `s` for the summary. Evidence is
+labeled honestly: reported tests are shown separately from Git-verified
+changes, and remaining blockers stay visible.
+
+### Follow up without replaying completed work
+
+![Animated walkthrough of a follow-up: press u, type a correction, review the refined brief, approve it, and watch a linked continuation run complete](docs/media/follow-up.gif)
+
+Press `u` on a completed run, describe the correction, review the refined
+brief, and approve it. The continuation records its link to the original run
+and starts a fresh synthetic session while preserving the original run.
+
+Try the same flow locally with a throwaway synthetic workspace:
+
+```sh
+mkdir -p /tmp/prompthelm-demo/calculator
+printf 'package calc\n\nfunc Add(a, b int) int { return a + b }\n' > /tmp/prompthelm-demo/calculator/calc.go
+cd /tmp/prompthelm-demo/calculator
+prompthelm --demo
+```
+
+See the [Two-minute offline demo](#two-minute-offline-demo) for the full key
+walkthrough and follow-up steps.
+
 ## What you need
 
 - **Go 1.24+** to build and install from this checkout.
