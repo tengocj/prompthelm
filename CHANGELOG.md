@@ -7,6 +7,17 @@ semantic versioning.
 ## [Unreleased]
 
 ### Changed
+- Settings inputs now make choices, ranges, and formats discoverable before
+  submission: finite-choice and boolean rows open a chooser that labels current
+  and default values (and repository inherit/override state), numeric rows show
+  bounds, text/model/agent guidance covers formats and validation recovery, and
+  model/agent pickers label current/default values with loading, empty, and
+  failure states.
+- Home and run dashboards now surface current activity: Home summarizes idle,
+  active, last-run, history, and live follow-up queue state; the run dashboard
+  groups concurrent running/failed/waiting operations with glyph-and-word status
+  cues and the active Home action switches to `Live run`, while compact 64x20
+  keeps its agent/timeline budget.
 - OpenCode compatibility now targets current CLI behavior: `session export` for
   session fetch, Basic-auth/password handling and `{"data": ...}` envelopes for
   the loopback session API, contiguous text/reasoning delta coalescing, and
@@ -58,6 +69,14 @@ semantic versioning.
   and queue lock recovery is ownership-safe against concurrent contenders.
 
 ### Added
+- `prompthelm settings options [KEY] [--json]` exposes authoritative setting
+  choices, ranges, formats, defaults, and guidance shared with validation and
+  the TUI; `settings set` validation errors state expected values and point to
+  the matching options command while `settings list --json` stays compatible.
+- Focused tests for settings metadata/validation parity, CLI option discovery
+  and recovery guidance, TUI settings discoverability and dynamic pickers, and
+  dashboard/Home activity states across idle, active, completed, failed,
+  concurrent-operation, history, queue, and inspected terminal geometries.
 - Auto executor-agent routing from freshly discovered OpenCode capabilities and
   approved brief/task intent, with deterministic capability matching, explicit
   read-only/build fallbacks, stale/missing/subagent-only handling, manual

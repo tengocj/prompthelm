@@ -1448,6 +1448,19 @@ func (m *Model) viewRunning() string {
 	for _, line := range blockerLines {
 		headerBlock = append(headerBlock, clipANSI(line, width))
 	}
+	// A single grouped operations overview distinguishes concurrent running,
+	// waiting, and failed work with glyphs plus words (never color alone).
+	// Short terminals keep the pinned Agents summary/timeline budget; the
+	// per-agent tree and header counts still show concurrent work.
+	if m.h > 20 {
+		opsMaxLines := 2
+		if m.w < 100 {
+			opsMaxLines = 1
+		}
+		for _, line := range m.operationsSummaryLines(run, "operations", width, opsMaxLines) {
+			headerBlock = append(headerBlock, clipANSI(line, width))
+		}
+	}
 	if queueLines := m.queueStatusViewLines(width); len(queueLines) > 0 {
 		queueStyle := m.st.Accent.Render
 		if queueNeedsAttention(m.qState) {
@@ -2275,7 +2288,11 @@ func (m *Model) viewModels() string {
 	} else {
 		body = append(body, m.st.Accent.Render("⌕ ")+m.st.Text.Render(m.modelFilter))
 	}
-	body = append(body, clipANSI(m.st.Muted.Render("Current ")+m.st.Text.Render(clipPlain(orDash(m.model), max(8, m.w-10))), max(10, m.w)))
+	currentModel := m.model
+	if m.pickerReturn == ModeSettings {
+		currentModel = m.currentRawValue("executor_model")
+	}
+	body = append(body, clipANSI(m.st.Muted.Render("Current ")+m.st.Text.Render(clipPlain(orDash(currentModel), max(8, m.w-34)))+m.st.Subtle.Render(" · Default: (none)"), max(10, m.w)))
 	meta := fmt.Sprintf("%d discovered · filter %q · favorites only %s", len(m.models), m.modelFilter, onOff(m.modelFavOnly))
 	if m.modelsLoading {
 		meta += " · refreshing…"
@@ -2530,7 +2547,11 @@ func (m *Model) viewAgents() string {
 	} else {
 		body = append(body, m.st.Accent.Render("⌕ ")+m.st.Text.Render(m.agentFilterStr))
 	}
-	meta := fmt.Sprintf("%d discovered · current %s", len(m.agents), orDash(m.agent))
+	currentAgent := m.agent
+	if m.pickerReturn == ModeSettings {
+		currentAgent = m.currentRawValue("executor_agent")
+	}
+	meta := fmt.Sprintf("%d discovered · current %s · default %s", len(m.agents), orDash(currentAgent), settings.AgentAuto)
 	if m.agentsLoading {
 		meta += " · refreshing…"
 	}
@@ -2550,6 +2571,14 @@ func (m *Model) viewAgents() string {
 	case len(rows) == 0:
 		body = append(body, m.st.Muted.Render("No agents match this filter."))
 	default:
+		discoveredShown := len(rows) - 2
+		if discoveredShown <= 0 {
+			if strings.TrimSpace(m.agentFilterStr) != "" {
+				body = append(body, m.st.Muted.Render("No discovered agents match this filter. Auto and default remain selectable."))
+			} else {
+				body = append(body, m.st.Muted.Render("No OpenCode agents discovered yet. Auto and default remain selectable; press ctrl+r to refresh."))
+			}
+		}
 		avail := m.bodyHeight() - len(body)
 		if avail < 1 {
 			avail = 1
@@ -2573,6 +2602,12 @@ func (m *Model) viewAgents() string {
 			name := r.Name
 			if r.ID != "" && r.ID != r.Name {
 				name += " (" + r.ID + ")"
+			}
+			switch {
+			case r.ID == currentAgent:
+				name += " · current"
+			case r.ID == settings.AgentAuto:
+				name += " · default"
 			}
 			rowY := 2 + len(body)
 			line := clipPlain(sel+name, max(10, m.w-16))

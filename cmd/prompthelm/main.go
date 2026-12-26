@@ -82,7 +82,9 @@ USAGE
   prompthelm demo [--interactive] [--dir DIR]
                                          Offline guided demo (synthetic, no network/CLI)
   prompthelm doctor [--json] [--dir DIR] Probe planners, OpenCode, Git, and config
-  prompthelm settings <list|get|set|path|trust|untrust> [--dir DIR] [--json|--project]
+  prompthelm settings <list|options|get|set|path|trust|untrust> [--dir DIR] [--json|--project]
+  prompthelm settings options [KEY] [--json]
+                                         Show accepted values, ranges, formats, and defaults
   prompthelm runs <list|show ID> [--json]
   prompthelm models [--json] [filter]    Discover OpenCode models
   prompthelm agents [--json]             Discover OpenCode agents
@@ -270,6 +272,65 @@ func runSettings(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "effective settings for %s (trusted repo: %v)\n", ws, svc.Trusted)
 		printSettings(stdout, svc.Settings)
 		return 0
+	case "options":
+		fs := flag.NewFlagSet("settings options", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		asJSON := fs.Bool("json", false, "machine-readable JSON")
+		key := ""
+		// Accept flags both before and after KEY (Go's flag package stops at
+		// the first positional argument), so `options KEY --json` works.
+		var flagArgs, keyArgs []string
+		afterDash := false
+		for _, a := range rest {
+			switch {
+			case afterDash:
+				keyArgs = append(keyArgs, a)
+			case a == "--":
+				afterDash = true
+			case strings.HasPrefix(a, "-") && a != "-":
+				flagArgs = append(flagArgs, a)
+			default:
+				keyArgs = append(keyArgs, a)
+			}
+		}
+		if err := fs.Parse(append(flagArgs, keyArgs...)); err != nil {
+			return 2
+		}
+		if len(keyArgs) > 1 {
+			fmt.Fprintln(stderr, "usage: prompthelm settings options [KEY] [--json]")
+			return 2
+		}
+		if len(keyArgs) == 1 {
+			key = keyArgs[0]
+		}
+		var specs []settings.FieldSpec
+		if key != "" {
+			spec, ok := settings.FieldSpecFor(key)
+			if !ok {
+				fmt.Fprintf(stderr, "✕ unknown setting %q (see `prompthelm settings options`)\n", key)
+				return 1
+			}
+			specs = []settings.FieldSpec{spec}
+		} else {
+			specs = settings.FieldSpecs()
+		}
+		if *asJSON {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			if len(specs) == 1 {
+				_ = enc.Encode(specs[0])
+			} else {
+				_ = enc.Encode(specs)
+			}
+			return 0
+		}
+		for i, spec := range specs {
+			if i > 0 {
+				fmt.Fprintln(stdout)
+			}
+			writeSettingOption(stdout, spec)
+		}
+		return 0
 	case "get":
 		if len(rest) < 1 {
 			fmt.Fprintln(stderr, "usage: prompthelm settings get KEY [--project] [--dir DIR]")
@@ -307,7 +368,7 @@ func runSettings(args []string, stdout, stderr io.Writer) int {
 		return 0
 	case "set":
 		if len(rest) < 2 {
-			fmt.Fprintln(stderr, "usage: prompthelm settings set KEY VALUE [--project] [--dir DIR]")
+			fmt.Fprintln(stderr, "usage: prompthelm settings set KEY VALUE [--project] [--dir DIR]  (see `prompthelm settings options KEY`)")
 			return 2
 		}
 		key, value := rest[0], rest[1]
@@ -330,7 +391,7 @@ func runSettings(args []string, stdout, stderr io.Writer) int {
 				return 1
 			}
 			if err := setProjectValue(svc, ws, key, value); err != nil {
-				fmt.Fprintln(stderr, "✕ "+err.Error())
+				writeSettingSetError(stderr, key, err)
 				return 1
 			}
 			fmt.Fprintf(stdout, "✓ saved repository override %s = %s\n", key, value)
@@ -338,11 +399,11 @@ func runSettings(args []string, stdout, stderr io.Writer) int {
 		}
 		cand := svc.Global
 		if err := setGlobalValue(&cand, key, value); err != nil {
-			fmt.Fprintln(stderr, "✕ "+err.Error())
+			writeSettingSetError(stderr, key, err)
 			return 1
 		}
 		if err := settings.SaveGlobal(p.ConfigDir, cand); err != nil {
-			fmt.Fprintln(stderr, "✕ "+err.Error())
+			writeSettingSetError(stderr, key, err)
 			return 1
 		}
 		fmt.Fprintf(stdout, "✓ saved %s = %s (%s)\n", key, value, settings.GlobalPath(p.ConfigDir))
@@ -413,6 +474,101 @@ func runSettings(args []string, stdout, stderr io.Writer) int {
 	default:
 		fmt.Fprintf(stderr, "✕ unknown settings command %q\n", sub)
 		return 2
+	}
+}
+
+func settingChoiceDisplay(key, value string) string {
+	switch key {
+	case "planner":
+		if value == "" {
+			return `"" (auto → demo)`
+		}
+	case "planner_model":
+		if value == "" {
+			return `"" (uses planner default)`
+		}
+	case "executor_model":
+		if value == "" {
+			return `"" (none — OpenCode default)`
+		}
+	case "executor_agent":
+		if value == settings.AgentAuto {
+			return "auto (capability routing)"
+		}
+		if value == "" {
+			return `"" (default primary)`
+		}
+	case "workspace":
+		if value == "" {
+			return `"" (launch cwd)`
+		}
+	case "favorites":
+		if value == "" {
+			return `"" (none)`
+		}
+	case "hands_free", "auto_commit", "compact", "transcripts", "telemetry":
+		if value == "true" {
+			return "true (on)"
+		}
+		if value == "false" {
+			return "false (off)"
+		}
+	}
+	return value
+}
+
+func settingExpectation(spec settings.FieldSpec) string {
+	switch {
+	case spec.Kind == settings.FieldChoice || spec.Kind == settings.FieldBool:
+		parts := make([]string, 0, len(spec.Choices))
+		for _, c := range spec.Choices {
+			parts = append(parts, settingChoiceDisplay(spec.Key, c))
+		}
+		out := "one of " + strings.Join(parts, ", ")
+		if spec.DynamicChoices {
+			out += ", or a discovered OpenCode agent name"
+		}
+		return out
+	case spec.HasRange:
+		return fmt.Sprintf("an integer %d..%d", spec.Min, spec.Max)
+	case spec.Format != "":
+		return spec.Format
+	}
+	return "a value accepted by `prompthelm settings list`"
+}
+
+func writeSettingOption(w io.Writer, spec settings.FieldSpec) {
+	fmt.Fprintf(w, "%s — %s [%s]\n", spec.Key, spec.Label, spec.Kind)
+	fmt.Fprintf(w, "  default: %s\n", settingChoiceDisplay(spec.Key, spec.DefaultValue))
+	if len(spec.Choices) > 0 {
+		parts := make([]string, 0, len(spec.Choices))
+		for _, c := range spec.Choices {
+			parts = append(parts, settingChoiceDisplay(spec.Key, c))
+		}
+		line := "  choices: " + strings.Join(parts, " | ")
+		if spec.DynamicChoices {
+			line += " | discovered OpenCode agent names"
+		}
+		fmt.Fprintln(w, line)
+	}
+	if spec.HasRange {
+		fmt.Fprintf(w, "  range: %d..%d (integer)\n", spec.Min, spec.Max)
+	}
+	if spec.Format != "" {
+		fmt.Fprintf(w, "  format: %s\n", spec.Format)
+	}
+	if spec.Hint != "" {
+		fmt.Fprintf(w, "  hint: %s\n", spec.Hint)
+	}
+}
+
+func writeSettingSetError(w io.Writer, key string, err error) {
+	fmt.Fprintln(w, "✕ "+err.Error())
+	if spec, ok := settings.FieldSpecFor(key); ok {
+		fmt.Fprintf(w, "  expected %s: %s\n", key, settingExpectation(spec))
+		fmt.Fprintf(w, "  see: prompthelm settings options %s\n", key)
+	} else {
+		fmt.Fprintln(w, "  see: prompthelm settings options")
 	}
 }
 
@@ -510,11 +666,7 @@ func setGlobalValue(s *settings.Settings, key, value string) error {
 		return b, nil
 	}
 	parseInt := func() (int, error) {
-		n, err := strconv.Atoi(value)
-		if err != nil {
-			return 0, fmt.Errorf("%s must be an integer", key)
-		}
-		return n, nil
+		return settings.ParseSettingInt(key, value)
 	}
 	switch key {
 	case "planner":
@@ -701,9 +853,9 @@ func setProjectValue(svc *app.Service, ws, key, value string) error {
 		}
 		p.HandsFree = &b
 	case "concurrency":
-		n, err := strconv.Atoi(v)
+		n, err := settings.ParseSettingInt("concurrency", v)
 		if err != nil {
-			return errors.New("concurrency must be an integer")
+			return err
 		}
 		p.Concurrency = &n
 	default:

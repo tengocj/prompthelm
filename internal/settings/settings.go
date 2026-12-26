@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/prompthelm/prompthelm/internal/storage"
@@ -117,90 +118,293 @@ var (
 	reModelID    = regexp.MustCompile(`^[^\s\x00-\x1f\x7f-\x9f]+$`)
 )
 
+// Numeric bounds shared by validation, the TUI, and CLI help/options.
+const (
+	ConcurrencyMin = 0
+	ConcurrencyMax = 16
+
+	RetentionMaxRunsMin   = 1
+	RetentionMaxRunsMax   = 10000
+	RetentionMaxEventsMin = 50
+	RetentionMaxEventsMax = 200000
+	RetentionMaxDiskMBMin = 1
+	RetentionMaxDiskMBMax = 1024
+)
+
+// Setting field kinds exposed by option discovery.
+const (
+	FieldChoice = "choice"
+	FieldBool   = "bool"
+	FieldInt    = "int"
+	FieldText   = "text"
+)
+
+// FieldSpec is the authoritative, user-facing description of one setting:
+// accepted finite choices, numeric bounds, default, and format guidance. The
+// TUI and CLI derive their option discovery from this list so displayed choices
+// cannot drift from validation.
+type FieldSpec struct {
+	Key            string
+	Label          string
+	Kind           string
+	Choices        []string
+	DynamicChoices bool // true when additional discovered values are accepted
+	DefaultValue   string
+	Min            int
+	Max            int
+	HasRange       bool
+	Format         string
+	Hint           string
+}
+
+// PlannerChoices lists accepted planner values, including the empty automatic
+// choice that resolves to demo.
+func PlannerChoices() []string { return []string{PlannerCodex, PlannerClaude, PlannerDemo, ""} }
+
+// ValidPlanner reports whether value is an accepted planner setting.
+func ValidPlanner(value string) bool { return containsString(PlannerChoices(), value) }
+
+// PermissionsChoices lists accepted permission modes.
+func PermissionsChoices() []string {
+	return []string{PermissionsStandard, PermissionsAuto}
+}
+
+// ValidPermissions reports whether value is an accepted permission mode.
+func ValidPermissions(value string) bool {
+	return containsString(PermissionsChoices(), value)
+}
+
 // Themes lists valid display themes.
 func Themes() []string { return []string{"harbor", "contrast", "mono"} }
 
 // ValidTheme reports whether name is a known theme.
 func ValidTheme(name string) bool {
-	for _, t := range Themes() {
-		if t == name {
+	return containsString(Themes(), name)
+}
+
+// LogLevels lists valid log levels.
+func LogLevels() []string { return []string{"debug", "info", "warn", "error"} }
+
+// ValidLogLevel reports whether level is a known log level.
+func ValidLogLevel(level string) bool { return containsString(LogLevels(), level) }
+
+func containsString(values []string, want string) bool {
+	for _, v := range values {
+		if v == want {
 			return true
 		}
 	}
 	return false
 }
 
-// LogLevels lists valid log levels.
-func LogLevels() []string { return []string{"debug", "info", "warn", "error"} }
+// FieldSpecs returns every user-facing setting definition in stable order.
+// Legacy/reserved compatibility keys are included so the CLI can explain them,
+// even where the TUI only shows canonical rows.
+func FieldSpecs() []FieldSpec {
+	return []FieldSpec{
+		{
+			Key: "planner", Label: "Planner", Kind: FieldChoice,
+			Choices: PlannerChoices(), DefaultValue: "",
+			Hint: "Planning adapter; empty auto-selects demo. Only one planner is required.",
+		},
+		{
+			Key: "planner_model", Label: "Planner model", Kind: FieldText,
+			DefaultValue: "", Format: "Free-form planner model ID; no whitespace or control characters; optional single #variant.",
+			Hint: "Optional model passed to the planner CLI; empty uses its default.",
+		},
+		{
+			Key: "executor_model", Label: "Destination model", Kind: FieldText,
+			DefaultValue: "", Format: "provider/model (extra slashes preserved), optional #variant; no whitespace/control characters; must not start with '-'.",
+			Hint: "OpenCode provider/model; press enter to browse discovered models.",
+		},
+		{
+			Key: "executor_agent", Label: "Executor agent", Kind: FieldChoice,
+			Choices: []string{AgentAuto, ""}, DynamicChoices: true, DefaultValue: AgentAuto,
+			Format: "auto, empty (default primary), or any discovered OpenCode agent name; no control characters; must not start with '-'.",
+			Hint:   "auto routes from discovered OpenCode capabilities; empty uses the default primary; press enter to browse agents.",
+		},
+		{
+			Key: "permissions", Label: "Permissions", Kind: FieldChoice,
+			Choices: PermissionsChoices(), DefaultValue: PermissionsStandard,
+			Hint: "standard omits --auto (non-interactive asks auto-reject); auto passes --auto.",
+		},
+		{
+			Key: "git_policy", Label: "Git commit policy", Kind: FieldChoice,
+			Choices: GitPolicies(), DefaultValue: GitPolicyOff,
+			Hint: "off keeps changes uncommitted; end commits changed paths after a completed run; step commits at observed step boundaries.",
+		},
+		{
+			Key: "workspace", Label: "Default workspace", Kind: FieldText,
+			DefaultValue: "", Format: "Directory path; no control characters. Empty uses the launch working directory.",
+			Hint: "Directory used as the default working directory; empty uses launch cwd.",
+		},
+		{
+			Key: "auto_commit", Label: "Auto-commit (legacy)", Kind: FieldBool,
+			Choices: []string{"false", "true"}, DefaultValue: "false",
+			Hint: "Legacy compatibility boolean kept synchronized with git_policy.",
+		},
+		{
+			Key: "hands_free", Label: "Setup mode (hands-free)", Kind: FieldBool,
+			Choices: []string{"false", "true"}, DefaultValue: "false",
+			Hint: "Opt-in: auto-plan, resolve questions with assumptions, auto-approve, and execute. Toggle per session with /hands-free or h on approval.",
+		},
+		{
+			Key: "concurrency", Label: "Concurrency", Kind: FieldInt,
+			DefaultValue: "0", Min: ConcurrencyMin, Max: ConcurrencyMax, HasRange: true,
+			Hint: "Reserved compatibility field; 0 uses the OpenCode default.",
+		},
+		{
+			Key: "log_level", Label: "Log level", Kind: FieldChoice,
+			Choices: LogLevels(), DefaultValue: "info",
+			Hint: "Reserved compatibility field; local output is not filtered by level yet.",
+		},
+		{
+			Key: "theme", Label: "Theme", Kind: FieldChoice,
+			Choices: Themes(), DefaultValue: "harbor",
+			Hint: "harbor is the default, contrast increases contrast, mono uses no color.",
+		},
+		{
+			Key: "compact", Label: "Compact layout", Kind: FieldBool,
+			Choices: []string{"false", "true"}, DefaultValue: "false",
+			Hint: "Reserved compatibility flag; dense layout is chosen from terminal size.",
+		},
+		{
+			Key: "transcripts", Label: "Transcripts", Kind: FieldBool,
+			Choices: []string{"false", "true"}, DefaultValue: "false",
+			Hint: "Opt-in redacted local transcript persistence (off by default).",
+		},
+		{
+			Key: "telemetry", Label: "Telemetry (reserved)", Kind: FieldBool,
+			Choices: []string{"false", "true"}, DefaultValue: "false",
+			Hint: "Reserved compatibility field; no telemetry is sent.",
+		},
+		{
+			Key: "key_palette", Label: "Palette key", Kind: FieldText,
+			DefaultValue: "ctrl+k", Format: "ctrl+k, alt+p, or a single character (A-Z, a-z, 0-9, ? / . : _ -); must differ from the Help key.",
+			Hint: "Binding for the command palette, e.g. ctrl+k or alt+p.",
+		},
+		{
+			Key: "key_help", Label: "Help key", Kind: FieldText,
+			DefaultValue: "?", Format: "ctrl+h, ?, or a single character (A-Z, a-z, 0-9, ? / . : _ -); must differ from the Palette key.",
+			Hint: "Binding for help, e.g. ? or ctrl+h. Must differ from palette key.",
+		},
+		{
+			Key: "retention_max_runs", Label: "Retention: max runs", Kind: FieldInt,
+			DefaultValue: "50", Min: RetentionMaxRunsMin, Max: RetentionMaxRunsMax, HasRange: true,
+			Hint: "Oldest run journals are pruned beyond this count.",
+		},
+		{
+			Key: "retention_max_events", Label: "Retention: max events", Kind: FieldInt,
+			DefaultValue: "2000", Min: RetentionMaxEventsMin, Max: RetentionMaxEventsMax, HasRange: true,
+			Hint: "Per-run event history bound stored in journals.",
+		},
+		{
+			Key: "retention_max_disk_mb", Label: "Retention: max disk MB", Kind: FieldInt,
+			DefaultValue: "8", Min: RetentionMaxDiskMBMin, Max: RetentionMaxDiskMBMax, HasRange: true,
+			Hint: "Total run-journal disk budget.",
+		},
+		{
+			Key: "favorites", Label: "Favorite models", Kind: FieldText,
+			DefaultValue: "", Format: "Comma-separated model IDs (provider/model or provider/team/model#variant).",
+			Hint: "Comma-separated model IDs marked with ★ in the model picker.",
+		},
+	}
+}
+
+// FieldSpecFor returns the authoritative spec for key.
+func FieldSpecFor(key string) (FieldSpec, bool) {
+	for _, f := range FieldSpecs() {
+		if f.Key == key {
+			return f, true
+		}
+	}
+	return FieldSpec{}, false
+}
+
+// ParseSettingInt parses a bounded integer setting using its FieldSpec range
+// so CLI and TUI validation share the same limits and error wording.
+func ParseSettingInt(key, value string) (int, error) {
+	spec, ok := FieldSpecFor(key)
+	if !ok {
+		return 0, fmt.Errorf("unknown setting %q", key)
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil {
+		if spec.HasRange {
+			return 0, fmt.Errorf("%s must be an integer %d..%d", key, spec.Min, spec.Max)
+		}
+		return 0, fmt.Errorf("%s must be an integer", key)
+	}
+	if spec.HasRange && (n < spec.Min || n > spec.Max) {
+		return 0, fmt.Errorf("%s must be between %d and %d (got %d)", key, spec.Min, spec.Max, n)
+	}
+	return n, nil
+}
+
+// DefaultValue returns the shipped default for key as a parseable string.
+func DefaultValue(key string) (string, bool) {
+	f, ok := FieldSpecFor(key)
+	if !ok {
+		return "", false
+	}
+	return f.DefaultValue, true
+}
 
 // Validate checks all settings fields and returns an actionable error.
 func (s Settings) Validate() error {
-	switch s.Planner {
-	case "", PlannerCodex, PlannerClaude, PlannerDemo:
-	default:
+	if !ValidPlanner(s.Planner) {
 		return fmt.Errorf("planner must be codex, claude, demo, or empty (got %q)", s.Planner)
 	}
-	switch s.Permissions {
-	case PermissionsStandard, PermissionsAuto:
-	default:
+	if !ValidPermissions(s.Permissions) {
 		return fmt.Errorf("permissions must be standard or auto (got %q)", s.Permissions)
 	}
-	switch s.GitPolicy {
-	case GitPolicyOff, GitPolicyEnd, GitPolicyStep:
-	default:
+	if !ValidGitPolicy(s.GitPolicy) {
 		return fmt.Errorf("git_policy must be off, end, or step (got %q)", s.GitPolicy)
 	}
-	if s.Concurrency < 0 || s.Concurrency > 16 {
-		return fmt.Errorf("concurrency must be between 0 and 16 (got %d)", s.Concurrency)
+	if s.Concurrency < ConcurrencyMin || s.Concurrency > ConcurrencyMax {
+		return fmt.Errorf("concurrency must be between %d and %d (got %d)", ConcurrencyMin, ConcurrencyMax, s.Concurrency)
 	}
 	if !ValidTheme(s.Display.Theme) {
 		return fmt.Errorf("theme must be one of %s (got %q)", strings.Join(Themes(), ", "), s.Display.Theme)
 	}
-	validLevel := false
-	for _, l := range LogLevels() {
-		if s.LogLevel == l {
-			validLevel = true
-			break
-		}
-	}
-	if !validLevel {
+	if !ValidLogLevel(s.LogLevel) {
 		return fmt.Errorf("log level must be one of %s (got %q)", strings.Join(LogLevels(), ", "), s.LogLevel)
 	}
-	if s.Retention.MaxRuns < 1 || s.Retention.MaxRuns > 10000 {
-		return fmt.Errorf("retention.max_runs must be 1..10000 (got %d)", s.Retention.MaxRuns)
+	if s.Retention.MaxRuns < RetentionMaxRunsMin || s.Retention.MaxRuns > RetentionMaxRunsMax {
+		return fmt.Errorf("retention.max_runs must be %d..%d (got %d)", RetentionMaxRunsMin, RetentionMaxRunsMax, s.Retention.MaxRuns)
 	}
-	if s.Retention.MaxEvents < 50 || s.Retention.MaxEvents > 200000 {
-		return fmt.Errorf("retention.max_events must be 50..200000 (got %d)", s.Retention.MaxEvents)
+	if s.Retention.MaxEvents < RetentionMaxEventsMin || s.Retention.MaxEvents > RetentionMaxEventsMax {
+		return fmt.Errorf("retention.max_events must be %d..%d (got %d)", RetentionMaxEventsMin, RetentionMaxEventsMax, s.Retention.MaxEvents)
 	}
-	if s.Retention.MaxDiskMB < 1 || s.Retention.MaxDiskMB > 1024 {
-		return fmt.Errorf("retention.max_disk_mb must be 1..1024 (got %d)", s.Retention.MaxDiskMB)
+	if s.Retention.MaxDiskMB < RetentionMaxDiskMBMin || s.Retention.MaxDiskMB > RetentionMaxDiskMBMax {
+		return fmt.Errorf("retention.max_disk_mb must be %d..%d (got %d)", RetentionMaxDiskMBMin, RetentionMaxDiskMBMax, s.Retention.MaxDiskMB)
 	}
 	if !reKeyBinding.MatchString(s.Keys.Palette) {
-		return fmt.Errorf("keys.palette %q is not a valid binding (try ctrl+k or alt+p)", s.Keys.Palette)
+		return fmt.Errorf("keys.palette %q is not a valid binding — use ctrl+k, alt+p, or one character (got %q)", s.Keys.Palette, s.Keys.Palette)
 	}
 	if !reKeyBinding.MatchString(s.Keys.Help) {
-		return fmt.Errorf("keys.help %q is not a valid binding (try ? or ctrl+h)", s.Keys.Help)
+		return fmt.Errorf("keys.help %q is not a valid binding — use ?, ctrl+h, or one character (got %q)", s.Keys.Help, s.Keys.Help)
 	}
 	if s.Keys.Palette == s.Keys.Help {
-		return errors.New("keys.palette and keys.help must differ")
+		return fmt.Errorf("keys.palette and keys.help must differ — both are %q; choose another value for one", s.Keys.Palette)
 	}
 	if s.ExecutorModel != "" && !validModelID(s.ExecutorModel) {
-		return fmt.Errorf("executor model ID %q contains whitespace or control characters", s.ExecutorModel)
+		return fmt.Errorf("executor model ID %q contains whitespace or control characters; use provider/model with optional single #variant (got %q)", s.ExecutorModel, s.ExecutorModel)
 	}
 	if strings.HasPrefix(s.ExecutorModel, "-") {
-		return fmt.Errorf("executor model ID %q must not start with '-'", s.ExecutorModel)
+		return fmt.Errorf("executor model ID %q must not start with '-'; use provider/model (got %q)", s.ExecutorModel, s.ExecutorModel)
 	}
 	if s.PlannerModel != "" && !validModelID(s.PlannerModel) {
-		return fmt.Errorf("planner model %q contains whitespace or control characters", s.PlannerModel)
+		return fmt.Errorf("planner model %q contains whitespace or control characters; use a model ID without spaces (got %q)", s.PlannerModel, s.PlannerModel)
 	}
 	if hasControl(s.ExecutorAgent) {
-		return errors.New("executor agent name contains control characters")
+		return errors.New("executor agent name contains control characters; use auto, empty, or a discovered agent name")
 	}
 	if strings.HasPrefix(s.ExecutorAgent, "-") {
-		return errors.New("executor agent name must not start with '-'")
+		return errors.New("executor agent name must not start with '-' — use auto, empty, or a discovered agent name")
 	}
 	if hasControl(s.Workspace) {
-		return errors.New("workspace path contains control characters")
+		return errors.New("workspace path contains control characters; use a plain directory path or empty for launch cwd")
 	}
 	return nil
 }

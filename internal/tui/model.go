@@ -342,14 +342,19 @@ type Model struct {
 	connectIdx int
 
 	// settings
-	setScope      string // "global" or "repo"
-	setIdx        int
-	setEditKey    string
-	setEditBuf    string
-	setProject    settings.Project
-	setHasProj    bool
-	settingsVer   int
-	settingsZones []clickZone
+	setScope        string // "global" or "repo"
+	setIdx          int
+	setEditKey      string
+	setEditBuf      string
+	setProject      settings.Project
+	setHasProj      bool
+	settingsVer     int
+	settingsZones   []clickZone
+	setChoiceOpen   bool
+	setChoiceKey    string
+	setChoiceIdx    int
+	setChoiceOpts   []settingChoice
+	setChoiceOffset int
 
 	runsZones []clickZone
 
@@ -1775,7 +1780,7 @@ var paletteItems = []paletteItem{
 	{"agents", "/agents", "Pick executor agent or inspect observed agents"},
 	{"runs", "/runs", "Browse saved runs and resume safely"},
 	{"diff", "/diff", "Observed Git working diff"},
-	{"settings", "/settings", "Edit all settings (global or repository)"},
+	{"settings", "/settings", "Edit settings with visible choices, ranges, formats, and current/default values"},
 	{"hands-free", "/hands-free", "Toggle setup mode (auto-plan, auto-approve, execute) for this session"},
 	{"summary", "/summary", "End-of-run summary, evidence, and action menu"},
 	{"sessions", "/sessions", "Discover workspace-scoped OpenCode sessions and usage"},
@@ -2026,6 +2031,9 @@ func (m *Model) viewHelp() string {
 	add("  run: tab focus · ↑↓ select/scroll · enter drill · ←→/h/l fold agents · f filter chooser · / search · x failure")
 	add("       s summary · u follow up · d git diff · r runs · p payload · ctrl+c cancel · esc back")
 	add("       filter chooser: ↑↓/1-5 highlight · enter apply · esc cancel · 1/All resets; click rows/actions")
+	add("  settings: ↑↓ rows · enter/space chooses or edits · p scope · u clear repo override · t trust · esc back")
+	add("       choice/bool rows open a chooser with current/default labels; text/numeric rows show format/range and recovery")
+	add("  overview: Home shows idle/active/last-run/history + operations + follow-ups; run header groups running/failed/waiting")
 	add("  summary: ↑↓/pg scroll · enter/v run · u follow up · d diff · r runs · n home · c copy · esc back")
 	add("  follow up: type correction · enter queues during an active run (run continues) or refines a completed run with the planner · ctrl+d simple/detailed view · ctrl+p prompt · esc back")
 	add("  queued follow-ups: run screen and follow-up view show count/order/status; review, edit, or remove in /queue · automatic FIFO dispatch starts only after the predecessor run finalizes")

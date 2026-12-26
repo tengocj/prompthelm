@@ -352,6 +352,306 @@ func lastObservedEventText(run *state.Run) string {
 	return ""
 }
 
+// runOperation is one observed unit of work in a run (active agent, waiting
+// agent/background job, approval wait, or failed agent) summarized for the
+// dashboard overview. Glyphs are paired with status words so the overview
+// never relies on color alone.
+type runOperation struct {
+	Name       string
+	Status     state.AgentStatus
+	Glyph      string
+	Background bool
+	Approval   bool
+}
+
+// operationGlyph returns a text glyph for an observed agent status.
+func operationGlyph(status state.AgentStatus) string {
+	switch status {
+	case state.AgentActive:
+		return "●"
+	case state.AgentWaiting:
+		return "◐"
+	case state.AgentFailed:
+		return "✕"
+	case state.AgentDone:
+		return "✓"
+	case state.AgentInactive:
+		return "○"
+	}
+	return "·"
+}
+
+// runOperations collects observed running, waiting, and failed operations in
+// deterministic tree order. Completed/inactive agents are counted separately.
+func (m *Model) runOperations(run *state.Run) []runOperation {
+	if run == nil {
+		return nil
+	}
+	var out []runOperation
+	seenApproval := map[string]bool{}
+	for _, w := range run.OpenApprovalWaits() {
+		if w.AgentID != "" {
+			seenApproval[w.AgentID] = true
+		}
+	}
+	for _, n := range run.AgentTree() {
+		a := n.Agent
+		if a == nil {
+			continue
+		}
+		var status state.AgentStatus
+		switch a.Status {
+		case state.AgentActive:
+			status = state.AgentActive
+		case state.AgentWaiting:
+			status = state.AgentWaiting
+		case state.AgentFailed:
+			status = state.AgentFailed
+		default:
+			continue
+		}
+		name := agentDisplayName(a)
+		if seenApproval[a.ID] {
+			name += " (approval)"
+		} else if a.Role == "background" {
+			name += " (job)"
+		}
+		out = append(out, runOperation{
+			Name:       name,
+			Status:     status,
+			Glyph:      operationGlyph(status),
+			Background: a.Role == "background",
+			Approval:   seenApproval[a.ID],
+		})
+		// Approval waits represented by their agent need no duplicate row.
+	}
+	for _, w := range run.OpenApprovalWaits() {
+		if w.AgentID != "" {
+			if a := run.Agents[w.AgentID]; a != nil {
+				switch a.Status {
+				case state.AgentActive, state.AgentWaiting, state.AgentFailed:
+					continue
+				}
+			}
+		}
+		name := strings.TrimSpace(redact.SanitizeLine(m.shortAgentName(w.AgentID)))
+		if name == "" {
+			name = "approval request"
+		}
+		out = append(out, runOperation{
+			Name:     name + " (approval)",
+			Status:   state.AgentWaiting,
+			Glyph:    operationGlyph(state.AgentWaiting),
+			Approval: true,
+		})
+	}
+	return out
+}
+
+// operationsSummaryLines renders a compact status/attention overview of
+// observed operations. It groups multiple concurrent operations so operators
+// can distinguish them at a glance without parsing the full agent tree.
+func (m *Model) operationsSummaryLines(run *state.Run, label string, width, maxLines int) []string {
+	if run == nil {
+		return nil
+	}
+	if width < 16 {
+		width = 16
+	}
+	if maxLines < 1 {
+		maxLines = 1
+	}
+	var running, waiting, failed []string
+	for _, op := range m.runOperations(run) {
+		switch op.Status {
+		case state.AgentActive:
+			running = append(running, op.Name)
+		case state.AgentWaiting:
+			waiting = append(waiting, op.Name)
+		case state.AgentFailed:
+			failed = append(failed, op.Name)
+		}
+	}
+	joinNames := func(names []string) string {
+		shown := names
+		suffix := ""
+		if len(shown) > 3 {
+			shown = shown[:3]
+			suffix = fmt.Sprintf(" +%d more", len(names)-3)
+		}
+		return strings.Join(shown, ", ") + suffix
+	}
+	var parts []string
+	if len(running) > 0 {
+		parts = append(parts, fmt.Sprintf("● %d running — %s", len(running), joinNames(running)))
+	}
+	if len(failed) > 0 {
+		parts = append(parts, fmt.Sprintf("✕ %d failed — %s", len(failed), joinNames(failed)))
+	}
+	if len(waiting) > 0 {
+		parts = append(parts, fmt.Sprintf("◐ %d waiting — %s", len(waiting), joinNames(waiting)))
+	}
+	counts := run.AgentCounts()
+	if len(parts) == 0 {
+		switch run.Status {
+		case state.StatusCompleted:
+			parts = append(parts, fmt.Sprintf("✓ completed — %d done, no active or failed operations", counts.Done+counts.Inactive))
+		case state.StatusFailed:
+			parts = append(parts, "✕ failed — no active operations observed")
+		case state.StatusIncomplete:
+			parts = append(parts, "✕ incomplete — no active operations observed")
+		default:
+			parts = append(parts, "○ no active operations observed")
+		}
+	} else if done := counts.Done + counts.Inactive; done > 0 {
+		parts = append(parts, fmt.Sprintf("✓ %d done", done))
+	}
+	text := strings.TrimSpace(label)
+	if text != "" {
+		text += ": "
+	}
+	text += strings.Join(parts, " · ")
+	wrapped := wrapPlain(text, width)
+	if len(wrapped) > maxLines {
+		wrapped = wrapped[:maxLines]
+		wrapped[maxLines-1] = clipPlain(wrapped[maxLines-1]+"…", width)
+	}
+	out := make([]string, 0, len(wrapped))
+	for i, l := range wrapped {
+		if i == 0 && label != "" && strings.HasPrefix(l, label+":") {
+			out = append(out, clipANSI(m.st.Muted.Render(label+":")+m.st.Text.Render(l[len(label)+1:]), width))
+		} else {
+			out = append(out, clipANSI(m.st.Text.Render(l), width))
+		}
+	}
+	return out
+}
+
+// homeStatusLines renders the home overview: idle/active/success/failure state,
+// concurrent operations for an active run, recent-run attention, and live
+// follow-up queue state. It derives everything from observed in-memory state.
+func (m *Model) homeStatusLines(width int, compact bool) []string {
+	if width < 16 {
+		width = 16
+	}
+	maxOps := 2
+	if compact || width < 76 || m.h <= 20 {
+		maxOps = 1
+	}
+	var out []string
+	if m.running && m.activeRun != nil {
+		run := m.activeRun
+		id := redact.SanitizeLine(run.ID)
+		phase := redact.SanitizeLine(m.runPhase(run))
+		prefix := "● Active run "
+		var line string
+		if compact {
+			// Compact home keeps the full run ID visible and relies on the
+			// operations line for phase/status detail.
+			tail := " · /run returns · ctrl+c cancels"
+			id = clipPlain(id, max(4, width-strWidth(prefix)-strWidth(tail)))
+			line = clipPlain(prefix+id+tail, width)
+		} else {
+			tail := " · /run returns · ctrl+c cancels"
+			phaseSep := " · "
+			if width >= 100 {
+				tail = " — /run returns · ctrl+c cancels"
+				phaseSep = " — phase "
+			}
+			maxID := width - strWidth(prefix) - strWidth(tail) - strWidth(phaseSep) - 5
+			if maxID < 8 {
+				maxID = 8
+			}
+			id = clipPlain(id, maxID)
+			phaseBudget := width - strWidth(prefix) - strWidth(id) - strWidth(tail) - strWidth(phaseSep)
+			if phaseBudget < 4 {
+				phaseBudget = 4
+			}
+			phase = clipPlain(phase, phaseBudget)
+			line = clipPlain(prefix+id+phaseSep+phase+tail, width)
+		}
+		out = append(out, clipANSI(m.st.Accent.Render(line), width))
+		out = append(out, m.operationsSummaryLines(run, "operations", width, maxOps)...)
+	} else {
+		var latest *state.Run
+		if len(m.runs) > 0 && m.runs[0] != nil {
+			latest = m.runs[0]
+		} else if m.run != nil {
+			latest = m.run
+		}
+		var line string
+		switch {
+		case latest == nil:
+			line = "○ Idle — no active run or saved history · submit a task to begin"
+		default:
+			id := redact.SanitizeLine(latest.ID)
+			switch latest.Status {
+			case state.StatusCompleted:
+				line = fmt.Sprintf("✓ Last run %s completed — /runs to review", id)
+			case state.StatusFailed:
+				line = fmt.Sprintf("✕ Attention · last run %s failed — /runs to inspect", id)
+			case state.StatusIncomplete:
+				line = fmt.Sprintf("✕ Attention · last run %s incomplete — /runs to inspect", id)
+			case state.StatusCancelled, state.StatusInterrupted:
+				line = fmt.Sprintf("◆ Last run %s %s — /runs to inspect", id, redact.SanitizeLine(string(latest.Status)))
+			case state.StatusRunning:
+				line = fmt.Sprintf("○ Last run %s marked running (not attached) — /runs to inspect", id)
+			case state.StatusReady, state.StatusApproved:
+				line = fmt.Sprintf("○ Last run %s %s — /runs to review", id, redact.SanitizeLine(string(latest.Status)))
+			default:
+				line = fmt.Sprintf("○ Last run %s saved — /runs to inspect", id)
+			}
+		}
+		style := m.st.Muted
+		switch {
+		case strings.HasPrefix(line, "✕"):
+			style = m.st.Warning
+		case strings.HasPrefix(line, "✓"):
+			style = m.st.Accent
+		}
+		for _, l := range wrapPlain(line, width) {
+			out = append(out, clipANSI(style.Render(l), width))
+		}
+		if latest != nil && len(m.runs) > 1 {
+			var done, failed, other int
+			for _, r := range m.runs {
+				if r == nil {
+					continue
+				}
+				switch r.Status {
+				case state.StatusCompleted:
+					done++
+				case state.StatusFailed, state.StatusIncomplete:
+					failed++
+				default:
+					other++
+				}
+			}
+			hist := fmt.Sprintf("History: %d saved · ✓ %d completed · ✕ %d failed", len(m.runs), done, failed)
+			if other > 0 {
+				hist += fmt.Sprintf(" · ◆ %d other", other)
+			}
+			hist += " · /runs"
+			for _, l := range wrapPlain(hist, width) {
+				out = append(out, clipANSI(m.st.Muted.Render(l), width))
+			}
+		}
+	}
+	if m.qState != nil && m.queueHasLiveWork(m.qState) {
+		if summary := m.queueStatusSummaryText(m.qState); strings.TrimSpace(summary) != "" {
+			lines := wrapPlain("Follow-ups: "+summary, width)
+			if len(lines) > maxOps {
+				lines = lines[:maxOps]
+				lines[len(lines)-1] = clipPlain(lines[len(lines)-1]+"…", width)
+			}
+			for _, l := range lines {
+				out = append(out, clipANSI(m.st.Accent.Render(l), width))
+			}
+		}
+	}
+	return out
+}
+
 // dashboardNow reports the observed current action from agents/events without
 // inventing progress.
 func (m *Model) dashboardNow(run *state.Run) string {

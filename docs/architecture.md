@@ -21,9 +21,9 @@ approval, and reports only observed evidence from OpenCode and Git.
 | `internal/proc` | Arg-array subprocess runner with process-group cancellation, line splitting, bounded output |
 | `internal/git` | Git observation snapshots, changed-file detection, commits since base, working diff, selective auto-commit |
 | `internal/storage` | Path resolution, atomic restrictive file writes, run journal load/save/list, retention pruning, transcript storage |
-| `internal/settings` | Validated global settings, project overrides, trust list, favorites, key bindings, atomic saves |
+| `internal/settings` | Validated global settings, project overrides, trust list, favorites, key bindings, atomic saves; authoritative `FieldSpec` metadata (choices, ranges, formats, defaults) shared by validation, TUI, and CLI |
 | `internal/redact` | Control-sequence sanitization, ANSI stripping/width helpers, secret redaction, bounded truncation |
-| `internal/tui` | Bubble Tea model, onboarding, home, planning lifecycle, brief, context, preview, approval/routing evidence, run dashboard, filter chooser, durable queue/consent, keep-awake, settings, runs, summary, steer, sessions, and logs views, composer, theme, mouse/click zones, and activity rendering |
+| `internal/tui` | Bubble Tea model, onboarding, home activity overview, planning lifecycle, brief, context, preview, approval/routing evidence, run dashboard with grouped operations, filter chooser, durable queue/consent, keep-awake, discoverable settings/option chooser, runs, summary, steer, sessions, and logs views, composer, theme, mouse/click zones, and activity rendering |
 
 ## Lifecycle
 
@@ -200,13 +200,17 @@ Automated tests keep the contract honest without paid provider calls:
   `internal/tui/steering_test.go`.
 - **Terminal UX** — `internal/tui/interface_test.go`, `verification_ui_test.go`,
   `steering_test.go`, `overview_test.go`, `theme_test.go`,
-  `dashboard_test.go`, `planning_lifecycle_test.go`, `routingui_test.go`,
-  `queue_test.go`, `cmd/prompthelm/pty_test.go`, and
+  `dashboard_test.go`, `dashboard_activity_test.go`,
+  `settings_discoverability_test.go`, `planning_lifecycle_test.go`,
+  `routingui_test.go`, `queue_test.go`, `cmd/prompthelm/pty_test.go`, and
   `cmd/prompthelm/pty_provider_test.go` cover 64x20, 80x24, 120x40, and 250x32
   layouts, frame bounds, live resize/restore, stale hit-area rejection,
   pinned-summary resize, Unicode/wide content, color and mono frames, rapid
-  count changes, dashboard Now/Next/blockers and nested tree counts,
-  keyboard/mouse filter chooser selection/reset, silent planning wait and
+  count changes, dashboard Now/Next/blockers and nested tree counts, grouped
+  concurrent operations, home idle/active/last-run/history/queue states,
+  settings choices/ranges/formats/current-default/repository guidance and
+  dynamic picker loading/empty/failure states, keyboard/mouse filter chooser
+  selection/reset, silent planning wait and
   duplicate/late lifecycle events, auto/manual/stale/missing/ask routing
   consent evidence, queue consent/sequential execution/failure/restart/cancel/
   stop-after-current/mouse/keep-awake paths, fake-provider PTY flows, safe Git,

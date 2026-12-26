@@ -303,7 +303,9 @@ func (m *Model) viewHome() string {
 		title += m.st.Accent.Render(" · Offline guided demo")
 	}
 	body := []string{title}
-	if !compact {
+	statusLines := m.homeStatusLines(max(10, m.w-1), compact)
+	body = append(body, statusLines...)
+	if !compact && !(m.running && m.activeRun != nil) {
 		body = append(body, "")
 	}
 
@@ -378,16 +380,13 @@ func (m *Model) viewHome() string {
 			body = append(body, m.st.Muted.Render("Conversation ")+m.st.Text.Render(fmt.Sprintf("%d turn(s) · submit a task to plan again", len(m.transcript))))
 		}
 	}
-	if m.running && m.activeRun != nil {
-		body = append(body, m.st.Accent.Render("Active run "+redact.SanitizeLine(m.activeRun.ID)+" — /run returns · ctrl+c cancels"))
-	}
 	if (m.opt.Demo || m.isDemoPlanner()) && !compact {
 		body = append(body, m.st.Accent.Render("Offline guided demo — synthetic planner + executor, no network or CLI needed."))
 	}
 	if m.svc.ProjectOK && !m.svc.Trusted {
 		body = append(body, m.st.Warning.Render("▲ Repository settings present but untrusted — /trust to review (.prompthelm/config.json)"))
 	}
-	if !compact {
+	if !compact && len(statusLines) <= 1 {
 		body = append(body, "")
 	}
 

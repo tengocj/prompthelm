@@ -14,6 +14,9 @@ runtime capabilities (or asks for fresh discovery/choice); a manual choice is
 preserved exactly. Planning shows a live observed lifecycle while waiting, and
 an optional durable FIFO follow-up queue can run a consented hands-free batch
 sequentially without launching extra work after failures, pauses, or restarts.
+The Home screen summarizes idle/active/last-run state, live operations, and
+follow-up queue status; settings expose finite choices, ranges, and formats
+before submission with current and default values clearly distinguished.
 
 It is a single Go binary with a restrained terminal interface that stays
 legible at 80x24 and uses split panes on wider terminals. It has no server and
@@ -687,8 +690,8 @@ prompthelm settings set hands_free true --project --dir .
 
 `auto_commit` remains supported in config files and the CLI for compatibility
 and stays synchronized with `git_policy` (`off` means false; `end`/`step` mean
-true). The TUI settings screen shows the canonical `git_policy` cycle (`off`,
-`end`, `step`) instead of repeating the legacy boolean.
+true). The TUI settings screen shows the canonical `git_policy` options (`off`,
+`end`, `step`) in an option chooser instead of repeating the legacy boolean.
 
 ## Live run and agent inspector
 
@@ -800,9 +803,17 @@ What you can inspect:
 - **Dashboard summary:** the run header packs the run ID/status/phase/elapsed
   and agent counts into bounded rows, then shows plain-language `Now:`, `Next:`,
   and `blockers:` derived only from active/waiting/failed agents, open approval
-  waits, planned pending steps, and observed errors. Long Unicode IDs/workspaces
-  and wide rune paths are clipped by display width so labels stay visible at
-  64x20; all inspected sizes match color and mono themes.
+  waits, planned pending steps, and observed errors. On terminals taller than 20
+  rows it also groups concurrent operations (`● N running`, `✕ N failed`,
+  `◐ N waiting`, `✓ done`) with glyphs plus words so status never relies on
+  color alone; at 64x20 the header counts and agent tree still distinguish
+  concurrent work. Long Unicode IDs/workspaces and wide rune paths are clipped
+  by display width so labels stay visible at 64x20; all inspected sizes match
+  color and mono themes.
+- **Home activity overview:** Home reports idle, active run, last completed or
+  failed run (with attention cues), multi-run history, and live follow-up queue
+  state. For an active run it mirrors the grouped operations overview and
+  switches the primary action from `Plan` to `Live run`.
 - **Monitor tabs:** `1`-`5` (or clicking the tab strip) switch between
   Activity/Logs, Details, Tests, Changes, and Commits. `[` / `]` select a plan
   step. On non-activity tabs, `↑` / `↓`, `pgup` / `pgdown` / `space`, `home` /
@@ -989,8 +1000,9 @@ or still holds the untouched demo prefill; otherwise it types into the composer.
 | Screen | Keys |
 |---|---|
 | Command palette | Type to filter · `↑↓` or `ctrl+p` / `ctrl+n`, `home` / `end`, `pgup` / `pgdown` move · `enter` run · `ctrl+u` clear filter · `esc` close |
-| Settings | `↑↓` / `j` / `k`, `home` / `end`, `pgup` / `pgdown` move · `enter` or `space` edit/toggle · `p` toggle Global/Repository scope · `u` clear a repository override (Repository scope) · `t` trust repository · `esc` or `q` back |
-| Setting editor | `enter` save · `esc` cancel |
+| Settings | `↑↓` / `j` / `k`, `home` / `end`, `pgup` / `pgdown` move · `enter` or `space` open the option chooser on choice/boolean rows or edit text/numeric values · `p` toggle Global/Repository scope · `u` clear a repository override (Repository scope) · `t` trust repository · `esc` or `q` back |
+| Setting option chooser | `↑↓` / `j` / `k` / `h` / `l`, `1`-`9`, `home` / `end`, `pgup` / `pgdown` move · `enter` apply · `esc` cancel without changing · click a row or wheel scroll; current and default values are labelled |
+| Setting editor | `enter` save · `esc` cancel · validation errors stay visible with recovery guidance |
 | Trust repository | `y` / `Y` / `enter` trust · `n` / `N` / `u` untrust · `esc` cancel |
 
 ## Slash commands
@@ -1013,7 +1025,7 @@ Type these at the Home composer (or find them in the `ctrl+k` palette).
 | `/agents` | Pick the executor agent, or open agent drill-down from a run |
 | `/runs` | Browse saved runs and resume safely (`/resume` alias opens this list) |
 | `/diff` | Show the observed Git working-tree diff |
-| `/settings` | Edit settings (global or repository scope) |
+| `/settings` | Edit settings with visible choices, ranges, formats, and current/default markers (global or repository scope) |
 | `/hands-free` | Toggle hands-free setup mode for this session (shows global/repository/session scope) |
 | `/summary` | Open the persisted end-of-run summary, evidence, and action menu |
 | `/sessions` | Discover workspace-verified OpenCode sessions and attach session usage evidence |
@@ -1037,6 +1049,9 @@ Open `/settings` in the TUI, or use the CLI:
 prompthelm settings path
 prompthelm settings list
 prompthelm settings list --json
+prompthelm settings options
+prompthelm settings options permissions
+prompthelm settings options retention_max_runs --json
 prompthelm settings get permissions
 prompthelm settings set permissions auto
 prompthelm settings set executor_model "provider-b/team/model-b#high"
@@ -1051,6 +1066,22 @@ prompthelm settings get executor_agent --project --dir .
 prompthelm settings get git_policy --project --dir .
 prompthelm settings untrust --dir .
 ```
+
+Finite-choice settings show their available values before submission. In the
+TUI, `enter`/`space` on a choice or boolean row opens a chooser that labels the
+current value and the shipped default (and, in Repository scope, whether the
+row inherits the global value or is an override); text, numeric, model, and
+agent rows show format/range guidance, and validation errors stay visible with
+recovery instructions. Rows are marked `default`/`custom` in Global scope and
+`inherit`/`override` in Repository scope. Model and agent pickers label the
+current and default values and cover loading, empty, refresh-failure, and
+discovery-failure states.
+
+`prompthelm settings options [KEY] [--json]` prints the authoritative choices,
+ranges, formats, defaults, and guidance shared with validation and the TUI.
+`settings set` errors include the expected values and point to
+`prompthelm settings options KEY`; the existing `settings list --json` output
+shape is unchanged.
 
 Global settings are stored in `~/.config/prompthelm/config.json` (or
 `$PROMPTHELM_CONFIG_DIR/config.json`). Configuration flags and environment:
@@ -1106,7 +1137,7 @@ you trust the repository**:
 - The TUI `/settings` screen shows canonical rows and hides legacy/reserved
   compatibility fields (`auto_commit`, `concurrency`, `log_level`, `compact`,
   `telemetry`), which remain available through config files and
-  `prompthelm settings`.
+  `prompthelm settings` (including `prompthelm settings options`).
 - Untrusted repository settings are never applied; `prompthelm settings trust`
   also re-reads and validates the file before recording trust. `untrust` removes
   trust, and deleting `.prompthelm/config.json` removes the overrides.
@@ -1164,8 +1195,10 @@ you trust the repository**:
     in `/settings` or with `prompthelm settings set permissions auto`, then
     re-approve. Re-approval is required because settings changed.
   - Invalid settings: `prompthelm doctor` exits non-zero and prints the
-    validation error; fix the value with `prompthelm settings set ...` or edit
-    the file reported by `prompthelm settings path`.
+    validation error; run `prompthelm settings options KEY` to see accepted
+    choices, ranges, formats, and defaults, then fix the value with
+    `prompthelm settings set ...` or edit the file reported by
+    `prompthelm settings path`.
   - Errors in the TUI stay visible until the next status/action or until
     dismissed with `esc` when the composer is empty.
   - Copy to clipboard failed: install `pbcopy` (macOS), `wl-copy`, `xclip`, or
@@ -1196,6 +1229,7 @@ prompthelm doctor [--json] [--dir DIR]
 prompthelm demo [--interactive] [--dir DIR]
 prompthelm settings path
 prompthelm settings list [--json] [--dir DIR]
+prompthelm settings options [KEY] [--json]
 prompthelm settings get KEY [--project] [--dir DIR]
 prompthelm settings set KEY VALUE [--project] [--dir DIR]
 prompthelm settings trust|untrust [--dir DIR]

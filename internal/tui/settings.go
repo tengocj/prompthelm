@@ -7,6 +7,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/prompthelm/prompthelm/internal/redact"
 	"github.com/prompthelm/prompthelm/internal/settings"
 )
 
@@ -15,11 +16,11 @@ import (
 // the CLI and config files for compatibility without cluttering this list.
 func globalSettingDefs() []settingDef {
 	return []settingDef{
-		{Key: "planner", Label: "Planner", Kind: "cycle", Cycle: []string{"codex", "claude", "demo", ""}, Hint: "Planning adapter (empty auto-selects demo). Only one planner is required."},
+		{Key: "planner", Label: "Planner", Kind: "cycle", Cycle: settings.PlannerChoices(), Hint: "Planning adapter (empty auto-selects demo). Only one planner is required."},
 		{Key: "planner_model", Label: "Planner model", Kind: "text", Hint: "Optional model passed to the planner CLI; empty uses its default."},
 		{Key: "executor_model", Label: "Destination model", Kind: "model", Hint: "OpenCode provider/model (IDs with multiple slashes are kept verbatim; #variant supported)."},
 		{Key: "executor_agent", Label: "Executor agent", Kind: "agent", Hint: "auto routes from discovered OpenCode capabilities; pick an agent to override; empty uses its default primary."},
-		{Key: "permissions", Label: "Permissions", Kind: "cycle", Cycle: []string{settings.PermissionsStandard, settings.PermissionsAuto}, Hint: "standard omits --auto (non-interactive runs auto-reject asks); auto passes --auto."},
+		{Key: "permissions", Label: "Permissions", Kind: "cycle", Cycle: settings.PermissionsChoices(), Hint: "standard omits --auto (non-interactive runs auto-reject asks); auto passes --auto."},
 		{Key: "git_policy", Label: "Git commit policy", Kind: "cycle", Cycle: settings.GitPolicies(), Hint: "off keeps changes uncommitted; end commits changed paths after a completed run; step commits at observed step boundaries."},
 		{Key: "workspace", Label: "Default workspace", Kind: "text", Hint: "Directory used as default working directory; empty uses the launch cwd."},
 		{Key: "hands_free", Label: "Setup mode (hands-free)", Kind: "bool", Hint: "Opt-in: auto-plan, auto-resolve questions with assumptions, auto-approve, and execute. Toggle per session with /hands-free or h on approval."},
@@ -36,10 +37,10 @@ func globalSettingDefs() []settingDef {
 
 func repoSettingDefs() []settingDef {
 	return []settingDef{
-		{Key: "planner", Label: "Planner", Kind: "cycle", Cycle: []string{"codex", "claude", "demo"}, Hint: "Repository override for the planning adapter."},
+		{Key: "planner", Label: "Planner", Kind: "cycle", Cycle: settings.PlannerChoices(), Hint: "Repository override for the planning adapter."},
 		{Key: "executor_model", Label: "Destination model", Kind: "model", Hint: "Repository override for the OpenCode model."},
 		{Key: "executor_agent", Label: "Executor agent", Kind: "agent", Hint: "Repository override for the OpenCode agent."},
-		{Key: "permissions", Label: "Permissions", Kind: "cycle", Cycle: []string{settings.PermissionsStandard, settings.PermissionsAuto}, Hint: "Repository override for permissions."},
+		{Key: "permissions", Label: "Permissions", Kind: "cycle", Cycle: settings.PermissionsChoices(), Hint: "Repository override for permissions."},
 		{Key: "git_policy", Label: "Git commit policy", Kind: "cycle", Cycle: settings.GitPolicies(), Hint: "Repository override for the commit policy (off, end, or step)."},
 		{Key: "hands_free", Label: "Setup mode (hands-free)", Kind: "bool", Hint: "Repository override for hands-free setup mode."},
 	}
@@ -50,6 +51,334 @@ func (m *Model) settingDefs() []settingDef {
 		return repoSettingDefs()
 	}
 	return globalSettingDefs()
+}
+
+// settingChoice is one selectable value in the settings choice chooser.
+type settingChoice struct {
+	Value  string
+	Label  string
+	Detail string
+}
+
+// displaySettingValue renders a parseable setting value for people without
+// changing the persisted representation.
+func displaySettingValue(key, raw string) string {
+	switch key {
+	case "planner":
+		if raw == "" {
+			return "(auto → demo)"
+		}
+	case "planner_model":
+		if raw == "" {
+			return "(auto)"
+		}
+	case "executor_model":
+		if raw == "" {
+			return "(none)"
+		}
+	case "executor_agent":
+		if raw == settings.AgentAuto {
+			return "auto (capability routing)"
+		}
+		if raw == "" {
+			return "(default primary)"
+		}
+	case "workspace":
+		if raw == "" {
+			return "(launch cwd)"
+		}
+	case "favorites":
+		if raw == "" {
+			return "(none)"
+		}
+	case "auto_commit", "hands_free", "compact", "transcripts", "telemetry":
+		b, err := strconv.ParseBool(raw)
+		if err == nil {
+			return onOff(b)
+		}
+	case "concurrency":
+		if raw == "0" {
+			return "0 (OpenCode default)"
+		}
+	}
+	return raw
+}
+
+func settingDefByKey(defs []settingDef, key string) (settingDef, bool) {
+	for _, d := range defs {
+		if d.Key == key {
+			return d, true
+		}
+	}
+	return settingDef{}, false
+}
+
+func settingDefaultDisplay(key string) string {
+	spec, ok := settings.FieldSpecFor(key)
+	if !ok {
+		return ""
+	}
+	return displaySettingValue(key, spec.DefaultValue)
+}
+
+func settingChoiceText(key, value string) (label, detail string) {
+	switch key {
+	case "planner":
+		switch value {
+		case settings.PlannerCodex:
+			return "codex", "OpenAI via Codex (read-only sandbox)"
+		case settings.PlannerClaude:
+			return "claude", "Anthropic via Claude (read-only plan mode)"
+		case settings.PlannerDemo:
+			return "demo", "Built-in deterministic offline planner"
+		default:
+			return "(auto → demo)", "No planner pin; resolves to the offline demo planner"
+		}
+	case "permissions":
+		if value == settings.PermissionsAuto {
+			return value, "Pass --auto; non-interactive permission asks are approved"
+		}
+		return value, "Omit --auto; non-interactive permission asks are auto-rejected"
+	case "git_policy":
+		switch value {
+		case settings.GitPolicyEnd:
+			return value, "Commit changed paths once after a completed run"
+		case settings.GitPolicyStep:
+			return value, "Commit at observed step boundaries plus trailing changes"
+		default:
+			return value, "Observe only; keep changes uncommitted"
+		}
+	case "theme":
+		switch value {
+		case "contrast":
+			return value, "High-contrast palette"
+		case "mono":
+			return value, "No color; text labels remain"
+		default:
+			return value, "Default adaptive palette"
+		}
+	case "log_level":
+		return value, "Reserved compatibility field; local output is not filtered yet"
+	case "hands_free", "auto_commit", "compact", "transcripts", "telemetry":
+		if value == "true" {
+			return "on (true)", "Enabled"
+		}
+		return "off (false)", "Disabled"
+	case "executor_agent":
+		if value == settings.AgentAuto {
+			return "auto (capability routing)", "Choose from freshly discovered OpenCode capabilities"
+		}
+		return "(default primary)", "Manual: pass no --agent override"
+	}
+	return value, ""
+}
+
+// settingChoicesFor returns the finite selectable values for a row. Bool rows
+// expose both true and false explicitly instead of toggling invisibly.
+func settingChoicesFor(def settingDef) []settingChoice {
+	values := def.Cycle
+	if def.Kind == "bool" {
+		if spec, ok := settings.FieldSpecFor(def.Key); ok && len(spec.Choices) > 0 {
+			values = spec.Choices
+		} else {
+			values = []string{"false", "true"}
+		}
+	}
+	out := make([]settingChoice, 0, len(values))
+	for _, v := range values {
+		label, detail := settingChoiceText(def.Key, v)
+		out = append(out, settingChoice{Value: v, Label: label, Detail: detail})
+	}
+	return out
+}
+
+func (m *Model) openSettingChoice(def settingDef) {
+	m.setChoiceKey = def.Key
+	m.setChoiceOpts = settingChoicesFor(def)
+	m.setChoiceOpen = true
+	m.setChoiceOffset = 0
+	m.errMsg = ""
+	cur := m.currentRawValue(def.Key)
+	m.setChoiceIdx = 0
+	for i, c := range m.setChoiceOpts {
+		if c.Value == cur {
+			m.setChoiceIdx = i
+			break
+		}
+	}
+}
+
+func (m *Model) closeSettingChoice() {
+	m.setChoiceOpen = false
+	m.setChoiceKey = ""
+	m.setChoiceOpts = nil
+	m.setChoiceIdx = 0
+	m.setChoiceOffset = 0
+	m.settingsZones = nil
+}
+
+func (m *Model) updateSettingChoice(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+	opts := m.setChoiceOpts
+	if len(opts) == 0 {
+		m.closeSettingChoice()
+		return m, nil
+	}
+	if m.setChoiceIdx < 0 {
+		m.setChoiceIdx = 0
+	}
+	if m.setChoiceIdx >= len(opts) {
+		m.setChoiceIdx = len(opts) - 1
+	}
+	switch key {
+	case "esc", "q":
+		m.closeSettingChoice()
+		return m, nil
+	case "up", "k", "left", "h":
+		if m.setChoiceIdx > 0 {
+			m.setChoiceIdx--
+		}
+		return m, nil
+	case "down", "j", "right", "l":
+		if m.setChoiceIdx < len(opts)-1 {
+			m.setChoiceIdx++
+		}
+		return m, nil
+	case "home":
+		m.setChoiceIdx = 0
+		return m, nil
+	case "end":
+		m.setChoiceIdx = len(opts) - 1
+		return m, nil
+	case "pgup":
+		m.setChoiceIdx = max(0, m.setChoiceIdx-6)
+		return m, nil
+	case "pgdown":
+		m.setChoiceIdx = min(len(opts)-1, m.setChoiceIdx+6)
+		return m, nil
+	case "enter", " ":
+		return m.applySettingChoice(m.setChoiceIdx)
+	}
+	if len(key) == 1 && key[0] >= '1' && key[0] <= '9' {
+		idx := int(key[0] - '1')
+		if idx >= 0 && idx < len(opts) {
+			m.setChoiceIdx = idx
+		}
+	}
+	return m, nil
+}
+
+func (m *Model) applySettingChoice(idx int) (tea.Model, tea.Cmd) {
+	opts := m.setChoiceOpts
+	if idx < 0 || idx >= len(opts) {
+		return m, nil
+	}
+	key := m.setChoiceKey
+	defs := m.settingDefs()
+	def, ok := settingDefByKey(defs, key)
+	if !ok {
+		m.closeSettingChoice()
+		return m, nil
+	}
+	chosen := opts[idx]
+	if err := m.applySetting(key, chosen.Value); err != nil {
+		m.setChoiceIdx = idx
+		return m, m.setError(err.Error())
+	}
+	m.closeSettingChoice()
+	return m, m.setStatus("Saved " + def.Label + " = " + m.settingValue(key))
+}
+
+func (m *Model) applySettingZone(z clickZone) (tea.Model, tea.Cmd) {
+	if m.setChoiceOpen {
+		return m.applySettingChoice(z.Index)
+	}
+	if z.Index < 0 || z.Index >= len(m.settingDefs()) {
+		return m, nil
+	}
+	m.setIdx = z.Index
+	return m.activateSetting()
+}
+
+// settingHelpLines explains a row's accepted values or format, default, and
+// current selection. Finite values list every accepted option; free-form rows
+// show format guidance without implying an exhaustive list.
+func (m *Model) settingHelpLines(def settingDef, width int) []string {
+	width = max(16, width)
+	var plain []string
+	add := func(text string) {
+		plain = append(plain, wrapPlain(text, width)...)
+	}
+	add("  " + def.Hint)
+	spec, hasSpec := settings.FieldSpecFor(def.Key)
+	switch def.Kind {
+	case "cycle":
+		labels := make([]string, 0, len(def.Cycle))
+		for _, v := range def.Cycle {
+			l, _ := settingChoiceText(def.Key, v)
+			labels = append(labels, l)
+		}
+		add("  Choices: " + strings.Join(labels, " · "))
+	case "bool":
+		add("  Choices: off (false) · on (true)")
+	case "int":
+		if hasSpec && spec.HasRange {
+			add(fmt.Sprintf("  Range: %d..%d (integer) · Default: %s", spec.Min, spec.Max, settingDefaultDisplay(def.Key)))
+		} else {
+			add("  Format: integer")
+		}
+	case "model":
+		if hasSpec && spec.Format != "" {
+			add("  Format: " + spec.Format)
+		}
+		add("  Choices: discovered OpenCode models (press enter to browse; empty is unfiltered default)")
+	case "agent":
+		if hasSpec && spec.Format != "" {
+			add("  Format: " + spec.Format)
+		}
+		add("  Choices: auto · (default primary) · discovered OpenCode agents (press enter to browse)")
+	default:
+		if hasSpec && spec.Format != "" {
+			add("  Format: " + spec.Format)
+		}
+	}
+	if hasSpec && def.Kind != "int" {
+		add("  Default: " + settingDefaultDisplay(def.Key))
+	} else if hasSpec && def.Kind == "int" && !spec.HasRange {
+		add("  Default: " + settingDefaultDisplay(def.Key))
+	}
+	if def.Key == "key_palette" {
+		add("  Restriction: must differ from Help key (currently " + m.svc.Settings.Keys.Help + ")")
+	}
+	if def.Key == "key_help" {
+		add("  Restriction: must differ from Palette key (currently " + m.svc.Settings.Keys.Palette + ")")
+	}
+	if m.setScope == "repo" {
+		switch def.Key {
+		case "planner", "executor_model", "executor_agent", "permissions", "git_policy", "hands_free":
+			add("  Repository: choose a value to override; press u to clear the override and inherit global")
+		}
+	}
+	lines := make([]string, 0, len(plain))
+	for _, l := range plain {
+		lines = append(lines, clipANSI(m.st.Subtle.Render(clipPlain(l, width)), width))
+	}
+	return lines
+}
+
+func (m *Model) settingDefaultMarker(def settingDef) string {
+	raw := m.currentRawValue(def.Key)
+	spec, ok := settings.FieldSpecFor(def.Key)
+	if !ok {
+		return ""
+	}
+	if raw == spec.DefaultValue {
+		return " · default"
+	}
+	if m.setScope != "repo" {
+		return " · custom"
+	}
+	return ""
 }
 
 func (m *Model) globalSettingValue(key string) (raw string, display string) {
@@ -212,6 +541,9 @@ func (m *Model) settingValue(key string) string {
 }
 
 func (m *Model) updateSettings(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.setChoiceOpen {
+		return m.updateSettingChoice(msg)
+	}
 	defs := m.settingDefs()
 	switch msg.String() {
 	case "esc", "q":
@@ -221,6 +553,7 @@ func (m *Model) updateSettings(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.settingsReturn = ModeHome
 		m.mode = ret
+		m.closeSettingChoice()
 		if ret == ModeHome {
 			m.composer.Focus(true)
 		}
@@ -235,6 +568,7 @@ func (m *Model) updateSettings(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.setIdx = 0
+		m.closeSettingChoice()
 		m.errMsg = ""
 	case "t":
 		return m.openTrust(ModeSettings)
@@ -299,20 +633,9 @@ func (m *Model) activateSetting() (tea.Model, tea.Cmd) {
 		return m, m.setError("Repository settings need trust — press t to trust this repository first")
 	}
 	switch def.Kind {
-	case "cycle":
-		cur := m.currentRawValue(def.Key)
-		next := nextInCycle(def.Cycle, cur)
-		if err := m.applySetting(def.Key, next); err != nil {
-			return m, m.setError(err.Error())
-		}
-		return m, m.setStatus("Saved " + def.Label + " = " + m.settingValue(def.Key))
-	case "bool":
-		cur := m.currentRawValue(def.Key)
-		b, _ := strconv.ParseBool(cur)
-		if err := m.applySetting(def.Key, strconv.FormatBool(!b)); err != nil {
-			return m, m.setError(err.Error())
-		}
-		return m, m.setStatus("Saved " + def.Label + " = " + m.settingValue(def.Key))
+	case "cycle", "bool":
+		m.openSettingChoice(def)
+		return m, nil
 	case "model":
 		m.pickerReturn = ModeSettings
 		m.openModelPicker(ModeSettings)
@@ -449,9 +772,9 @@ func (m *Model) applyGlobalSetting(key, value string) error {
 		}
 		cand.HandsFree = b
 	case "concurrency":
-		n, err := strconv.Atoi(value)
+		n, err := settings.ParseSettingInt(key, value)
 		if err != nil {
-			return fmt.Errorf("concurrency must be an integer 0..16")
+			return err
 		}
 		cand.Concurrency = n
 	case "log_level":
@@ -481,21 +804,21 @@ func (m *Model) applyGlobalSetting(key, value string) error {
 	case "key_help":
 		cand.Keys.Help = value
 	case "retention_max_runs":
-		n, err := strconv.Atoi(value)
+		n, err := settings.ParseSettingInt(key, value)
 		if err != nil {
-			return fmt.Errorf("retention.max_runs must be an integer")
+			return err
 		}
 		cand.Retention.MaxRuns = n
 	case "retention_max_events":
-		n, err := strconv.Atoi(value)
+		n, err := settings.ParseSettingInt(key, value)
 		if err != nil {
-			return fmt.Errorf("retention.max_events must be an integer")
+			return err
 		}
 		cand.Retention.MaxEvents = n
 	case "retention_max_disk_mb":
-		n, err := strconv.Atoi(value)
+		n, err := settings.ParseSettingInt(key, value)
 		if err != nil {
-			return fmt.Errorf("retention.max_disk_mb must be an integer")
+			return err
 		}
 		cand.Retention.MaxDiskMB = n
 	case "favorites":
@@ -555,9 +878,9 @@ func (m *Model) applyRepoSetting(key, value string) error {
 		}
 		cand.HandsFree = &b
 	case "concurrency":
-		n, err := strconv.Atoi(value)
+		n, err := settings.ParseSettingInt(key, value)
 		if err != nil {
-			return fmt.Errorf("concurrency must be an integer 0..16")
+			return err
 		}
 		cand.Concurrency = &n
 	default:
@@ -700,15 +1023,19 @@ func (m *Model) updateSetEdit(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 func (m *Model) viewSetEdit() string {
 	label := m.setEditKey
+	var def settingDef
+	found := false
 	for _, d := range m.settingDefs() {
 		if d.Key == m.setEditKey {
 			label = d.Label
+			def = d
+			found = true
 		}
 	}
+	width := max(10, m.w)
 	body := []string{
 		m.st.Title.Render("Edit " + label),
 		m.st.Muted.Render("Setting: " + m.setEditKey + " · scope " + m.setScope + " · Enter saves, Esc cancels"),
-		"",
 	}
 	for i, l := range strings.Split(m.editor.View(m.st), "\n") {
 		prefix := m.st.Subtle.Render("│ ")
@@ -717,10 +1044,200 @@ func (m *Model) viewSetEdit() string {
 		}
 		body = append(body, prefix+l)
 	}
+	if m.errMsg != "" {
+		for _, l := range wrapPlain("✕ "+redact.SanitizeLine(m.errMsg), max(8, width-2)) {
+			body = append(body, clipANSI(m.st.Danger.Render(l), width))
+		}
+	}
+	if found {
+		body = append(body, clipANSI(m.st.Muted.Render(clipPlain("  Current saved: "+m.settingValue(def.Key)+" · Default: "+settingDefaultDisplay(def.Key), width)), width))
+		body = append(body, m.settingHelpLines(def, width)...)
+	}
 	return m.frame(body, "enter save · esc cancel")
 }
 
+// viewSettingChoice renders the finite option chooser for cycle/bool rows. It
+// marks both the current effective value and the shipped default with text
+// cues so they do not rely on color.
+func (m *Model) viewSettingChoice() string {
+	width := max(10, m.w)
+	defs := m.settingDefs()
+	def, ok := settingDefByKey(defs, m.setChoiceKey)
+	if !ok {
+		m.closeSettingChoice()
+		return m.viewSettings()
+	}
+	opts := m.setChoiceOpts
+	if len(opts) == 0 {
+		m.closeSettingChoice()
+		return m.viewSettings()
+	}
+	if m.setChoiceIdx < 0 {
+		m.setChoiceIdx = 0
+	}
+	if m.setChoiceIdx >= len(opts) {
+		m.setChoiceIdx = len(opts) - 1
+	}
+	curRaw := m.currentRawValue(def.Key)
+	spec, _ := settings.FieldSpecFor(def.Key)
+	body := []string{
+		m.st.Title.Render("Choose " + def.Label),
+		clipANSI(m.st.Muted.Render("Setting "+def.Key+" · scope "+m.setScope+" · ↑↓ or 1-9 move · enter apply · esc cancel"), width),
+	}
+	scopeNote := ""
+	if m.setScope == "repo" {
+		isOverride, disp := m.repoSettingValue(def.Key)
+		if isOverride {
+			scopeNote = "Current repository override: " + disp + " · global value: " + m.globalSettingValueDisplay(def.Key)
+		} else {
+			scopeNote = "Inheriting global value: " + disp + " · choosing a value creates a repository override"
+		}
+	} else {
+		scopeNote = "Current: " + m.settingValue(def.Key) + " · Default: " + settingDefaultDisplay(def.Key)
+	}
+	for _, l := range wrapPlain(scopeNote, width) {
+		body = append(body, clipANSI(m.st.Muted.Render(l), width))
+	}
+	if m.setScope == "repo" {
+		inherit := "Default (inherit): " + m.globalSettingValueDisplay(def.Key)
+		for _, l := range wrapPlain(inherit, width) {
+			body = append(body, clipANSI(m.st.Subtle.Render(l), width))
+		}
+	}
+	body = append(body, "")
+	// Reserve two rows for the selected option detail/hint at the bottom.
+	avail := m.bodyHeight() - len(body) - 3
+	if avail < 1 {
+		avail = 1
+	}
+	start := 0
+	if m.setChoiceIdx >= avail {
+		start = m.setChoiceIdx - avail + 1
+	}
+	if start > len(opts)-avail {
+		start = max(0, len(opts)-avail)
+	}
+	m.setChoiceOffset = start
+	m.settingsZones = nil
+	for i := start; i < len(opts) && i < start+avail; i++ {
+		opt := opts[i]
+		sel := "  "
+		if i == m.setChoiceIdx {
+			sel = "▸ "
+		}
+		suffix := ""
+		if opt.Value == curRaw {
+			suffix += " · current"
+		}
+		if opt.Value == spec.DefaultValue {
+			suffix += " · default"
+		}
+		plain := fmt.Sprintf("%s%d %s%s", sel, i+1, opt.Label, suffix)
+		rowY := 2 + len(body)
+		if i == m.setChoiceIdx {
+			body = append(body, clipANSI(m.st.Selected.Render(clipPlain(plain, width)), width))
+		} else if opt.Value == curRaw {
+			body = append(body, clipANSI(m.st.Accent.Render(clipPlain(plain, width)), width))
+		} else {
+			body = append(body, clipANSI(m.st.Text.Render(clipPlain(plain, width)), width))
+		}
+		m.settingsZones = append(m.settingsZones, clickZone{
+			Y0: rowY, Y1: rowY, X0: 0, X1: max(4, width-1),
+			Kind: "setting-choice", Index: i, ID: opt.Value,
+		})
+	}
+	if len(opts) > avail {
+		body = append(body, clipANSI(m.st.Subtle.Render(clipPlain(fmt.Sprintf("  showing %d-%d of %d options", start+1, min(len(opts), start+avail), len(opts)), width)), width))
+	}
+	body = append(body, "")
+	selected := opts[m.setChoiceIdx]
+	detail := selected.Detail
+	if detail == "" {
+		detail = spec.Hint
+	}
+	if detail == "" {
+		detail = def.Hint
+	}
+	wrapped := wrapPlain("▸ "+selected.Label+": "+detail, width)
+	if len(wrapped) > 2 {
+		wrapped = wrapped[:2]
+		wrapped[1] = clipPlain(wrapped[1]+"…", width)
+	}
+	for _, l := range wrapped {
+		body = append(body, clipANSI(m.st.Subtle.Render(l), width))
+	}
+	hints := "↑↓/1-9 move · enter apply · esc cancel · click a row"
+	return m.frame(body, hints)
+}
+
+func (m *Model) globalSettingValueDisplay(key string) string {
+	if m.setScope == "repo" {
+		p := m.setProject
+		switch key {
+		case "planner":
+			if p.Planner != nil {
+				return displaySettingValue(key, *p.Planner)
+			}
+		case "executor_model":
+			if p.ExecutorModel != nil {
+				return displaySettingValue(key, *p.ExecutorModel)
+			}
+		case "executor_agent":
+			if p.ExecutorAgent != nil {
+				return displaySettingValue(key, *p.ExecutorAgent)
+			}
+		case "permissions":
+			if p.Permissions != nil {
+				return displaySettingValue(key, *p.Permissions)
+			}
+		case "auto_commit":
+			if p.AutoCommit != nil {
+				return displaySettingValue(key, strconv.FormatBool(*p.AutoCommit))
+			}
+		case "git_policy":
+			if p.GitPolicy != nil {
+				return displaySettingValue(key, *p.GitPolicy)
+			}
+			if p.AutoCommit != nil {
+				if *p.AutoCommit {
+					return settings.GitPolicyEnd
+				}
+				return settings.GitPolicyOff
+			}
+		case "hands_free":
+			if p.HandsFree != nil {
+				return displaySettingValue(key, strconv.FormatBool(*p.HandsFree))
+			}
+		}
+	}
+	_, d := m.globalSettingValue(key)
+	return d
+}
+
+func (m *Model) settingRowValue(def settingDef) (value, marker string) {
+	display := m.settingValue(def.Key)
+	if m.setScope == "repo" {
+		isOverride, _ := m.repoSettingValue(def.Key)
+		if isOverride {
+			return display, " · override"
+		}
+		return display, ""
+	}
+	spec, ok := settings.FieldSpecFor(def.Key)
+	if ok {
+		raw := m.currentRawValue(def.Key)
+		if raw == spec.DefaultValue {
+			return display, " · default"
+		}
+		return display, " · custom"
+	}
+	return display, ""
+}
+
 func (m *Model) viewSettings() string {
+	if m.setChoiceOpen {
+		return m.viewSettingChoice()
+	}
 	defs := m.settingDefs()
 	scopeLabel := "Global"
 	if m.setScope == "repo" {
@@ -743,12 +1260,16 @@ func (m *Model) viewSettings() string {
 		body = append(body, m.st.Muted.Render("Saved atomically (0600) to "+clipPlain(settings.GlobalPath(m.opt.Paths.ConfigDir), max(10, m.w-32))))
 	}
 	body = append(body, "")
-	avail := m.bodyHeight() - len(body) - 2 // leave room for selected hint
-	if avail < 1 {
-		avail = 1
-	}
 	if m.setIdx >= len(defs) {
 		m.setIdx = len(defs) - 1
+	}
+	var helpLines []string
+	if m.setIdx >= 0 && m.setIdx < len(defs) {
+		helpLines = m.settingHelpLines(defs[m.setIdx], max(10, m.w))
+	}
+	avail := m.bodyHeight() - len(body) - len(helpLines) - 2
+	if avail < 1 {
+		avail = 1
 	}
 	start := 0
 	if m.setIdx >= avail {
@@ -757,25 +1278,26 @@ func (m *Model) viewSettings() string {
 	m.settingsZones = nil
 	for i := start; i < len(defs) && i < start+avail; i++ {
 		d := defs[i]
-		val := m.settingValue(d.Key)
+		val, marker := m.settingRowValue(d)
 		sel := "  "
 		if i == m.setIdx {
 			sel = "▸ "
 		}
 		labelW := 26
-		line := sel + fmt.Sprintf("%-*s %s", labelW, d.Label, val)
+		line := sel + fmt.Sprintf("%-*s %s%s", labelW, d.Label, val, marker)
 		rowY := 2 + len(body)
 		if i == m.setIdx {
 			body = append(body, clipANSI(m.st.Selected.Render(clipPlain(line, max(10, m.w))), m.w))
 		} else {
-			body = append(body, clipANSI(m.st.Muted.Render(sel+fmt.Sprintf("%-*s ", labelW, d.Label))+m.st.Text.Render(clipPlain(val, max(8, m.w-labelW-4))), m.w))
+			body = append(body, clipANSI(m.st.Muted.Render(sel+fmt.Sprintf("%-*s ", labelW, d.Label))+m.st.Text.Render(clipPlain(val+marker, max(8, m.w-labelW-4))), m.w))
 		}
 		m.settingsZones = append(m.settingsZones, clickZone{Y0: rowY, Y1: rowY, X0: 0, X1: max(4, m.w), Kind: "setting", Index: i, ID: d.Key})
 	}
-	body = append(body, "")
-	if m.setIdx >= 0 && m.setIdx < len(defs) {
-		body = append(body, clipANSI(m.st.Subtle.Render(clipPlain("  "+defs[m.setIdx].Hint, max(10, m.w))), m.w))
+	if len(defs) > avail {
+		body = append(body, clipANSI(m.st.Subtle.Render(clipPlain(fmt.Sprintf("  showing %d-%d of %d settings", start+1, min(len(defs), start+avail), len(defs)), max(10, m.w))), m.w))
 	}
-	hints := "↑↓ select · enter edit · p scope · u clear · t trust · esc back"
+	body = append(body, "")
+	body = append(body, helpLines...)
+	hints := "↑↓ select · enter choose/edit · p scope · u clear · t trust · esc back"
 	return m.frame(body, hints)
 }

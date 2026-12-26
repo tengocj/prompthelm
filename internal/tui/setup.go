@@ -421,6 +421,13 @@ func (m *Model) handleMouse(mm tea.MouseMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 	case ModeSettings:
+		if m.setChoiceOpen {
+			if z := hit(m.settingsZones); z != nil && z.Index >= 0 && z.Index < len(m.setChoiceOpts) {
+				clearClick()
+				return m.applySettingChoice(z.Index)
+			}
+			break
+		}
 		if z := hit(m.settingsZones); z != nil && z.Index >= 0 && z.Index < len(m.settingDefs()) {
 			tracked = true
 			double := isDouble("setting", z.Index)
@@ -498,6 +505,16 @@ func (m *Model) handleWheel(up bool) (tea.Model, tea.Cmd) {
 			m.agentPickIdx++
 		}
 	case ModeSettings:
+		if m.setChoiceOpen {
+			if up {
+				if m.setChoiceIdx > 0 {
+					m.setChoiceIdx--
+				}
+			} else if m.setChoiceIdx < len(m.setChoiceOpts)-1 {
+				m.setChoiceIdx++
+			}
+			return m, nil
+		}
 		defs := m.settingDefs()
 		if up {
 			if m.setIdx > 0 {

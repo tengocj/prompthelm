@@ -521,8 +521,12 @@ func TestSettingsEditTrustAndRepoResync(t *testing.T) {
 	}
 	beforeAuto := m.svc.Global.AutoCommit
 	sendAndPump(m, "enter")
-	if m.svc.Global.GitPolicy != settings.GitPolicyEnd || m.svc.Global.AutoCommit == beforeAuto || !m.svc.Settings.AutoCommit {
-		t.Fatalf("git_policy not cycled: policy=%q global_auto=%v effective=%v", m.svc.Global.GitPolicy, m.svc.Global.AutoCommit, m.svc.Settings.AutoCommit)
+	if !m.setChoiceOpen {
+		t.Fatalf("git_policy enter did not open the option chooser")
+	}
+	sendAndPump(m, "2", "enter")
+	if m.setChoiceOpen || m.svc.Global.GitPolicy != settings.GitPolicyEnd || m.svc.Global.AutoCommit == beforeAuto || !m.svc.Settings.AutoCommit {
+		t.Fatalf("git_policy not chosen: open=%v policy=%q global_auto=%v effective=%v", m.setChoiceOpen, m.svc.Global.GitPolicy, m.svc.Global.AutoCommit, m.svc.Settings.AutoCommit)
 	}
 	// Reload global from disk to confirm persistence.
 	loaded, err := settings.LoadGlobal(m.opt.Paths.ConfigDir)

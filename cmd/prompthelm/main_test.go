@@ -212,6 +212,115 @@ func TestSettingsCLIRoundTripAndProjectTrust(t *testing.T) {
 	}
 }
 
+func TestSettingsOptionsExposeAuthoritativeChoicesAndActionableErrors(t *testing.T) {
+	setupEnv(t)
+
+	// All options are discoverable in text form and agree with the shared
+	// FieldSpecs used by validation.
+	code, out, errOut := invoke("settings", "options")
+	if code != 0 || errOut != "" {
+		t.Fatalf("settings options code=%d out=%q err=%q", code, out, errOut)
+	}
+	for _, spec := range settings.FieldSpecs() {
+		if !strings.Contains(out, spec.Key+" — "+spec.Label) {
+			t.Errorf("settings options missing %q (%s)", spec.Key, spec.Label)
+		}
+	}
+	for _, want := range []string{
+		"planner — Planner [choice]",
+		`choices: codex | claude | demo | "" (auto → demo)`,
+		"permissions — Permissions [choice]",
+		"choices: standard | auto",
+		"default: standard",
+		"git_policy — Git commit policy [choice]",
+		"choices: off | end | step",
+		"executor_agent — Executor agent [choice]",
+		"discovered OpenCode agent names",
+		"retention_max_runs — Retention: max runs [int]",
+		"range: 1..10000 (integer)",
+		"format: provider/model",
+		"default: false (off)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("settings options missing %q:\n%s", want, out)
+		}
+	}
+
+	// JSON single-key output carries the exact authoritative choices/default.
+	code, out, errOut = invoke("settings", "options", "planner", "--json")
+	if code != 0 || errOut != "" {
+		t.Fatalf("settings options planner json code=%d err=%q out=%q", code, errOut, out)
+	}
+	var single settings.FieldSpec
+	if err := json.Unmarshal([]byte(out), &single); err != nil {
+		t.Fatalf("decode single option: %v\n%s", err, out)
+	}
+	if single.Key != "planner" || strings.Join(single.Choices, ",") != strings.Join(settings.PlannerChoices(), ",") || single.DefaultValue != "" {
+		t.Fatalf("planner JSON spec drifted: %+v", single)
+	}
+	code, out, errOut = invoke("settings", "options", "--json")
+	if code != 0 || errOut != "" {
+		t.Fatalf("settings options json code=%d err=%q out=%q", code, errOut, out)
+	}
+	var all []settings.FieldSpec
+	if err := json.Unmarshal([]byte(out), &all); err != nil {
+		t.Fatalf("decode all options: %v\n%s", err, out)
+	}
+	if len(all) != len(settings.FieldSpecs()) {
+		t.Fatalf("JSON options count=%d want %d", len(all), len(settings.FieldSpecs()))
+	}
+	for _, spec := range all {
+		got, ok := settings.FieldSpecFor(spec.Key)
+		if !ok || got.DefaultValue != spec.DefaultValue || strings.Join(got.Choices, "|") != strings.Join(spec.Choices, "|") || got.Min != spec.Min || got.Max != spec.Max {
+			t.Errorf("JSON spec %q drifted from FieldSpecFor: %+v vs %+v", spec.Key, spec, got)
+		}
+	}
+
+	// Unknown keys and invalid values report expected values plus a recovery
+	// command rather than only "invalid".
+	if code, _, errOut := invoke("settings", "options", "nope"); code != 1 || !strings.Contains(errOut, "unknown setting") || !strings.Contains(errOut, "settings options") {
+		t.Fatalf("unknown option key code=%d err=%q", code, errOut)
+	}
+	invalidCases := []struct {
+		key, value string
+		want       []string
+	}{
+		{"permissions", "yolo", []string{"permissions", "standard", "auto", "see: prompthelm settings options permissions"}},
+		{"git_policy", "sometimes", []string{"off", "end", "step", "see: prompthelm settings options git_policy"}},
+		{"retention_max_runs", "0", []string{"1..10000", "see: prompthelm settings options retention_max_runs"}},
+		{"retention_max_disk_mb", "1025", []string{"1..1024", "see: prompthelm settings options retention_max_disk_mb"}},
+		{"executor_model", "bad model", []string{"provider/model", "see: prompthelm settings options executor_model"}},
+		{"hands_free", "maybe", []string{"one of false (off), true (on)", "see: prompthelm settings options hands_free"}},
+	}
+	for _, tc := range invalidCases {
+		code, _, errOut := invoke("settings", "set", tc.key, tc.value)
+		if code != 1 {
+			t.Errorf("settings set %s %q code=%d err=%q", tc.key, tc.value, code, errOut)
+			continue
+		}
+		for _, want := range append([]string{"expected " + tc.key}, tc.want...) {
+			if !strings.Contains(errOut, want) {
+				t.Errorf("settings set %s %q error missing %q:\n%s", tc.key, tc.value, want, errOut)
+			}
+		}
+	}
+
+	// Existing list --json shape remains intact alongside options.
+	code, out, errOut = invoke("settings", "list", "--json")
+	if code != 0 || errOut != "" {
+		t.Fatalf("settings list json code=%d err=%q", code, errOut)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+		t.Fatalf("list json decode: %v\n%s", err, out)
+	}
+	for _, key := range []string{"settings", "global", "trusted", "project_present"} {
+		if _, ok := parsed[key]; !ok {
+			t.Errorf("settings list --json lost %q", key)
+		}
+	}
+}
+
 func TestRunsListShowCLI(t *testing.T) {
 	_, dataDir, ws := setupEnv(t)
 	store := storage.NewStore(dataDir)
