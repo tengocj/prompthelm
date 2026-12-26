@@ -2051,6 +2051,7 @@ func (m *Model) viewHelp() string {
 	body = append(body, "")
 	body = append(body, m.st.Heading.Render("Status symbols (always paired with text)"))
 	add("  ✓ done / ok / completed      ◆ active / running")
+	add("  ● running operation          ◐ waiting operation / job")
 	add("  ▲ waiting / incomplete       ✕ failed / missing / denied")
 	add("  ○ inactive / unknown         ★ favorite model")
 	body = append(body, "")

@@ -1283,8 +1283,8 @@ fallback without changing `PATH`:
   content is clipped; lists and scrollable views support `pgup` / `pgdown` /
   `home` / `end`.
 - **No color / accessibility:** run `prompthelm --no-color` or set
-  `prompthelm settings set theme mono`. Every status glyph (`✓ ◆ ▲ ✕ ○ ★`) is
-  paired with a text label.
+  `prompthelm settings set theme mono`. Every status glyph
+  (`✓ ◆ ● ◐ ▲ ✕ ○ ★`) is paired with a text label.
 - **Adaptive colors look wrong on a light/dark terminal:** set
   `PROMPTHELM_DARK_BACKGROUND=1` for a dark background or `0` for a light one,
   or use `theme mono`.
