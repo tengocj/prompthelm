@@ -178,7 +178,7 @@ func TestOverviewRepeatedEventsCollapseAndLogsView(t *testing.T) {
 func TestOverviewCollapsePersistsAndClickDoesNotCrossRows(t *testing.T) {
 	m, _ := newTestModel(t, false)
 	pump(m, m.Init())
-	frozen := time.Date(2026, 6, 1, 12, 0, 25, 0, time.UTC)
+	frozen := time.Date(2026, 6, 1, 12, 0, 25, 0, time.Local)
 	m.opt.Now = func() time.Time { return frozen }
 	r := newAgentsTestRun()
 	r.Status = state.StatusRunning

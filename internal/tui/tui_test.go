@@ -1188,7 +1188,9 @@ func TestPerRunDiffAndGitVerificationLabels(t *testing.T) {
 }
 
 func newAgentsTestRun() *state.Run {
-	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	// Build fixture timestamps in local time so rendered clock values are
+	// deterministic across machines while preserving the local-time display.
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.Local)
 	r := state.NewRun("run-agents", base)
 	r.RootAgentID = "executor:main"
 	r.Workspace = "/tmp/agent-farm-demo"
@@ -1221,7 +1223,7 @@ func newAgentsTestRun() *state.Run {
 
 func TestAgentsViewTreeCountsSectionsAndDetail(t *testing.T) {
 	m, _ := newTestModel(t, false)
-	frozen := time.Date(2026, 6, 1, 12, 0, 25, 0, time.UTC)
+	frozen := time.Date(2026, 6, 1, 12, 0, 25, 0, time.Local)
 	m.opt.Now = func() time.Time { return frozen }
 	r := newAgentsTestRun()
 	m.run = r

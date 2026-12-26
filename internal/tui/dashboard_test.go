@@ -51,7 +51,7 @@ func dashboardClick(t *testing.T, m *Model, x, y int) {
 
 func TestDashboardHeaderNowNextBlockersCountsAndTreeCounts(t *testing.T) {
 	m, _ := newTestModel(t, false)
-	m.opt.Now = func() time.Time { return time.Date(2026, 6, 1, 12, 0, 25, 0, time.UTC) }
+	m.opt.Now = func() time.Time { return time.Date(2026, 6, 1, 12, 0, 25, 0, time.Local) }
 	r := newAgentsTestRun()
 	m.run = r
 	m.mode = ModeRunning
@@ -67,7 +67,7 @@ func TestDashboardHeaderNowNextBlockersCountsAndTreeCounts(t *testing.T) {
 		view := plainView(m)
 		assertFrameBounds(t, m)
 		for _, want := range []string{
-			"Run run-agents", "phase completed", "elapsed 00:00:20", "updated 14:00:20",
+			"Run run-agents", "phase completed", "elapsed 00:00:20", "updated 12:00:20",
 			"workspace /tmp/agent-farm-demo", "model offline/demo",
 			"live 1 · waiting 1 · done 2 · failed 1", "approval waits 1 open",
 			"inactive 0", "total 5",
@@ -114,7 +114,7 @@ func TestDashboardHeaderNowNextBlockersCountsAndTreeCounts(t *testing.T) {
 
 func TestDashboardUnicodeWideRunesAndLongIDsAtSizes(t *testing.T) {
 	m, _ := newTestModel(t, false)
-	m.opt.Now = func() time.Time { return time.Date(2026, 6, 1, 12, 0, 25, 0, time.UTC) }
+	m.opt.Now = func() time.Time { return time.Date(2026, 6, 1, 12, 0, 25, 0, time.Local) }
 	r := newAgentsTestRun()
 	r.ID = "run-café-除法-🚀-" + strings.Repeat("x", 60)
 	r.Task = "Verify café 除法 🚀 output " + strings.Repeat("wide-", 20)
@@ -500,7 +500,7 @@ func TestDashboardDrillChooserMouseZonesAtInspectedGeometries(t *testing.T) {
 
 func TestDashboardRapidCountChangesAndColorFramesAtSizes(t *testing.T) {
 	m, _ := newTestModel(t, false)
-	m.opt.Now = func() time.Time { return time.Date(2026, 6, 1, 12, 0, 25, 0, time.UTC) }
+	m.opt.Now = func() time.Time { return time.Date(2026, 6, 1, 12, 0, 25, 0, time.Local) }
 	r := newAgentsTestRun()
 	m.run = r
 	m.mode = ModeRunning

@@ -275,7 +275,7 @@ func TestStepPolicyIngestCommitsAtBoundaryAndFinalizes(t *testing.T) {
 func TestAgentCollapseUsageEvidenceSessionsAndMouseZones(t *testing.T) {
 	m, _ := newTestModel(t, true)
 	pump(m, m.Init())
-	frozen := time.Date(2026, 6, 1, 12, 0, 25, 0, time.UTC)
+	frozen := time.Date(2026, 6, 1, 12, 0, 25, 0, time.Local)
 	m.opt.Now = func() time.Time { return frozen }
 	r := newAgentsTestRun()
 	r.Usage = event.Usage{InputTokens: event.Int64(100), OutputTokens: event.Int64(40), ReasoningTokens: event.Int64(10), CacheReadTokens: event.Int64(20), CacheWriteTokens: event.Int64(5), CostUSD: event.Float64(0.02), Source: "stream"}

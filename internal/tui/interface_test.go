@@ -339,7 +339,7 @@ func TestInterfaceRunScreensGeometryAndLabels(t *testing.T) {
 
 	// Header stays complete across sizes: run identity, phase, elapsed, last
 	// update, counts, approval state, workspace, and model.
-	checkAtSizes(t, "running", m, "Run run-agents", "phase completed", "elapsed 00:00:20", "updated 14:00:20",
+	checkAtSizes(t, "running", m, "Run run-agents", "phase completed", "elapsed 00:00:20", "updated 12:00:20",
 		"live 1 · waiting 1 · done 2 · failed 1 · approval waits 1 open",
 		"workspace /tmp/agent-farm-demo", "model offline/demo")
 

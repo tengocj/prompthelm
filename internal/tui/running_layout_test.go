@@ -11,7 +11,7 @@ import (
 func runningLayoutTestModel(t *testing.T, width, height int) *Model {
 	t.Helper()
 	m, _ := newTestModel(t, false)
-	m.opt.Now = func() time.Time { return time.Date(2026, 6, 1, 12, 0, 25, 0, time.UTC) }
+	m.opt.Now = func() time.Time { return time.Date(2026, 6, 1, 12, 0, 25, 0, time.Local) }
 	r := newAgentsTestRun()
 	m.run = r
 	m.mode = ModeRunning

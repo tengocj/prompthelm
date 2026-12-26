@@ -119,7 +119,7 @@ func TestErrorsPersistWrapAndDismissAtHome(t *testing.T) {
 
 func TestNarrowRunInspectorScrollsEvidenceAndShowsFocus(t *testing.T) {
 	m, _ := newTestModel(t, false)
-	frozen := time.Date(2026, 6, 1, 12, 0, 25, 0, time.UTC)
+	frozen := time.Date(2026, 6, 1, 12, 0, 25, 0, time.Local)
 	m.opt.Now = func() time.Time { return frozen }
 	r := newAgentsTestRun()
 	r.Status = state.StatusFailed
