@@ -11,6 +11,9 @@ func TestDefaultsValidateAndNormalize(t *testing.T) {
 	if err := s.Validate(); err != nil {
 		t.Fatalf("defaults invalid: %v", err)
 	}
+	if s.Planner != "" || s.PlannerModel != "" || s.ExecutorModel != "" {
+		t.Fatalf("defaults should not pre-select a planner or model: %+v", s)
+	}
 	s.Permissions = "yolo"
 	if err := s.Validate(); err == nil {
 		t.Fatal("expected invalid permissions")
@@ -45,7 +48,7 @@ func TestSaveLoadGlobalRestrictiveAndCorruptRecovery(t *testing.T) {
 	dir := t.TempDir()
 	s := Defaults()
 	s.Planner = PlannerDemo
-	s.ExecutorModel = "openrouter/anthropic/claude-sonnet#high"
+	s.ExecutorModel = "provider-b/team/model-b#high"
 	s.AutoCommit = true
 	if err := SaveGlobal(dir, s); err != nil {
 		t.Fatal(err)

@@ -63,8 +63,12 @@ after running the command/evidence and recording the result.
 
       git grep -nE '/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+/[A-Za-z0-9._-]|(^|[^A-Za-z0-9])sk-[A-Za-z0-9]{8,}|ghp_[A-Za-z0-9]{8,}|BEGIN [A-Z ]*PRIVATE KEY' -- ':!go.sum' ':!internal/redact' ':!docs/research' ':!docs/release-checklist.md' ':!scripts/release-check.sh' ':!.opencode/skills/release-checks' || true
 
-- [ ] `docs/research/cli-contracts.md` and test fixtures contain only synthetic
-      examples.
+- [ ] `docs/research/cli-contracts.md`, examples, and test fixtures contain only
+      synthetic placeholder model IDs and examples (no historical testing-model
+      names or provider-specific choices).
+- [ ] Accessible Git history is reviewed separately for personal author/remote
+      metadata, historical model IDs, and secret-shaped fixtures; history is
+      cleaned or exported cleanly before publishing if required.
 - [ ] Version in `internal/buildinfo` matches the intended release tag.
 - [ ] CHANGELOG updated.
 

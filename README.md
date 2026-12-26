@@ -152,13 +152,13 @@ Plan read-only, edit the brief, approve the exact prompt, then run OpenCode.
 
 Choose a planner — only one is required
   ✓ codex   OpenAI via Codex · read-only plan mode, uses your existing `codex login`
-    ✓ installed 0.177.3 · auth ok (Logged in using ChatGPT)
+    ✓ installed 1.2.3 · auth ok (Logged in using ChatGPT)
   ✓ claude  Anthropic via Claude · read-only plan mode, uses your existing Claude auth
-    ✓ installed 2.1.334 · auth ok (logged in (api_key))
+    ✓ installed 1.0.0 · auth ok (logged in (api_key))
 ▸ ✓ demo    Offline demo · built in, guided, no CLI, account, or network
     ✓ installed offline · auth ok (offline demo ready)
 
-Executor   OpenCode · ✓ installed v2.6.7
+Executor   OpenCode · ✓ installed v1.0.0
 Setup      model (choose with m) · agent auto · standard permissions
 Policy     off · setup mode off · scope global · workspace untrusted
 Your workspace: ~/projects/calculator
@@ -354,10 +354,10 @@ screen:
 - `ctrl+u` clears the filter; `esc` backs out.
 
 Model IDs with multiple slashes are preserved verbatim, and an optional
-`#variant` suffix is supported, for example:
+`#variant` suffix is supported. For example, with a synthetic placeholder ID:
 
 ```sh
-prompthelm settings set executor_model "openrouter/anthropic/claude-sonnet-4#high"
+prompthelm settings set executor_model "provider-b/team/model-b#high"
 prompthelm settings set executor_agent "build"
 ```
 
@@ -972,7 +972,7 @@ prompthelm settings list
 prompthelm settings list --json
 prompthelm settings get permissions
 prompthelm settings set permissions auto
-prompthelm settings set executor_model "openrouter/anthropic/claude-sonnet-4#high"
+prompthelm settings set executor_model "provider-b/team/model-b#high"
 prompthelm settings get executor_model
 prompthelm settings set git_policy step
 prompthelm settings get git_policy

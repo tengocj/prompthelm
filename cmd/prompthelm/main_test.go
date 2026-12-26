@@ -106,12 +106,12 @@ func TestSettingsCLIRoundTripAndProjectTrust(t *testing.T) {
 	if code != 0 || !strings.Contains(out, filepath.Join(cfgDir, "config.json")) {
 		t.Fatalf("settings path code=%d out=%q", code, out)
 	}
-	code, out, errOut := invoke("settings", "set", "executor_model", "openrouter/anthropic/claude-sonnet-4#high")
+	code, out, errOut := invoke("settings", "set", "executor_model", "provider-b/team/model-b#high")
 	if code != 0 || !strings.Contains(out, "saved executor_model") || errOut != "" {
 		t.Fatalf("set model code=%d out=%q err=%q", code, out, errOut)
 	}
 	code, out, _ = invoke("settings", "get", "executor_model")
-	if code != 0 || strings.TrimSpace(out) != "openrouter/anthropic/claude-sonnet-4#high" {
+	if code != 0 || strings.TrimSpace(out) != "provider-b/team/model-b#high" {
 		t.Fatalf("get model code=%d out=%q", code, out)
 	}
 	if code, _, _ := invoke("settings", "set", "auto_commit", "true"); code != 0 {
@@ -219,7 +219,7 @@ func TestRunsListShowCLI(t *testing.T) {
 	r := state.NewRun(storage.NewRunID(now), now)
 	r.Workspace = ws
 	r.Status = state.StatusCompleted
-	r.ExecutorModel = "openrouter/x/y"
+	r.ExecutorModel = "provider-a/x/y"
 	r.Brief = &brief.Brief{Title: "CLI run", Objective: "Do CLI things"}
 	r.Prompt = "prompt text"
 	r.GitPolicy = settings.GitPolicyStep
@@ -267,7 +267,7 @@ func writeFakeOpenCode(t *testing.T) string {
 	bin := filepath.Join(t.TempDir(), "opencode")
 	script := `#!/bin/sh
 if [ "$1" = "models" ]; then
-  printf 'openai/gpt-5\nopenrouter/anthropic/claude-sonnet-4#high\n'
+  printf 'provider-a/model-a\nprovider-b/team/model-b#high\n'
   exit 0
 fi
 if [ "$1" = "debug" ]; then
@@ -289,11 +289,11 @@ func TestModelsAgentsAndConnectWithFakeOpenCode(t *testing.T) {
 	bin := writeFakeOpenCode(t)
 	t.Setenv("PATH", filepath.Dir(bin))
 	code, out, errOut := invoke("models")
-	if code != 0 || !strings.Contains(out, "openrouter/anthropic/claude-sonnet-4#high") || errOut != "" {
+	if code != 0 || !strings.Contains(out, "provider-b/team/model-b#high") || errOut != "" {
 		t.Fatalf("models code=%d out=%q err=%q", code, out, errOut)
 	}
-	code, out, _ = invoke("models", "anthropic")
-	if code != 0 || strings.TrimSpace(out) != "openrouter/anthropic/claude-sonnet-4#high" {
+	code, out, _ = invoke("models", "provider-b")
+	if code != 0 || strings.TrimSpace(out) != "provider-b/team/model-b#high" {
 		t.Fatalf("models filter code=%d out=%q", code, out)
 	}
 	code, out, _ = invoke("models", "--json")

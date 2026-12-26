@@ -93,7 +93,7 @@ case "$1" in
       exit 0
     fi
     if [ "$scenario" = "brief" ]; then
-      printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess_fake_2","model":"claude-sonnet","tools":["Read","Glob","Grep"]}'
+      printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess_fake_2","model":"planner-model-synthetic","tools":["Read","Glob","Grep"]}'
       printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_2","name":"Read","input":{"file_path":"main.go"}}]},"session_id":"sess_fake_2"}'
       printf '%s\n' '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_2","content":"package main","is_error":false}]},"session_id":"sess_fake_2"}'
       printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_3","name":"Grep","input":{"pattern":"TODO"}}]},"session_id":"sess_fake_2"}'
@@ -102,7 +102,7 @@ case "$1" in
       printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"{\"kind\":\"brief\",\"brief\":{\"title\":\"Claude brief\",\"objective\":\"Implement the change.\",\"scope\":[\"internal/planner\"],\"constraints\":[\"Read-only\"],\"steps\":[\"Read files\",\"Write brief\"],\"acceptance_criteria\":[\"Tests pass\"],\"tests\":[\"go test ./internal/planner\"],\"commit_policy\":\"Do not commit. Leave changes in the working tree for review.\"}}","session_id":"sess_fake_2","num_turns":2,"total_cost_usd":0.0345,"usage":{"input_tokens":220,"output_tokens":45,"cache_read_input_tokens":15,"cache_creation_input_tokens":8}}'
       exit 0
     fi
-    printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess_fake_1","model":"claude-sonnet","tools":["Read","Glob","Grep"]}'
+    printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess_fake_1","model":"planner-model-synthetic","tools":["Read","Glob","Grep"]}'
     printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"main.go"}}]},"session_id":"sess_fake_1"}'
     printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"partial"}}}'
     printf '%s\n' '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"package main"}],"is_error":false}]},"session_id":"sess_fake_1"}'
@@ -365,7 +365,7 @@ func TestClaudePlanQuestionsThenBrief(t *testing.T) {
 	}
 	req.Revision = true
 	req.PreviousBrief = previous
-	req.Model = "claude-sonnet-4"
+	req.Model = "planner-model-b"
 	req.Transcript = append(req.Transcript,
 		Turn{Role: "planner", Text: "Which package should change?"},
 		Turn{Role: "user", Text: "internal/planner only."},
@@ -393,7 +393,7 @@ func TestClaudePlanQuestionsThenBrief(t *testing.T) {
 		t.Errorf("Usage = %+v", resp.Usage)
 	}
 
-	wantArgs = []string{"-p", "--output-format", "stream-json", "--verbose", "--restricted", "--permission-mode", "plan", "--tools", "Read,Glob,Grep", "--permission-prompts", "none", "--no-session-persistence", "--model", "claude-sonnet-4"}
+	wantArgs = []string{"-p", "--output-format", "stream-json", "--verbose", "--restricted", "--permission-mode", "plan", "--tools", "Read,Glob,Grep", "--permission-prompts", "none", "--no-session-persistence", "--model", "planner-model-b"}
 	gotArgs = readArgLines(t, argsFile)
 	if strings.Join(gotArgs, "\n") != strings.Join(wantArgs, "\n") {
 		t.Errorf("args =\n%q\nwant\n%q", gotArgs, wantArgs)
@@ -549,14 +549,14 @@ func TestClaudeArgsVariants(t *testing.T) {
 		{
 			name:     "model supported",
 			flags:    map[string]bool{"-p": true, "--permission-mode": true, "--tools": true, "--model": true},
-			model:    "sonnet",
-			wantArgs: []string{"-p", "--permission-mode", "plan", "--tools", "Read,Glob,Grep", "--model", "sonnet"},
+			model:    "planner-model-b",
+			wantArgs: []string{"-p", "--permission-mode", "plan", "--tools", "Read,Glob,Grep", "--model", "planner-model-b"},
 			wantMode: claudeOutputText,
 		},
 		{
 			name:    "model unsupported",
 			flags:   map[string]bool{"-p": true, "--permission-mode": true, "--tools": true},
-			model:   "sonnet",
+			model:   "planner-model-b",
 			wantErr: "--model",
 		},
 		{
@@ -676,7 +676,7 @@ func TestClaudeStreamNormalization(t *testing.T) {
 	stream := &claudeStream{req: req, mode: claudeOutputStreamJSON, toolNames: make(map[string]string)}
 
 	lines := []string{
-		`{"type":"system","subtype":"init","session_id":"sess_unit","model":"claude-sonnet"}`,
+		`{"type":"system","subtype":"init","session_id":"sess_unit","model":"planner-model-synthetic"}`,
 		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu1","name":"Glob","input":{"pattern":"*.go"}}]}}`,
 		`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"no files","is_error":true}]},"parent_tool_use_id":"tu_parent"}`,
 		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"fallback assistant text"}]}}`,

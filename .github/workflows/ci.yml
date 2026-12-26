@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
 
 permissions:
@@ -41,6 +41,6 @@ jobs:
         run: go test ./cmd/prompthelm -run TestPTY -count=1
       - name: offline demo smoke
         run: |
-          go build -o bin/prompthelm ./cmd/prompthelm
+          go build -trimpath -o bin/prompthelm ./cmd/prompthelm
           env PATH=/nonexistent ./bin/prompthelm demo | grep -q "offline demo"
           env PATH=/nonexistent ./bin/prompthelm doctor --json | grep -q '"settings_ok": true'

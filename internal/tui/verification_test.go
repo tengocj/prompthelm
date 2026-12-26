@@ -93,7 +93,7 @@ case "$1" in
     if [ -f "$VERIFY_PLANNER_COUNT" ]; then n=$(cat "$VERIFY_PLANNER_COUNT"); fi
     n=$((n+1))
     printf '%s' "$n" > "$VERIFY_PLANNER_COUNT"
-    printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess_verify_claude","model":"claude-sonnet-verify"}'
+    printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess_verify_claude","model":"planner-model-synthetic"}'
     if grep -q 'Make it smaller' "$VERIFY_PLANNER_PROMPT"; then
       reply='{"kind":"brief","brief":{"title":"Safe divide helper (Claude refined)","objective":"Add Divide with a zero guard and table tests (refined).","scope":["calc.go"],"steps":["Edit calc.go with a zero guard","Run table tests"],"acceptance_criteria":["go test ./... passes"],"tests":["go test ./..."],"commit_policy":"Do not commit."}}'
     elif [ "$n" -eq 1 ]; then
@@ -174,7 +174,7 @@ case "$1" in
     exit 0
     ;;
   models)
-    printf 'openai/gpt-5\n'
+    printf 'provider-a/model-a\n'
     exit 0
     ;;
   debug)
@@ -315,7 +315,7 @@ func pumpInteractive(t *testing.T, m *Model, cmd tea.Cmd, after func(msg tea.Msg
 }
 
 func TestVerificationManualRefinementExactPromptBytesAndActivity(t *testing.T) {
-	m, _ := setupVerifyModel(t, settings.PlannerCodex, "gpt-5-codex", "openai/gpt-5", "build", func(s *settings.Settings) {
+	m, _ := setupVerifyModel(t, settings.PlannerCodex, "planner-model-a", "provider-a/model-a", "build", func(s *settings.Settings) {
 		s.GitPolicy = settings.GitPolicyEnd
 		s.AutoCommit = true
 	})
@@ -357,7 +357,7 @@ func TestVerificationManualRefinementExactPromptBytesAndActivity(t *testing.T) {
 	}
 	approvedPrompt := m.prompt
 	approvedHash := m.approvalHash
-	if !strings.Contains(plainView(m), "openai/gpt-5") || !strings.Contains(plainView(m), "build") || !strings.Contains(plainView(m), "Working directory") {
+	if !strings.Contains(plainView(m), "provider-a/model-a") || !strings.Contains(plainView(m), "build") || !strings.Contains(plainView(m), "Working directory") {
 		t.Fatalf("approval missing material fields:\n%s", plainView(m))
 	}
 	assertFrameBounds(t, m)
@@ -379,7 +379,7 @@ func TestVerificationManualRefinementExactPromptBytesAndActivity(t *testing.T) {
 		t.Fatalf("delivered prompt bytes differ:\n--- delivered ---\n%q\n--- approved ---\n%q", delivered, approvedPrompt)
 	}
 	args := readFlowFile(t, os.Getenv("VERIFY_OC_ARGS")+".1")
-	for _, want := range []string{"--format\njson", "--model\nopenai/gpt-5", "--agent\nbuild"} {
+	for _, want := range []string{"--format\njson", "--model\nprovider-a/model-a", "--agent\nbuild"} {
 		if !strings.Contains(args, want) {
 			t.Fatalf("opencode argv missing %q:\n%s", want, args)
 		}
@@ -437,7 +437,7 @@ func TestVerificationManualRefinementExactPromptBytesAndActivity(t *testing.T) {
 }
 
 func TestVerificationHandsFreeFakeClaudeAutoFlowAndExactBytes(t *testing.T) {
-	m, _ := setupVerifyModel(t, settings.PlannerClaude, "claude-sonnet-verify", "openai/gpt-5", "build", func(s *settings.Settings) {
+	m, _ := setupVerifyModel(t, settings.PlannerClaude, "planner-model-synthetic", "provider-a/model-a", "build", func(s *settings.Settings) {
 		s.HandsFree = true
 		s.GitPolicy = settings.GitPolicyOff
 		s.AutoCommit = false
@@ -515,7 +515,7 @@ func gitStatusForVerify(t *testing.T, ws string) string {
 }
 
 func TestVerificationInterruptionCorrectionAndSummaryWithFakeCLI(t *testing.T) {
-	m, _ := setupVerifyModel(t, settings.PlannerCodex, "gpt-5-codex", "openai/gpt-5", "build", nil)
+	m, _ := setupVerifyModel(t, settings.PlannerCodex, "planner-model-a", "provider-a/model-a", "build", nil)
 	t.Setenv("VERIFY_OC_MODE", "sleep")
 	send(m, "add a guarded divide helper")
 	sendAndPump(m, "enter")
@@ -669,7 +669,7 @@ func TestVerificationInterruptionCorrectionAndSummaryWithFakeCLI(t *testing.T) {
 }
 
 func TestVerificationMultipleModelTurnsAreNotPlannedSteps(t *testing.T) {
-	m, _ := setupVerifyModel(t, settings.PlannerCodex, "gpt-5-codex", "openai/gpt-5", "build", func(s *settings.Settings) {
+	m, _ := setupVerifyModel(t, settings.PlannerCodex, "planner-model-a", "provider-a/model-a", "build", func(s *settings.Settings) {
 		s.GitPolicy = settings.GitPolicyStep
 		s.AutoCommit = true
 	})
@@ -720,7 +720,7 @@ func TestVerificationMultipleModelTurnsAreNotPlannedSteps(t *testing.T) {
 }
 
 func TestVerificationDeniedPermissionsMissingDataAndRecovery(t *testing.T) {
-	m, _ := setupVerifyModel(t, settings.PlannerCodex, "gpt-5-codex", "openai/gpt-5", "build", func(s *settings.Settings) {
+	m, _ := setupVerifyModel(t, settings.PlannerCodex, "planner-model-a", "provider-a/model-a", "build", func(s *settings.Settings) {
 		s.Permissions = settings.PermissionsStandard
 	})
 	t.Setenv("VERIFY_OC_MODE", "denied")
@@ -827,7 +827,7 @@ func TestVerificationDeniedPermissionsMissingDataAndRecovery(t *testing.T) {
 }
 
 func TestVerificationMissingOpenCodeFailureAndResumeRecovery(t *testing.T) {
-	m, _ := setupVerifyModel(t, settings.PlannerCodex, "gpt-5-codex", "openai/gpt-5", "build", nil)
+	m, _ := setupVerifyModel(t, settings.PlannerCodex, "planner-model-a", "provider-a/model-a", "build", nil)
 	goodPath := os.Getenv("PATH")
 	send(m, "add a guarded divide helper")
 	sendAndPump(m, "enter")
@@ -985,7 +985,7 @@ func TestVerificationStepBoundaryWaitsForExplicitCompletion(t *testing.T) {
 
 func TestVerificationRepeatedEnterNeverLaunchesDuplicateRuns(t *testing.T) {
 	// Manual approval: two rapid enters must launch OpenCode exactly once.
-	m, _ := setupVerifyModel(t, settings.PlannerCodex, "gpt-5-codex", "openai/gpt-5", "build", nil)
+	m, _ := setupVerifyModel(t, settings.PlannerCodex, "planner-model-a", "provider-a/model-a", "build", nil)
 	send(m, "add a guarded divide helper")
 	sendAndPump(m, "enter")
 	send(m, "Return zero.")
@@ -1020,7 +1020,7 @@ func TestVerificationRepeatedEnterNeverLaunchesDuplicateRuns(t *testing.T) {
 	}
 
 	// Hands-free: repeated enter while planning/launching must also submit once.
-	hm, _ := setupVerifyModel(t, settings.PlannerClaude, "claude-sonnet-verify", "openai/gpt-5", "build", func(s *settings.Settings) {
+	hm, _ := setupVerifyModel(t, settings.PlannerClaude, "planner-model-synthetic", "provider-a/model-a", "build", func(s *settings.Settings) {
 		s.HandsFree = true
 	})
 	send(hm, "add a guarded divide helper")
@@ -1048,7 +1048,7 @@ func TestVerificationRepeatedEnterNeverLaunchesDuplicateRuns(t *testing.T) {
 }
 
 func TestVerificationClaudeManualRefinementAndConflictingGitProse(t *testing.T) {
-	m, _ := setupVerifyModel(t, settings.PlannerClaude, "claude-sonnet-verify", "openai/gpt-5", "build", func(s *settings.Settings) {
+	m, _ := setupVerifyModel(t, settings.PlannerClaude, "planner-model-synthetic", "provider-a/model-a", "build", func(s *settings.Settings) {
 		s.GitPolicy = settings.GitPolicyEnd
 		s.AutoCommit = true
 	})
@@ -1101,7 +1101,7 @@ func TestVerificationClaudeManualRefinementAndConflictingGitProse(t *testing.T) 
 	if run == nil || run.Status != state.StatusCompleted {
 		t.Fatalf("Claude manual run not completed: %+v", run)
 	}
-	if run.Planner != settings.PlannerClaude || run.ExecutorModel != "openai/gpt-5" {
+	if run.Planner != settings.PlannerClaude || run.ExecutorModel != "provider-a/model-a" {
 		t.Fatalf("Claude run provenance wrong: %+v", run)
 	}
 	if len(run.Commits) != 1 || run.Commits[0].Trigger != "auto-end" || !run.AutoCommitted {

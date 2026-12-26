@@ -14,20 +14,20 @@ import (
 )
 
 func TestParseModelIDAndModels(t *testing.T) {
-	p, n, v := ParseModelID("openrouter/anthropic/claude-sonnet-4#high")
-	if p != "openrouter" || n != "anthropic/claude-sonnet-4" || v != "high" {
+	p, n, v := ParseModelID("provider-b/team/model-b#high")
+	if p != "provider-b" || n != "team/model-b" || v != "high" {
 		t.Fatalf("parse: %q %q %q", p, n, v)
 	}
 	p, n, v = ParseModelID("simple/model")
 	if p != "simple" || n != "model" || v != "" {
 		t.Fatalf("parse simple: %q %q %q", p, n, v)
 	}
-	stdout := "\x1b[32mopenai/gpt-5\x1b[0m\n# comment\n\nbad line without slash\nhas space/x\ndup/x\nopenai/gpt-5\na/b/c#d\n"
+	stdout := "\x1b[32mprovider-a/model-a\x1b[0m\n# comment\n\nbad line without slash\nhas space/x\ndup/x\nprovider-a/model-a\na/b/c#d\n"
 	models := ParseModels(stdout)
 	if len(models) != 3 {
 		t.Fatalf("models=%+v", models)
 	}
-	if models[0].ID != "openai/gpt-5" || models[0].Provider != "openai" {
+	if models[0].ID != "provider-a/model-a" || models[0].Provider != "provider-a" {
 		t.Fatalf("first=%+v", models[0])
 	}
 	if models[2].ID != "a/b/c#d" || models[2].Name != "b/c" || models[2].Variant != "d" {
@@ -126,7 +126,7 @@ if [ "$1" = "run" ] && [ "$2" = "--help" ]; then
   echo "  --auto           auto approve"
   exit 0
 fi
-if [ "$1" = "models" ]; then printf 'openai/gpt-5\nfoo/bar/baz#x\n'; exit 0; fi
+if [ "$1" = "models" ]; then printf 'provider-a/model-a\nfoo/bar/baz#x\n'; exit 0; fi
 if [ "$1" = "debug" ]; then echo 'log line'; echo '[{"id":"build","name":"Build","mode":"primary"}]'; exit 0; fi
 exit 1
 `)

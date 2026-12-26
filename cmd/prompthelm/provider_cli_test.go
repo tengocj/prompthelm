@@ -49,7 +49,7 @@ exit 0
 const cliFakeOpenCode = `#!/bin/sh
 case "$1" in
   --version) printf '%s\n' 'fake 1.0'; exit 0;;
-  models) printf 'openai/gpt-5\nopenrouter/anthropic/claude-sonnet-4#high\n'; exit 0;;
+  models) printf 'provider-a/model-a\nprovider-b/team/model-b#high\n'; exit 0;;
   debug) printf '%s\n' '[{"id":"build","name":"Build","description":"primary builder","mode":"primary"}]'; exit 0;;
   run)
     if [ "$2" = "--help" ]; then
@@ -136,7 +136,7 @@ func TestProviderCLIProbeConnectLoginAndDoctor(t *testing.T) {
 	if !rep.OpenCode.Installed || rep.OpenCode.Version != "fake 1.0" {
 		t.Fatalf("doctor opencode=%+v", rep.OpenCode)
 	}
-	if len(rep.Models) != 2 || rep.Models[0].ID != "openai/gpt-5" || len(rep.Agents) != 1 || rep.Agents[0].ID != "build" {
+	if len(rep.Models) != 2 || rep.Models[0].ID != "provider-a/model-a" || len(rep.Agents) != 1 || rep.Agents[0].ID != "build" {
 		t.Fatalf("doctor discovery models=%+v agents=%+v", rep.Models, rep.Agents)
 	}
 
@@ -147,7 +147,7 @@ func TestProviderCLIProbeConnectLoginAndDoctor(t *testing.T) {
 	if code, out, _ = invoke("settings", "get", "planner"); code != 0 || strings.TrimSpace(out) != "codex" {
 		t.Fatalf("get planner code=%d out=%q", code, out)
 	}
-	if code, out, _ = invoke("settings", "set", "executor_model", "openrouter/anthropic/claude-sonnet-4#high"); code != 0 {
+	if code, out, _ = invoke("settings", "set", "executor_model", "provider-b/team/model-b#high"); code != 0 {
 		t.Fatalf("set model code=%d", code)
 	}
 	if code, _, _ = invoke("settings", "trust", "--dir", ws); code != 0 {
@@ -175,7 +175,7 @@ func TestProviderCLIProbeConnectLoginAndDoctor(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &listed); err != nil {
 		t.Fatal(err)
 	}
-	if !listed.Trusted || !listed.ProjectPresent || listed.Settings.Planner != "codex" || listed.Settings.ExecutorModel != "openrouter/anthropic/claude-sonnet-4#high" || listed.Settings.ExecutorAgent != "build" {
+	if !listed.Trusted || !listed.ProjectPresent || listed.Settings.Planner != "codex" || listed.Settings.ExecutorModel != "provider-b/team/model-b#high" || listed.Settings.ExecutorAgent != "build" {
 		t.Fatalf("effective settings mismatch: %+v\n%s", listed, out)
 	}
 }

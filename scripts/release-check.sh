@@ -18,7 +18,7 @@ go vet ./...
 
 echo "== build =="
 mkdir -p bin dist
-go build -o bin/prompthelm ./cmd/prompthelm
+go build -trimpath -o bin/prompthelm ./cmd/prompthelm
 go build ./...
 
 echo "== tests =="

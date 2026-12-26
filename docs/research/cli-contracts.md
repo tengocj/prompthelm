@@ -89,14 +89,14 @@ Relevant `opencode run` flags [V]:
 
 Model discovery and parsing:
 
-- `opencode models` prints one `provider/model` per line, plain text, exit 0; 96 lines on this host at probe time. Provider is the first `/` segment; everything after the first `/` is the model ID. Entries can contain multiple slashes: e.g. `acme/team/model-x` -> provider `acme`, model `team/model-x`.
+- `opencode models` prints one `provider/model` per line, plain text, exit 0; many lines at probe time. Provider is the first `/` segment; everything after the first `/` is the model ID. Entries can contain multiple slashes: e.g. `acme/team/model-x` -> provider `acme`, model `team/model-x`.
 - `#variant` is documented by `opencode run --help` as `provider/model#variant`. Current `opencode models` output contained no `#` entries; do not infer variant availability from its absence. Parse by stripping an optional trailing `#variant` before provider/model split; do not split the model ID on all `/`. [V/B]
 
 Agent discovery:
 
 - `opencode debug agents` prints a JSON array of objects with `{id,name,description,mode,hidden,permissions}` (plus `request`); permissions are arrays of `{action,resource,effect}` with effect `allow|ask|deny`. [V]
 - Built-ins observed: `build` (primary), `plan` (primary; description: read-only agent for exploring/planning), `explore` (subagent; read-only search agent), `general` (subagent), and hidden primary agents `compaction`, `summary`, `title`. `plan` denies `edit` except a plan directory and allows `shell`; `explore` allows `shell`, `read`, `grep`, `glob`, web tools. Neither is an OS-level sandbox. [V/B]
-- Pitfall: `opencode agent list` is not a v2.6.7 subcommand. Observed: `ERROR Unexpected positional argument: "list"` plus top-level help, with help on both stdout and stderr and **exit 1** (some earlier notes claim exit 0; do not rely on exit code or stdout). Use `opencode debug agents` and require JSON. [V]
+- Pitfall: `opencode agent list` is not a v2.6.7 subcommand. Observed: `ERROR Unexpected positional argument: "list"` plus top-level help, with help on both stdout and stderr and **exit 1** (exit 0 is not guaranteed; do not rely on exit code or stdout). Use `opencode debug agents` and require JSON. [V]
 
 Non-interactive permission behavior [B]: run-mode permission requests are answered programmatically. Binary logic rejects with message `permission requested: <action> (<resources>); auto-rejecting` and replies `reject` unless `--auto` applies. With `--auto`, it replies `once` when the request is not explicitly denied/required (`metadata?.required !== true`); otherwise it still replies `reject`. Quote exact observed string: `permission requested: ${action} (${resources}); auto-rejecting`. Requires live confirmation of actual messages/order.
 

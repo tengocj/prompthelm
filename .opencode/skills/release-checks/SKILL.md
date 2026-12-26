@@ -55,8 +55,10 @@ git grep -nE '/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+/[A-Za-z0-9._-]|(^|[^A
 ```
 
 The repo should contain no logs, `bin/`, `.prompthelm/`, `.env*`, vendor
-output, credentials, or machine-specific paths. Owner must supply the license
-and publication destination if still undecided.
+output, credentials, machine-specific paths, or historical testing-model IDs.
+Also review accessible Git history separately (author/remote metadata and
+previously committed model references) before publishing. Owner must supply the
+license and publication destination if still undecided.
 
 ## 5. CI and docs
 

@@ -381,7 +381,7 @@ func TestCodexPlanQuestionsThenBrief(t *testing.T) {
 	}
 	req.Revision = true
 	req.PreviousBrief = previous
-	req.Model = "gpt-5-codex"
+	req.Model = "planner-model-a"
 	req.Transcript = append(req.Transcript,
 		Turn{Role: "planner", Text: "Which package should change?"},
 		Turn{Role: "user", Text: "Only internal/planner."},
@@ -409,7 +409,7 @@ func TestCodexPlanQuestionsThenBrief(t *testing.T) {
 		t.Errorf("usage = %+v", resp.Usage)
 	}
 
-	wantArgs = []string{"exec", "--json", "--color", "never", "--sandbox", "read-only", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check", "-C", isolated, "-m", "gpt-5-codex", "-"}
+	wantArgs = []string{"exec", "--json", "--color", "never", "--sandbox", "read-only", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check", "-C", isolated, "-m", "planner-model-a", "-"}
 	gotArgs = readArgLines(t, argsFile)
 	if strings.Join(gotArgs, "\n") != strings.Join(wantArgs, "\n") {
 		t.Errorf("args =\n%q\nwant\n%q", gotArgs, wantArgs)
@@ -586,7 +586,7 @@ func TestCodexPlanDriftedHelp(t *testing.T) {
 		// min fixture does advertise -m; construct a capabilities set without it.
 		caps := Capabilities{Flags: map[string]bool{"--json": true, "--sandbox": true}}
 		req := sampleRequest(makeIsolatedDir(t), nil)
-		req.Model = "gpt-5-codex"
+		req.Model = "planner-model-a"
 		if _, err := codexArgs(caps, req); err == nil || !strings.Contains(err.Error(), "model") {
 			t.Errorf("codexArgs error = %v", err)
 		}

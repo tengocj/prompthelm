@@ -461,8 +461,8 @@ func TestPaletteSlashCommandsAndContext(t *testing.T) {
 func TestModelPickerSearchFavoriteMultiSlash(t *testing.T) {
 	m, _ := newTestModel(t, false)
 	m.models = []executor.Model{
-		{ID: "openai/gpt-5", Provider: "openai", Name: "gpt-5"},
-		{ID: "openrouter/anthropic/claude-sonnet-4#high", Provider: "openrouter", Name: "anthropic/claude-sonnet-4", Variant: "high"},
+		{ID: "provider-a/model-a", Provider: "provider-a", Name: "model-a"},
+		{ID: "provider-b/team/model-b#high", Provider: "provider-b", Name: "team/model-b", Variant: "high"},
 		{ID: "team/models/deep", Provider: "team", Name: "models/deep"},
 	}
 	m.answer.Reset()
@@ -479,14 +479,14 @@ func TestModelPickerSearchFavoriteMultiSlash(t *testing.T) {
 		t.Fatalf("model view:\n%s", plainView(m))
 	}
 	// Search narrows to multi-slash model.
-	send(m, "anthropic")
+	send(m, "provider-b")
 	view := plainView(m)
-	if !strings.Contains(view, "openrouter/anthropic/claude-sonnet-4#high") || strings.Contains(view, "openai/gpt-5") {
+	if !strings.Contains(view, "provider-b/team/model-b#high") || strings.Contains(view, "provider-a/model-a") {
 		t.Fatalf("filter failed:\n%s", view)
 	}
 	// Favorite with ctrl+f.
 	sendAndPump(m, "ctrl+f")
-	if !m.svc.Settings.IsFavorite("openrouter/anthropic/claude-sonnet-4#high") {
+	if !m.svc.Settings.IsFavorite("provider-b/team/model-b#high") {
 		t.Fatalf("favorite not saved: %v", m.svc.Settings.Favorites)
 	}
 	// Toggle favorites-only and clear filter; only favorite remains.
@@ -501,7 +501,7 @@ func TestModelPickerSearchFavoriteMultiSlash(t *testing.T) {
 	if m.Mode() != ModeApproval {
 		t.Fatalf("model selection mode=%s", m.Mode())
 	}
-	if m.model != "openrouter/anthropic/claude-sonnet-4#high" || !m.approvalDirty {
+	if m.model != "provider-b/team/model-b#high" || !m.approvalDirty {
 		t.Fatalf("model=%q dirty=%v reason=%q", m.model, m.approvalDirty, m.approvalReason)
 	}
 }

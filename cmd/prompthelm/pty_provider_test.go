@@ -85,7 +85,7 @@ case "$1" in
     if [ -f "$PTY_PLANNER_COUNT" ]; then n=$(cat "$PTY_PLANNER_COUNT"); fi
     n=$((n+1))
     printf '%s' "$n" > "$PTY_PLANNER_COUNT"
-    printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess_pty_claude","model":"claude-sonnet-pty"}'
+    printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess_pty_claude","model":"planner-model-synthetic"}'
     if [ "$n" -eq 1 ]; then
       reply='{"kind":"questions","questions":["Should Divide return zero or an error for divisor 0?"]}'
     else
@@ -165,7 +165,7 @@ case "$1" in
     exit 0
     ;;
   models)
-    printf 'openai/gpt-5\n'
+    printf 'provider-a/model-a\n'
     exit 0
     ;;
   debug)
@@ -331,7 +331,7 @@ func TestPTYFakeProviderMouseFlowExactBytesNoColorAndSafeGit(t *testing.T) {
 	env := setupPTYProviders(t)
 	ws := newPTYGitWorkspace(t)
 	root := t.TempDir()
-	configurePTYSettings(t, root, ws, settings.PlannerCodex, "gpt-5-codex", "openai/gpt-5", "build", settings.GitPolicyEnd)
+	configurePTYSettings(t, root, ws, settings.PlannerCodex, "planner-model-a", "provider-a/model-a", "build", settings.GitPolicyEnd)
 	// Pre-existing user changes: one unstaged modification, one staged
 	// modification, one untracked file. Auto-commit must leave all untouched.
 	if err := os.WriteFile(filepath.Join(ws, "notes.txt"), []byte("personal notes edited\n"), 0o600); err != nil {
@@ -375,8 +375,8 @@ func TestPTYFakeProviderMouseFlowExactBytesNoColorAndSafeGit(t *testing.T) {
 	if run.Status != state.StatusCompleted {
 		t.Fatalf("run status=%s err=%q", run.Status, run.Error)
 	}
-	if run.Planner != settings.PlannerCodex || run.PlannerModel != "gpt-5-codex" ||
-		run.ExecutorModel != "openai/gpt-5" || run.AgentName != "build" {
+	if run.Planner != settings.PlannerCodex || run.PlannerModel != "planner-model-a" ||
+		run.ExecutorModel != "provider-a/model-a" || run.AgentName != "build" {
 		t.Fatalf("run provenance wrong: %+v", run)
 	}
 	if !strings.Contains(run.Task, "café 除法") {
@@ -406,7 +406,7 @@ func TestPTYFakeProviderMouseFlowExactBytesNoColorAndSafeGit(t *testing.T) {
 		t.Fatalf("opencode invocations=%q want 1", got)
 	}
 	args := readPTYFile(t, filepath.Join(env.envDir, "oc_args.1"))
-	for _, want := range []string{"--format\njson", "--model\nopenai/gpt-5", "--agent\nbuild"} {
+	for _, want := range []string{"--format\njson", "--model\nprovider-a/model-a", "--agent\nbuild"} {
 		if !strings.Contains(args, want) {
 			t.Fatalf("opencode argv missing %q:\n%s", want, args)
 		}
@@ -469,7 +469,7 @@ func TestPTYFakeProviderKeyboardParityClaude(t *testing.T) {
 	env := setupPTYProviders(t)
 	ws := newPTYGitWorkspace(t)
 	root := t.TempDir()
-	configurePTYSettings(t, root, ws, settings.PlannerClaude, "claude-sonnet-pty", "openai/gpt-5", "reviewer", settings.GitPolicyOff)
+	configurePTYSettings(t, root, ws, settings.PlannerClaude, "planner-model-synthetic", "provider-a/model-a", "reviewer", settings.GitPolicyOff)
 	s := startPTYSessionAt(t, 120, 40, nil, nil, ws, root)
 	s.waitFor("What should we build?", 5*time.Second)
 	s.waitFor("Anthropic via Claude", 5*time.Second)
@@ -490,7 +490,7 @@ func TestPTYFakeProviderKeyboardParityClaude(t *testing.T) {
 	}
 	run := runs[0]
 	if run.Status != state.StatusCompleted || run.Planner != settings.PlannerClaude ||
-		run.PlannerModel != "claude-sonnet-pty" || run.AgentName != "reviewer" {
+		run.PlannerModel != "planner-model-synthetic" || run.AgentName != "reviewer" {
 		t.Fatalf("keyboard run provenance wrong: %+v", run)
 	}
 	if run.PromptHash != event.Hash(run.Prompt) {
@@ -501,7 +501,7 @@ func TestPTYFakeProviderKeyboardParityClaude(t *testing.T) {
 		t.Fatalf("keyboard prompt bytes differ:\ndelivered=%q\nsaved=%q", delivered, run.Prompt)
 	}
 	plannerArgs := readPTYFile(t, filepath.Join(env.envDir, "planner_args.txt"))
-	for _, want := range []string{"--permission-mode", "plan", "claude-sonnet-pty"} {
+	for _, want := range []string{"--permission-mode", "plan", "planner-model-synthetic"} {
 		if !strings.Contains(plannerArgs, want) {
 			t.Fatalf("Claude planner argv missing %q:\n%s", want, plannerArgs)
 		}
@@ -541,7 +541,7 @@ func TestPTYFakeProviderMissingEvidenceFailureAndResumeRecovery(t *testing.T) {
 	t.Setenv("PTY_OC_MODE", "recovery")
 	ws := newPTYGitWorkspace(t)
 	root := t.TempDir()
-	configurePTYSettings(t, root, ws, settings.PlannerCodex, "gpt-5-codex", "openai/gpt-5", "build", settings.GitPolicyOff)
+	configurePTYSettings(t, root, ws, settings.PlannerCodex, "planner-model-a", "provider-a/model-a", "build", settings.GitPolicyOff)
 	s := startPTYSessionAt(t, 100, 30, nil, nil, ws, root)
 	s.waitFor("What should we build?", 5*time.Second)
 	s.waitFor("OpenAI via Codex", 5*time.Second)
@@ -672,7 +672,7 @@ func TestPTYFakeProviderCancellationPreservesTimeline(t *testing.T) {
 	t.Setenv("PTY_OC_MODE", "sleep")
 	ws := newPTYGitWorkspace(t)
 	root := t.TempDir()
-	configurePTYSettings(t, root, ws, settings.PlannerCodex, "gpt-5-codex", "openai/gpt-5", "build", settings.GitPolicyOff)
+	configurePTYSettings(t, root, ws, settings.PlannerCodex, "planner-model-a", "provider-a/model-a", "build", settings.GitPolicyOff)
 	s := startPTYSessionAt(t, 80, 24, nil, nil, ws, root)
 	s.waitFor("What should we build?", 5*time.Second)
 	s.waitFor("OpenAI via Codex", 5*time.Second)

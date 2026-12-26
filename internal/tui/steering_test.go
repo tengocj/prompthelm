@@ -361,7 +361,7 @@ func TestSteeringSessionCompatibilityAndFreshFallback(t *testing.T) {
 	old.Status = state.StatusCancelled
 	old.Workspace = ws
 	old.Planner = settings.PlannerDemo
-	old.ExecutorModel = "openai/gpt-5"
+	old.ExecutorModel = "provider-a/model-a"
 	old.SessionID = "ses-compatible-1"
 	old.ApprovalHash = strings.Repeat("c", 64)
 	old.Prompt = "# Approved brief\n\nImplement safe divide."
@@ -384,14 +384,14 @@ func TestSteeringSessionCompatibilityAndFreshFallback(t *testing.T) {
 		wantResume bool
 		wantReason string
 	}{
-		{"compatible", func(r *state.Run) {}, ws, "openai/gpt-5", true, "same workspace and model"},
-		{"missing session", func(r *state.Run) { r.SessionID = "" }, ws, "openai/gpt-5", false, "recorded no OpenCode session"},
-		{"invalid session arg", func(r *state.Run) { r.SessionID = "--flag" }, ws, "openai/gpt-5", false, "not a valid OpenCode session"},
-		{"workspace changed", func(r *state.Run) {}, filepath.Join(ws, "other"), "openai/gpt-5", false, "workspace changed"},
+		{"compatible", func(r *state.Run) {}, ws, "provider-a/model-a", true, "same workspace and model"},
+		{"missing session", func(r *state.Run) { r.SessionID = "" }, ws, "provider-a/model-a", false, "recorded no OpenCode session"},
+		{"invalid session arg", func(r *state.Run) { r.SessionID = "--flag" }, ws, "provider-a/model-a", false, "not a valid OpenCode session"},
+		{"workspace changed", func(r *state.Run) {}, filepath.Join(ws, "other"), "provider-a/model-a", false, "workspace changed"},
 		{"model changed", func(r *state.Run) {}, ws, "other/model", false, "model changed"},
-		{"no recorded model", func(r *state.Run) { r.ExecutorModel = "" }, ws, "openai/gpt-5", false, "recorded no executor model"},
-		{"demo synthetic", func(r *state.Run) { r.Demo = true; r.SessionID = "ses-demo" }, ws, "openai/gpt-5", false, "offline demo run"},
-		{"still running", func(r *state.Run) { r.Status = state.StatusRunning }, ws, "openai/gpt-5", false, "did not reach a terminal state"},
+		{"no recorded model", func(r *state.Run) { r.ExecutorModel = "" }, ws, "provider-a/model-a", false, "recorded no executor model"},
+		{"demo synthetic", func(r *state.Run) { r.Demo = true; r.SessionID = "ses-demo" }, ws, "provider-a/model-a", false, "offline demo run"},
+		{"still running", func(r *state.Run) { r.Status = state.StatusRunning }, ws, "provider-a/model-a", false, "did not reach a terminal state"},
 	}
 	for _, tc := range checks {
 		cp := *old
@@ -478,7 +478,7 @@ func TestSteeringSessionCompatibilityAndFreshFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if keptBefore.Status != state.StatusCancelled || keptBefore.SessionID != "ses-compatible-1" || keptBefore.ExecutorModel != "openai/gpt-5" || keptBefore.Prompt != old.Prompt {
+	if keptBefore.Status != state.StatusCancelled || keptBefore.SessionID != "ses-compatible-1" || keptBefore.ExecutorModel != "provider-a/model-a" || keptBefore.Prompt != old.Prompt {
 		t.Fatalf("original session run mutated before continuation completed: %+v", keptBefore)
 	}
 	pump(m, cmd)

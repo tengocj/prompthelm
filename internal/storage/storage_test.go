@@ -346,7 +346,7 @@ func TestSaveRunSanitizesAllIdentifiersAndNestedData(t *testing.T) {
 	r.Branch = "main\x1b[0m"
 	r.BaseHead = "abc\x1b"
 	r.Planner = "codex\x1b"
-	r.PlannerModel = "gpt\x1b"
+	r.PlannerModel = "model\x1b"
 	r.ExecutorModel = "p/m\x1b"
 	r.Provider = "prov\x1b"
 	r.AgentName = "build\x1b"

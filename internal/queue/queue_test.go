@@ -22,8 +22,8 @@ func baseConsent(ws string) Consent {
 	return Consent{
 		Workspace:      ws,
 		Planner:        "claude",
-		PlannerModel:   "opus",
-		ExecutorModel:  "sonnet",
+		PlannerModel:   "planner-model-a",
+		ExecutorModel:  "executor-model-a",
 		Executor:       "opencode",
 		AgentPolicy:    "auto",
 		ResolvedAgent:  "builder",

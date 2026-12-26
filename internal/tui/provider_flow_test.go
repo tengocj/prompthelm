@@ -74,11 +74,11 @@ case "$1" in
     printf '%s\n' "$@" > "$FLOW_CLAUDE_ARGS"
     cat > "$FLOW_CLAUDE_PROMPT"
     if [ "$FLOW_PLANNER_STAGE" = "questions" ]; then
-      printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess_flow_claude","model":"claude-sonnet-flow"}'
+      printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess_flow_claude","model":"planner-model-synthetic"}'
       printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"{\"kind\":\"questions\",\"questions\":[\"Should Divide return zero or an error?\"}]}"}]},"session_id":"sess_flow_claude"}'
       printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"{\"kind\":\"questions\",\"questions\":[\"Should Divide return zero or an error?\"]}","session_id":"sess_flow_claude","total_cost_usd":0.01,"usage":{"input_tokens":30,"output_tokens":8}}'
     else
-      printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess_flow_claude","model":"claude-sonnet-flow"}'
+      printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess_flow_claude","model":"planner-model-synthetic"}'
       printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"{\"kind\":\"brief\",\"brief\":{\"title\":\"Claude divide helper\",\"objective\":\"Add Divide with a zero guard and table tests.\",\"scope\":[\"calc.go\"],\"steps\":[\"Edit calc.go\",\"Run tests\"],\"acceptance_criteria\":[\"go test ./... passes\"],\"tests\":[\"go test ./...\"],\"commit_policy\":\"Do not commit.\"}}"}]},"session_id":"sess_flow_claude"}'
       printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"{\"kind\":\"brief\",\"brief\":{\"title\":\"Claude divide helper\",\"objective\":\"Add Divide with a zero guard and table tests.\",\"scope\":[\"calc.go\"],\"steps\":[\"Edit calc.go\",\"Run tests\"],\"acceptance_criteria\":[\"go test ./... passes\"],\"tests\":[\"go test ./...\"],\"commit_policy\":\"Do not commit.\"}}","session_id":"sess_flow_claude","total_cost_usd":0.02,"usage":{"input_tokens":40,"output_tokens":12}}'
     fi
@@ -117,7 +117,7 @@ case "$1" in
     exit 0
     ;;
   models)
-    printf 'openai/gpt-5\n'
+    printf 'provider-a/model-a\n'
     exit 0
     ;;
   debug)
@@ -201,8 +201,8 @@ func TestProviderEndToEndFlowsWithFakeCLIs(t *testing.T) {
 		{
 			name:         "codex",
 			planner:      settings.PlannerCodex,
-			plannerModel: "gpt-5-codex",
-			model:        "openrouter/anthropic/claude-sonnet-4#high",
+			plannerModel: "planner-model-a",
+			model:        "provider-b/team/model-b#high",
 			agent:        "build",
 			argsEnv:      "FLOW_CODEX_ARGS",
 			argsSuffix:   "",
@@ -210,8 +210,8 @@ func TestProviderEndToEndFlowsWithFakeCLIs(t *testing.T) {
 		{
 			name:         "claude-with-trusted-repo-override",
 			planner:      settings.PlannerClaude,
-			plannerModel: "claude-sonnet-flow",
-			model:        "openai/gpt-5",
+			plannerModel: "planner-model-synthetic",
+			model:        "provider-a/model-a",
 			agent:        "reviewer",
 			autoCommit:   true,
 			projectRepo:  true,

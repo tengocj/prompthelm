@@ -234,7 +234,7 @@ func TestVerificationMouseOnlyTypedFlowMatchesKeyboardAndNoColor(t *testing.T) {
 	}
 	runFlow := func(t *testing.T, mouse bool, width, height int) flowResult {
 		t.Helper()
-		m, _ := setupVerifyModel(t, settings.PlannerCodex, "gpt-5-codex", "openai/gpt-5", "build", func(s *settings.Settings) {
+		m, _ := setupVerifyModel(t, settings.PlannerCodex, "planner-model-a", "provider-a/model-a", "build", func(s *settings.Settings) {
 			s.GitPolicy = settings.GitPolicyOff
 			s.AutoCommit = false
 		})
@@ -310,7 +310,7 @@ func TestVerificationMouseOnlyTypedFlowMatchesKeyboardAndNoColor(t *testing.T) {
 			t.Fatalf("Unicode task/prompt lost: task=%q prompt=%q", run.Task, run.Prompt)
 		}
 		args := readFlowFile(t, os.Getenv("VERIFY_OC_ARGS")+".1")
-		for _, want := range []string{"--format\njson", "--model\nopenai/gpt-5", "--agent\nbuild"} {
+		for _, want := range []string{"--format\njson", "--model\nprovider-a/model-a", "--agent\nbuild"} {
 			if !strings.Contains(args, want) {
 				t.Fatalf("opencode argv missing %q:\n%s", want, args)
 			}

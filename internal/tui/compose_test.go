@@ -188,7 +188,7 @@ func TestComposeReturningSettingsReused(t *testing.T) {
 	paths := storage.Paths{ConfigDir: filepath.Join(t.TempDir(), "cfg"), DataDir: filepath.Join(t.TempDir(), "data")}
 	svc, _ := app.LoadService(paths, ws)
 	svc.Settings.Planner = settings.PlannerClaude
-	svc.Settings.ExecutorModel = "openai/gpt-5"
+	svc.Settings.ExecutorModel = "provider-a/model-a"
 	svc.Settings.ExecutorAgent = "build"
 	svc.Settings.Permissions = "auto"
 	svc.Settings.GitPolicy = settings.GitPolicyStep
@@ -200,7 +200,7 @@ func TestComposeReturningSettingsReused(t *testing.T) {
 		t.Fatalf("returning session mode=%s, want home", m.mode)
 	}
 	view := plainView(m)
-	for _, want := range []string{"Anthropic via Claude", "openai/gpt-5", "build", "permissions auto", "step (per verified step)"} {
+	for _, want := range []string{"Anthropic via Claude", "provider-a/model-a", "build", "permissions auto", "step (per verified step)"} {
 		if !strings.Contains(view, want) {
 			t.Errorf("returning home missing reused setting %q:\n%s", want, view)
 		}

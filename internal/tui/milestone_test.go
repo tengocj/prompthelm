@@ -132,7 +132,7 @@ func TestApprovalBindingHashInvalidationAndPersistence(t *testing.T) {
 	}
 
 	// Destination model choice invalidates the reviewed approval.
-	m.models = []executor.Model{{ID: "openai/gpt-5", Provider: "openai", Name: "gpt-5"}}
+	m.models = []executor.Model{{ID: "provider-a/model-a", Provider: "provider-a", Name: "model-a"}}
 	m.modelIdx = 0
 	m.pickerReturn = ModeApproval
 	m.mode = ModeApproval
@@ -338,7 +338,7 @@ func TestAgentCollapseUsageEvidenceSessionsAndMouseZones(t *testing.T) {
 	// Model picker mouse: single click selects, double click chooses; wheel
 	// moves selection; star click toggles favorite.
 	m.openModelPicker(ModeHome)
-	m.models = []executor.Model{{ID: "openai/gpt-5", Provider: "openai", Name: "gpt-5"}, {ID: "anthropic/claude", Provider: "anthropic", Name: "claude"}}
+	m.models = []executor.Model{{ID: "provider-a/model-a", Provider: "provider-a", Name: "model-a"}, {ID: "provider-b/model-b", Provider: "provider-b", Name: "model-b"}}
 	m.modelsLoading = false
 	m.modelsErr = ""
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
@@ -363,7 +363,7 @@ func TestAgentCollapseUsageEvidenceSessionsAndMouseZones(t *testing.T) {
 		t.Fatalf("single click idx=%d mode=%s", m.modelIdx, m.Mode())
 	}
 	m.Update(click)
-	if m.Mode() != ModeHome || m.model != "anthropic/claude" {
+	if m.Mode() != ModeHome || m.model != "provider-b/model-b" {
 		t.Fatalf("double click mode=%s model=%q", m.Mode(), m.model)
 	}
 	m.openModelPicker(ModeHome)
@@ -381,7 +381,7 @@ func TestAgentCollapseUsageEvidenceSessionsAndMouseZones(t *testing.T) {
 		}
 	}
 	m.Update(tea.MouseMsg{X: starZone.X0, Y: starZone.Y0, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
-	if !m.svc.Settings.IsFavorite("openai/gpt-5") {
+	if !m.svc.Settings.IsFavorite("provider-a/model-a") {
 		t.Fatalf("star click did not favorite: %+v", m.svc.Settings.Favorites)
 	}
 

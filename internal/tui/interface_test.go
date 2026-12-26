@@ -242,12 +242,12 @@ func TestInterfaceFlowScreensGeometryAndLabels(t *testing.T) {
 	m.pickerReturn = ModeApproval
 	m.openModelPicker(ModeApproval)
 	m.models = []executor.Model{
-		{ID: "openai/gpt-5", Provider: "openai", Name: "gpt-5"},
-		{ID: "openrouter/anthropic/claude-sonnet-4#high", Provider: "openrouter", Name: "anthropic/claude-sonnet-4", Variant: "high"},
+		{ID: "provider-a/model-a", Provider: "provider-a", Name: "model-a"},
+		{ID: "provider-b/team/model-b#high", Provider: "provider-b", Name: "team/model-b", Variant: "high"},
 	}
 	m.modelsLoading = false
 	m.modelsErr = ""
-	checkAtSizes(t, "models", m, "Choose the destination OpenCode model", "Current", "openrouter/anthropic/claude-sonnet-4#high", "enter choose")
+	checkAtSizes(t, "models", m, "Choose the destination OpenCode model", "Current", "provider-b/team/model-b#high", "enter choose")
 
 	// Agent picker with a long description.
 	m.pickerReturn = ModeHome
@@ -458,7 +458,7 @@ func TestInterfaceLoginErrorsAndNavigationKeys(t *testing.T) {
 
 	// Trust screen describes repository overrides and stays bounded.
 	m.setProject = settings.Project{Version: 1}
-	modelOverride := "openrouter/anthropic/claude-sonnet-4#high"
+	modelOverride := "provider-b/team/model-b#high"
 	agentOverride := "build"
 	plannerOverride := settings.PlannerDemo
 	permOverride := settings.PermissionsAuto
