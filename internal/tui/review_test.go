@@ -224,8 +224,13 @@ func TestReviewExactPromptBytesCanonicalAcrossPreviewCopySaveApprovalAndPersiste
 	bin := t.TempDir()
 	capture := filepath.Join(bin, "clipboard.txt")
 	script := "#!/bin/sh\ncat > \"$CLIP_CAPTURE\"\n"
-	if err := os.WriteFile(filepath.Join(bin, "pbcopy"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
+	// Provide deterministic stubs for every backend CopyToClipboard can select
+	// (pbcopy on macOS, wl-copy/xclip/xsel on Linux) so headless CI never
+	// depends on a desktop clipboard or preinstalled utilities.
+	for _, tool := range []string{"pbcopy", "wl-copy", "xclip", "xsel"} {
+		if err := os.WriteFile(filepath.Join(bin, tool), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	t.Setenv("CLIP_CAPTURE", capture)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -242,9 +247,12 @@ func TestReviewExactPromptBytesCanonicalAcrossPreviewCopySaveApprovalAndPersiste
 		t.Fatalf("exact preview did not show redacted canonical bytes:\n%s", exact)
 	}
 	pump(m, clickButton(t, m, "[Copy]"))
+	if m.errMsg != "" {
+		t.Fatalf("copy exact prompt failed: %s", m.errMsg)
+	}
 	clipped, err := os.ReadFile(capture)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("read clipboard capture after copy (status=%q): %v", m.status, err)
 	}
 	if string(clipped) != expected {
 		t.Fatalf("clipboard bytes differ:\nclip=%q\nwant=%q", clipped, expected)
