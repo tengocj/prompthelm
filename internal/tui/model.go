@@ -426,6 +426,7 @@ type Model struct {
 	stepQueue        []stepEvidenceTask
 	stepEvidenceBusy bool
 	stepPendingKeys  map[string]bool
+	stepStarts       map[string]git.Snapshot
 	finalizing       bool
 	finalizingRun    *state.Run
 }

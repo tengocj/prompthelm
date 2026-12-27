@@ -107,7 +107,14 @@ opencode run --format json [--model <provider/model[#variant]>] \
   segment instead of one row per token chunk. `step_start`/`step_finish` are
   tagged as model turns (`Run.ModelTurns`), merge usage into `Run.Usage`, and
   never create or complete planned steps (`Run.Steps`); only explicit correlated
-  planned step boundaries do. Unknown event types and plain stdout are tolerated
+  planned step boundaries do. The approved brief's execution prompt asks the
+  executor to emit standalone `[[PROMPTHELM_STEP_START:<n>]]` and
+  `[[PROMPTHELM_STEP_COMPLETE:<n>]]` marker lines with 1-based step numbers.
+  The stream parser detects these markers tolerantly (case, bracket/separator
+  variants, and markers split across fragmented or delayed text deltas),
+  emits `StepStarted`/`StepCompleted` events with numeric `Data["index"]`, and
+  dedupes repeated markers; malformed indices are ignored rather than treated
+  as implicit boundaries. Unknown event types and plain stdout are tolerated
   as sanitized info events. Events are deduped by stable IDs/hash keys
   (including timestamp, payload data, and usage when no provider ID exists) and
   scoped to the run ID. Callback emission is serialized so stdout/stderr

@@ -544,6 +544,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) RunResult {
 		},
 	})
 	st.flushText()
+	st.flushStepMarkers(time.Now().UTC())
 	res.ExitCode = pr.ExitCode
 	res.Cancelled = pr.Cancelled || ctx.Err() != nil
 	res.StderrTail = redact.Truncate(redact.Clean(pr.StderrTail), 4000)
@@ -603,9 +604,56 @@ type runStreamState struct {
 	// normalized event per part/segment instead of one row per token chunk.
 	pendingText  *streamTextAccum
 	textSegments map[string]int
+
+	// stepMarkerBuf holds a bounded tail of streamed assistant text so
+	// explicit planned-step markers can be recognized even when a provider
+	// splits a marker across text deltas or part updates.
+	stepMarkerBuf  string
+	stepMarkerSeen map[string]bool
 }
 
-const maxPendingTextBytes = 64 * 1024
+const (
+	maxPendingTextBytes  = 64 * 1024
+	maxStepMarkerBufTail = 2048
+)
+
+type stepMarkerPattern struct {
+	re          *regexp.Regexp
+	actionGroup int // submatch pair index for action
+	indexGroup  int // submatch pair index for numeric step index
+}
+
+var stepMarkerActionPattern = `(START(?:ED|ING)?|BEGIN(?:NING)?|COMPLETE(?:D)?|DONE|END(?:ED|ING)?|FINISH(?:ED|ING)?|CLOSE(?:D)?|SUCCESS(?:FUL)?|IN[_\s-]?PROGRESS)`
+
+var stepMarkerPatterns = []stepMarkerPattern{
+	{
+		// Canonical and common variants:
+		// [[PROMPTHELM_STEP_START:1]], PROMPTHELM_STEP_COMPLETE 1,
+		// PROMPTHELM:STEP:START:1, <!-- PROMPTHELM_STEP_COMPLETE:1 -->.
+		re:          regexp.MustCompile(`(?i)PROMPTHELM[\s:_#=\-|/]*(?:STEP[\s:_#=\-|/]*)?` + stepMarkerActionPattern + `[\s:_#=\-|/]*(?:(?:INDEX|STEP)[\s:_#=\-|/]*)?#?(\d+)`),
+		actionGroup: 2,
+		indexGroup:  4,
+	},
+	{
+		// Index-before-action variant: PROMPTHELM_STEP_1_START.
+		re:          regexp.MustCompile(`(?i)PROMPTHELM[\s:_#=\-|/]*(?:STEP[\s:_#=\-|/]*)?#?(\d+)[\s:_#=\-|/]*` + stepMarkerActionPattern),
+		actionGroup: 4,
+		indexGroup:  2,
+	},
+	{
+		// Bracket/wrapper variant without the product prefix:
+		// [STEP_START:1], <<STEP_COMPLETE 1>>, {{STEP_DONE:1}}.
+		re:          regexp.MustCompile(`(?i)(?:\[\[|\[|<<<|<<|<|<!--|@@|\{\{|\()[ \t]*STEP[\s:_#=\-|/]*` + stepMarkerActionPattern + `[\s:_#=\-|/]*(?:(?:INDEX|STEP)[\s:_#=\-|/]*)?#?(\d+)`),
+		actionGroup: 2,
+		indexGroup:  4,
+	},
+	{
+		// A standalone line variant: STEP_START:1.
+		re:          regexp.MustCompile(`(?im)(?:^|[\r\n])[ \t>*` + "`" + `#-]*STEP[\s:_#=\-|/]*` + stepMarkerActionPattern + `[\s:_#=\-|/]*(?:(?:INDEX|STEP)[\s:_#=\-|/]*)?#?(\d+)`),
+		actionGroup: 2,
+		indexGroup:  4,
+	},
+}
 
 type streamTextAccum struct {
 	kind      string
@@ -689,11 +737,14 @@ func (s *runStreamState) handleLine(raw string) {
 	}
 	var env ocEnvelope
 	if err := json.Unmarshal([]byte(line), &env); err != nil {
-		// Non-JSON stdout is tolerated as sanitized info text.
+		// Non-JSON stdout is tolerated as sanitized info text. Also scan it
+		// for standalone step markers so transports that relay helper output
+		// do not lose explicit boundaries.
 		s.flushText()
+		now := time.Now().UTC()
 		s.emitNormalized(event.Event{
 			ID:       "oc:raw:" + event.Hash(line),
-			Time:     time.Now().UTC(),
+			Time:     now,
 			Type:     event.Info,
 			Text:     redact.Truncate(redact.Clean(line), 400),
 			Source:   "executor",
@@ -701,6 +752,7 @@ func (s *runStreamState) handleLine(raw string) {
 			ParentID: "",
 			Status:   "stdout",
 		})
+		s.consumeStepMarkerText(line+"\n", now)
 		return
 	}
 	s.linesParsed++
@@ -709,8 +761,11 @@ func (s *runStreamState) handleLine(raw string) {
 	}
 	ts := s.now(env.Timestamp)
 	if env.Type != "text" && env.Type != "reasoning" {
-		// Any non-delta event closes the current streaming text part.
+		// Any non-delta event closes the current streaming text part. Finish
+		// scanning any held marker before a following tool/model-turn event so
+		// step boundaries stay ordered before the activity that follows them.
 		s.flushText()
+		s.flushStepMarkers(ts)
 	}
 	switch env.Type {
 	case "step_start":
@@ -926,6 +981,12 @@ func (s *runStreamState) handleTextDelta(env ocEnvelope, ts time.Time, kind stri
 	if part == nil || part.Text == "" {
 		return
 	}
+	if kind == "text" {
+		// Feed raw text deltas even when a marker is split across part
+		// identities or delayed chunks; marker emission is independent of the
+		// coalesced display text events.
+		s.consumeStepMarkerText(part.Text, ts)
+	}
 	start := ""
 	if part.Time != nil {
 		start = strconv.FormatInt(int64(part.Time.Start), 10)
@@ -1007,6 +1068,161 @@ func (s *runStreamState) flushText() {
 		Name:     name,
 		Status:   status,
 		Text:     redact.Truncate(text, maxLen),
+		Reported: true,
+	})
+}
+
+type stepMarkerMatch struct {
+	start  int
+	end    int
+	action string
+	index  int
+}
+
+func stepMarkerAction(raw string) string {
+	upper := strings.ToUpper(strings.TrimSpace(raw))
+	switch {
+	case strings.Contains(upper, "START"), strings.Contains(upper, "BEGIN"),
+		strings.Contains(upper, "PROGRESS"), strings.Contains(upper, "RUNNING"):
+		return "start"
+	case strings.Contains(upper, "COMPLET"), strings.Contains(upper, "DONE"),
+		strings.Contains(upper, "END"), strings.Contains(upper, "FINISH"),
+		strings.Contains(upper, "CLOSE"), strings.Contains(upper, "SUCCESS"):
+		return "complete"
+	}
+	return ""
+}
+
+func findStepMarker(buf string) (stepMarkerMatch, bool) {
+	var best stepMarkerMatch
+	found := false
+	for _, pat := range stepMarkerPatterns {
+		pos := 0
+		for pos < len(buf) {
+			locs := pat.re.FindStringSubmatchIndex(buf[pos:])
+			if locs == nil || len(locs) <= pat.indexGroup+1 || len(locs) <= pat.actionGroup+1 {
+				break
+			}
+			action := stepMarkerAction(buf[pos+locs[pat.actionGroup] : pos+locs[pat.actionGroup+1]])
+			idxStart := pos + locs[pat.indexGroup]
+			idxEnd := pos + locs[pat.indexGroup+1]
+			// A leading '-' that is not acting as a separator after the action
+			// word (for example STEP_START:-1 or STEP_START -1) is a sign, not
+			// a positive step index. A hyphen style separator (STEP_START-1)
+			// is still tolerated.
+			negative := idxStart > 0 && buf[idxStart-1] == '-' && (idxStart < 2 || !isASCIIWordByte(buf[idxStart-2]))
+			idx, err := strconv.Atoi(buf[idxStart:idxEnd])
+			if action == "" || negative || err != nil || idx <= 0 {
+				// Skip only this occurrence; a later valid marker in the same
+				// buffer must still be discoverable.
+				advance := locs[0] + 1
+				if advance <= 0 {
+					advance = 1
+				}
+				pos += advance
+				continue
+			}
+			cand := stepMarkerMatch{start: pos + locs[0], end: pos + locs[1], action: action, index: idx}
+			if !found || cand.start < best.start || (cand.start == best.start && cand.end > best.end) {
+				best = cand
+				found = true
+			}
+			break
+		}
+	}
+	return best, found
+}
+
+func isASCIIWordByte(b byte) bool {
+	return b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+// consumeStepMarkerText appends a sanitized text delta and emits any complete
+// planned-step markers. A match ending at the buffer edge is held until the
+// next delta or explicit flush because a split index ("1" then "2") must not be
+// emitted as the wrong step.
+func (s *runStreamState) consumeStepMarkerText(text string, ts time.Time) {
+	if text == "" {
+		return
+	}
+	s.stepMarkerBuf += redact.StripANSI(text)
+	s.stepMarkerBuf = s.scanStepMarkers(s.stepMarkerBuf, ts, false)
+}
+
+// flushStepMarkers resolves a marker whose end coincides with a stream, text
+// part, or event boundary.
+func (s *runStreamState) flushStepMarkers(ts time.Time) {
+	if s.stepMarkerBuf == "" {
+		return
+	}
+	s.stepMarkerBuf = s.scanStepMarkers(s.stepMarkerBuf, ts, true)
+	s.stepMarkerBuf = ""
+}
+
+func (s *runStreamState) scanStepMarkers(buf string, ts time.Time, final bool) string {
+	for len(buf) > 0 {
+		m, ok := findStepMarker(buf)
+		if !ok {
+			if len(buf) > maxStepMarkerBufTail {
+				return buf[len(buf)-maxStepMarkerBufTail:]
+			}
+			return buf
+		}
+		if m.start > 0 {
+			buf = buf[m.start:]
+			m.end -= m.start
+			m.start = 0
+		}
+		if !final && m.end == len(buf) {
+			// The index may be split across deltas or followed by a closing
+			// delimiter in the next chunk; keep the candidate buffered.
+			return buf
+		}
+		if m.end < len(buf) && isASCIIWordByte(buf[m.end]) {
+			// e.g. STEP_START:1x is not a valid marker; resume searching
+			// after the start of this candidate.
+			buf = buf[1:]
+			continue
+		}
+		s.emitStepMarker(m.action, m.index, ts)
+		buf = buf[m.end:]
+	}
+	return ""
+}
+
+func (s *runStreamState) emitStepMarker(action string, idx int, ts time.Time) {
+	if idx <= 0 || action == "" {
+		return
+	}
+	if s.stepMarkerSeen == nil {
+		s.stepMarkerSeen = map[string]bool{}
+	}
+	key := action + ":" + strconv.Itoa(idx)
+	if s.stepMarkerSeen[key] {
+		return
+	}
+	s.stepMarkerSeen[key] = true
+	typ := event.StepStarted
+	status := "started"
+	verb := "started"
+	if action == "complete" {
+		typ = event.StepCompleted
+		status = "completed"
+		verb = "completed"
+	}
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	s.emitNormalized(event.Event{
+		ID:       "oc:planned_step:" + action + ":" + strconv.Itoa(idx),
+		Time:     ts,
+		Type:     typ,
+		Source:   "executor",
+		AgentID:  s.rootID,
+		Name:     "step",
+		Status:   status,
+		Text:     "planned step " + strconv.Itoa(idx) + " " + verb,
+		Data:     map[string]any{"index": idx, "kind": "planned_step", "source": "executor_marker"},
 		Reported: true,
 	})
 }

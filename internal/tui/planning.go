@@ -2468,7 +2468,20 @@ func (m *Model) startRun(tickSeq int) tea.Cmd {
 	steeringLaunch := m.steerFollowUp != "" || m.steerTarget != nil || m.steerWaitRunID != ""
 	m.runBase = git.Snapshot{}
 	m.stepBase = git.Snapshot{}
-	m.stepBases = map[string]git.Snapshot{}
+	if m.stepBases == nil {
+		m.stepBases = map[string]git.Snapshot{}
+	}
+	// Preserve snapshots for any other run whose step evidence is still
+	// draining while this run launches; refresh only this run's baseline.
+	delete(m.stepBases, run.ID)
+	if m.stepStarts != nil {
+		prefix := run.ID + ":"
+		for k := range m.stepStarts {
+			if strings.HasPrefix(k, prefix) {
+				delete(m.stepStarts, k)
+			}
+		}
+	}
 	if !demo {
 		m.runBase = git.Observe(context.Background(), run.Workspace)
 		m.stepBase = m.runBase
@@ -2591,7 +2604,10 @@ func (m *Model) ingestEvent(run *state.Run, e event.Event) tea.Cmd {
 		m.errMsg = ""
 	}
 	var stepCmd tea.Cmd
-	if e.Type == event.StepCompleted && !run.Demo && !state.IsModelTurn(e) {
+	if (e.Type == event.StepCompleted || e.Type == event.StepStarted) && !run.Demo && !state.IsModelTurn(e) {
+		// Completed boundaries queue Git evidence. A late explicit start that
+		// upgrades an already-completed implicit boundary reopens it in state,
+		// so it is also eligible for evidence collection.
 		if step := completedStepFor(run, e); step != nil {
 			stepCmd = m.enqueueStepEvidence(run, step)
 		}
@@ -2605,30 +2621,25 @@ func (m *Model) ingestEvent(run *state.Run, e event.Event) tea.Cmd {
 }
 
 // completedStepFor resolves the not-yet-finalized planned step boundary just
-// closed by a StepCompleted event, preferring an explicit numeric index.
+// closed (or reopened by an explicit start) by an event. Explicit numeric
+// indices are authoritative; malformed indices never fall back to an implicit
+// boundary and therefore cannot finalize a different step.
 func completedStepFor(run *state.Run, e event.Event) *state.StepBoundary {
 	if run == nil || len(run.Steps) == 0 {
 		return nil
 	}
-	idx := 0
-	if e.Data != nil {
-		switch v := e.Data["index"].(type) {
-		case int:
-			idx = v
-		case int64:
-			idx = int(v)
-		case float64:
-			idx = int(v)
-		}
+	idx, explicit, malformed := state.StepIndexFromEvent(e)
+	if malformed {
+		return nil
 	}
-	if idx > 0 {
+	if explicit {
 		if step := run.StepByIndex(idx); step != nil && step.Status == "completed" && step.FinalizedAt.IsZero() {
 			return step
 		}
 		return nil
 	}
 	for i := len(run.Steps) - 1; i >= 0; i-- {
-		if run.Steps[i].Status == "completed" && run.Steps[i].FinalizedAt.IsZero() {
+		if run.Steps[i].Status == "completed" && !run.Steps[i].Explicit && run.Steps[i].FinalizedAt.IsZero() {
 			return &run.Steps[i]
 		}
 	}
@@ -2681,15 +2692,26 @@ func (m *Model) startNextStepEvidence() tea.Cmd {
 		delete(m.stepPendingKeys, stepKey(task.runID, task.index))
 		return m.startNextStepEvidence()
 	}
+	key := stepKey(task.runID, task.index)
 	step := run.StepByIndex(task.index)
 	if step == nil {
-		delete(m.stepPendingKeys, stepKey(task.runID, task.index))
+		delete(m.stepPendingKeys, key)
 		return m.startNextStepEvidence()
 	}
 	m.stepEvidenceBusy = true
-	before, ok := m.stepBases[run.ID]
+	// Reopened boundaries (for example an implicit boundary upgraded by a
+	// late explicit marker) reuse the baseline observed before the boundary
+	// first started, so their changes are not lost to the earlier skip pass.
+	if m.stepStarts == nil {
+		m.stepStarts = map[string]git.Snapshot{}
+	}
+	before, ok := m.stepStarts[key]
 	if !ok {
-		before = m.stepBase
+		before, ok = m.stepBases[run.ID]
+		if !ok {
+			before = m.stepBase
+		}
+		m.stepStarts[key] = before
 	}
 	spec := app.StepSpec{
 		Workspace: run.Workspace,
@@ -2744,6 +2766,19 @@ func (m *Model) applyStepEvidenceMsg(msg stepEvidenceMsg) tea.Cmd {
 	}
 	if run != nil {
 		if step := run.StepByIndex(msg.index); step != nil {
+			if !msg.ev.Explicit && step.Explicit && step.Commit == "" {
+				// The boundary was explicitly correlated while this implicit
+				// evidence pass was in flight. Discard the skip observation,
+				// keep the original baseline, and re-collect as explicit ahead
+				// of any later queued boundaries.
+				m.stepPendingKeys[key] = true
+				task := stepEvidenceTask{runID: run.ID, index: step.Index}
+				m.stepQueue = append([]stepEvidenceTask{task}, m.stepQueue...)
+				if next := m.startNextStepEvidence(); next != nil {
+					return next
+				}
+				return nil
+			}
 			app.ApplyStepEvidence(run, step, msg.ev)
 			if m.stepBases == nil {
 				m.stepBases = map[string]git.Snapshot{}
@@ -2751,6 +2786,9 @@ func (m *Model) applyStepEvidenceMsg(msg stepEvidenceMsg) tea.Cmd {
 			m.stepBases[run.ID] = msg.ev.After
 			if m.activeRun != nil && m.activeRun.ID == run.ID {
 				m.stepBase = msg.ev.After
+			}
+			if step.Explicit && m.stepStarts != nil {
+				delete(m.stepStarts, key)
 			}
 			run.Summary = run.BuildSummary(m.now())
 			if m.run != nil && m.run.ID == run.ID {
@@ -2789,6 +2827,26 @@ func cloneRunForFinalize(r *state.Run) *state.Run {
 	return &cp
 }
 
+// enqueuePendingStepEvidence queues every completed boundary that still needs
+// evidence collection, preserving observed slice order so snapshots chain in the
+// order boundaries were observed.
+func (m *Model) enqueuePendingStepEvidence(run *state.Run) tea.Cmd {
+	if run == nil {
+		return nil
+	}
+	var first tea.Cmd
+	for i := range run.Steps {
+		step := &run.Steps[i]
+		if step.Status != "completed" || !step.FinalizedAt.IsZero() {
+			continue
+		}
+		if cmd := m.enqueueStepEvidence(run, step); cmd != nil && first == nil {
+			first = cmd
+		}
+	}
+	return first
+}
+
 func (m *Model) maybeFinalizeRun() tea.Cmd {
 	if m.finalizing {
 		return nil
@@ -2796,14 +2854,22 @@ func (m *Model) maybeFinalizeRun() tea.Cmd {
 	if m.pendingResult == nil || !m.eventsClosed {
 		return nil
 	}
-	if m.stepEvidenceBusy || len(m.stepQueue) > 0 || m.pendingResult == nil {
-		return nil
-	}
 	run := m.activeRun
 	if run == nil {
 		run = m.run
 	}
 	if run == nil {
+		return nil
+	}
+	// Serialize any completed-but-unfinalized boundaries before finalization
+	// so per-step evidence and commits always precede trailing-run commits,
+	// even if a boundary was reopened or its event was missed by the queue.
+	if !run.Demo {
+		if cmd := m.enqueuePendingStepEvidence(run); cmd != nil {
+			return cmd
+		}
+	}
+	if m.stepEvidenceBusy || len(m.stepQueue) > 0 {
 		return nil
 	}
 	res := *m.pendingResult

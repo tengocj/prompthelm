@@ -89,14 +89,22 @@ approval, and reports only observed evidence from OpenCode and Git.
    `step_start`/`step_finish` events are recorded as model turns
    (`Run.ModelTurns`, usage merged into `Run.Usage`) and never create or complete
    planned `Run.Steps`; planned step completion requires an explicitly
-   correlated index boundary. Scoped session totals are attached separately.
+   correlated index boundary. The rendered brief instructs the executor to
+   report standalone `[[PROMPTHELM_STEP_START:<n>]]` /
+   `[[PROMPTHELM_STEP_COMPLETE:<n>]]` markers, which the streaming adapter
+   parses tolerantly into explicit indexed boundary events (including across
+   fragmented output) and dedupes. Scoped session totals are attached
+   separately.
 6. **Finalization** — for real runs, Git is observed against the pre-run
    snapshot: commits since base and working-tree changes are recorded as
    Git-verified. With Git policy `off` only observation happens; `end` commits
    remaining non-pre-existing changed paths after a completed run; `step`
    commits only at explicitly correlated, verified step boundaries (isolating
    newly changed paths and recording a visible skip reason for implicit or
-   ambiguous evidence) and commits trailing changes at finalization. Executor
+   ambiguous evidence) after pending boundary evidence is serialized, and
+   commits trailing changes at finalization. Steps with no new changes complete
+   without empty commits; duplicate, out-of-order, and malformed boundaries are
+   handled idempotently. Executor
    commits are reconciled/deduped with trigger tags (`executor`, `auto-step`,
    `auto-end`), pre-existing dirty paths are never swept in, failed auto-commits
    restore the index and surface the error, and committed paths keep their

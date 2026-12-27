@@ -689,3 +689,115 @@ func TestDetectReportedTestOnlyRecognizesRealTestRuns(t *testing.T) {
 		}
 	}
 }
+
+func TestRunnerParsesPlannedStepMarkersTolerantly(t *testing.T) {
+	stream := strings.Join([]string{
+		`{"type":"step_start","timestamp":1700000000000,"sessionID":"ses-m","part":{"id":"p0","sessionID":"ses-m"}}`,
+		`{"type":"text","timestamp":1700000000001,"sessionID":"ses-m","part":{"id":"t1","messageID":"m1","text":"Starting [[PROMPTHELM_STEP_"}}`,
+		`{"type":"text","timestamp":1700000000002,"sessionID":"ses-m","part":{"id":"t1","messageID":"m1","text":"START:1]] now"}}`,
+		// Duplicate canonical start is suppressed.
+		`{"type":"text","timestamp":1700000000003,"sessionID":"ses-m","part":{"id":"t1","messageID":"m1","text":"\n[[PROMPTHELM_STEP_START:1]]\n"}}`,
+		// Malformed indices must be ignored rather than becoming step 0 or 1.
+		`{"type":"text","timestamp":1700000000004,"sessionID":"ses-m","part":{"id":"t1","messageID":"m1","text":" [[STEP_START:0]] [[PROMPTHELM_STEP_START:-4]] [[STEP_START:1x]] "}}`,
+		`{"type":"text","timestamp":1700000000005,"sessionID":"ses-m","part":{"id":"t1","messageID":"m1","text":"[[PROMPTHELM_STEP_COMPLETE:1]]"}}`,
+		`{"type":"tool_use","timestamp":1700000000006,"sessionID":"ses-m","part":{"id":"call-1","tool":"bash","state":{"status":"completed","input":{"command":"true"},"output":"ok"}}}`,
+		// Plain stdout marker lines are also explicit boundaries.
+		`[[PROMPTHELM_STEP_START:4]] plain stdout`,
+		// A marker split across deltas including a multi-digit index.
+		`{"type":"text","timestamp":1700000000008,"sessionID":"ses-m","part":{"id":"t2","messageID":"m1","text":"step done [[prompthelm_step_complete:1"}}`,
+		`{"type":"text","timestamp":1700000000009,"sessionID":"ses-m","part":{"id":"t2","messageID":"m1","text":"2]] trailing"}}`,
+		// Index-before-action variant and a standalone line variant.
+		`{"type":"text","timestamp":1700000000010,"sessionID":"ses-m","part":{"id":"t3","messageID":"m1","text":"PROMPTHELM_STEP_3_START\nSTEP_COMPLETE:3\n"}}`,
+		// A marker at the very end of a text delta is held until the next
+		// boundary/EOF so split indices are not emitted too early.
+		`{"type":"text","timestamp":1700000000011,"sessionID":"ses-m","part":{"id":"t4","messageID":"m1","text":"[[PROMPTHELM_STEP_COMPLETE:5]]"}}`,
+		`{"type":"step_finish","timestamp":1700000000012,"sessionID":"ses-m","part":{"id":"p0","reason":"stop","tokens":{"input":7,"output":3,"total":10}}}`,
+	}, "\n") + "\n"
+	streamPath := filepath.Join(t.TempDir(), "markers.jsonl")
+	if err := os.WriteFile(streamPath, []byte(stream), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, path := writeFakeOpenCode(t, `cat "$FAKE_STREAM"; exit 0`)
+	t.Setenv("FAKE_STREAM", streamPath)
+	var events []event.Event
+	runner := &Runner{Path: path, Flags: fakeCapabilities()}
+	res := runner.Run(context.Background(), RunRequest{RunID: "run-markers", Prompt: "x", Workspace: t.TempDir(), OnEvent: func(e event.Event) { events = append(events, e) }})
+	if !res.Completed || res.Error != "" || res.Incomplete {
+		t.Fatalf("result=%+v", res)
+	}
+	type marker struct {
+		action string
+		index  int
+	}
+	var got []marker
+	seenIDs := map[string]bool{}
+	finishAt := -1
+	for i, e := range events {
+		if e.ID != "" {
+			if seenIDs[e.ID] {
+				t.Fatalf("duplicate event ID %q", e.ID)
+			}
+			seenIDs[e.ID] = true
+		}
+		if e.Type == event.StepCompleted && state.IsModelTurn(e) {
+			finishAt = i
+			continue
+		}
+		if e.Type != event.StepStarted && e.Type != event.StepCompleted {
+			continue
+		}
+		if state.IsModelTurn(e) {
+			continue
+		}
+		if got, _ := e.Data["kind"].(string); got != "planned_step" {
+			t.Fatalf("non-model step without planned metadata: %+v", e)
+		}
+		idx, ok := e.Data["index"].(int)
+		if !ok || idx <= 0 {
+			t.Fatalf("marker index not a positive int: %#v", e.Data)
+		}
+		action := "start"
+		if e.Type == event.StepCompleted {
+			action = "complete"
+		}
+		got = append(got, marker{action: action, index: idx})
+		// Marker events are emitted before the following model-turn finish.
+		if finishAt >= 0 {
+			t.Fatalf("marker emitted after model turn finish: %+v", e)
+		}
+	}
+	want := []marker{
+		{"start", 1},
+		{"complete", 1},
+		{"start", 4},
+		{"complete", 12},
+		{"start", 3},
+		{"complete", 3},
+		{"complete", 5},
+	}
+	// Ordering is by stream position: plain stdout step 4 occurs before the
+	// split complete 12, and step 3 variants after that.
+	if len(got) != len(want) {
+		t.Fatalf("markers=%v want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("markers=%v want %v", got, want)
+		}
+	}
+	// Feed into state: explicit steps are recorded once and marked explicit.
+	r := state.NewRun("run-markers", time.Now().UTC())
+	for _, e := range events {
+		r.Append(e, 1000)
+	}
+	for _, idx := range []int{1, 3, 4, 5, 12} {
+		step := r.StepByIndex(idx)
+		if step == nil || !step.Explicit {
+			t.Fatalf("step %d not explicit in state: %+v", idx, step)
+		}
+	}
+	r.Append(events[len(events)-1], 1000)
+	if r.ModelTurns != 1 {
+		t.Fatalf("model turns counted wrong: %d", r.ModelTurns)
+	}
+}

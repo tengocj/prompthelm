@@ -327,3 +327,145 @@ func TestGitPoliciesCommitSubdirectoryWorkspaceSafely(t *testing.T) {
 		})
 	}
 }
+
+func TestStepEvidenceExplicitReopenNoEmptyCommitTrailingAndPreexisting(t *testing.T) {
+	ws := newRepo(t)
+	svc := policyService(t, ws)
+	// Pre-existing user work must survive both step and trailing commits.
+	if err := os.WriteFile(filepath.Join(ws, "b.txt"), []byte("user pre-existing\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := git.Observe(context.Background(), ws)
+	r := policyRun(svc, ws, before, settings.GitPolicyStep)
+	r.Brief.Steps = []string{"implement", "verify"}
+
+	// An implicit completion is observed (and skipped), then upgraded by a late
+	// explicit boundary; finalization reopens and commits from the original baseline.
+	if err := os.WriteFile(filepath.Join(ws, "one.txt"), []byte("step one\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "b.txt"), []byte("user pre-existing\nrun addition\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.Append(event.Event{ID: "imp-start", Time: time.Now(), Type: event.StepStarted, AgentID: "root", Name: "step", Status: "started"}, 100)
+	r.Append(event.Event{ID: "imp-complete", Time: time.Now(), Type: event.StepCompleted, AgentID: "root", Name: "step", Status: "completed"}, 100)
+	step1 := r.StepByIndex(1)
+	if step1 == nil || step1.Explicit {
+		t.Fatalf("implicit step setup wrong: %+v", step1)
+	}
+	base := svc.FinalizeStep(context.Background(), r, step1, before)
+	if step1.Commit != "" || len(r.Commits) != 0 || step1.SkipReason == "" || step1.FinalizedAt.IsZero() {
+		t.Fatalf("implicit boundary evidence wrong: step=%+v commits=%+v", step1, r.Commits)
+	}
+	r.Append(event.Event{ID: "explicit-start", Time: time.Now(), Type: event.StepStarted, AgentID: "root", Name: "step", Status: "started", Data: map[string]any{"index": 1, "kind": "planned_step"}}, 100)
+	r.Append(event.Event{ID: "explicit-complete", Time: time.Now(), Type: event.StepCompleted, AgentID: "root", Name: "step", Status: "completed", Data: map[string]any{"index": 1, "kind": "planned_step"}}, 100)
+	step1 = r.StepByIndex(1)
+	if step1 == nil || !step1.Explicit || !step1.FinalizedAt.IsZero() || step1.Label != "implement" {
+		t.Fatalf("late explicit correlation did not reopen step: %+v", step1)
+	}
+	// Use the original pre-boundary baseline so the skipped step changes are
+	// still observed and committed at the explicit boundary.
+	base = svc.FinalizeStep(context.Background(), r, step1, before)
+	if step1.Commit == "" || len(r.Commits) != 1 || r.Commits[0].Trigger != "auto-step" || r.Commits[0].Step != 1 {
+		t.Fatalf("explicit reopened step commit wrong: step=%+v commits=%+v err=%q", step1, r.Commits, r.Error)
+	}
+	if step1.SkipReason != "" {
+		t.Fatalf("stale implicit skip reason remained after explicit commit: %q", step1.SkipReason)
+	}
+	status := gitRun(t, ws, "status", "--porcelain")
+	if strings.Contains(status, "one.txt") || !strings.Contains(status, "b.txt") {
+		t.Fatalf("explicit reopen commit touched wrong paths: %q", status)
+	}
+	// Re-applying duplicate evidence for the finalized boundary is idempotent.
+	dupEv := CollectStepEvidence(context.Background(), StepSpec{Workspace: ws, BaseHead: r.BaseHead, Subject: "Policy work", Policy: settings.GitPolicyStep, StepIndex: 1, StepLabel: step1.Label, Explicit: true, AllowAuto: true, Before: base})
+	ApplyStepEvidence(r, step1, dupEv)
+	if len(r.Commits) != 1 || step1.Commit == "" {
+		t.Fatalf("duplicate evidence duplicated commit: step=%+v commits=%+v", step1, r.Commits)
+	}
+
+	// Step 2 completes with no file changes and must not create an empty commit.
+	r.Append(event.Event{ID: "s2-start", Time: time.Now(), Type: event.StepStarted, AgentID: "root", Name: "verify", Status: "started", Data: map[string]any{"index": 2}}, 100)
+	r.Append(event.Event{ID: "s2-complete", Time: time.Now(), Type: event.StepCompleted, AgentID: "root", Name: "verify", Status: "completed", Data: map[string]any{"index": 2}}, 100)
+	step2 := r.StepByIndex(2)
+	base = svc.FinalizeStep(context.Background(), r, step2, base)
+	if step2.Commit != "" || len(r.Commits) != 1 || step2.FinalizedAt.IsZero() || !step2.Verified {
+		t.Fatalf("no-change step produced empty/incorrect evidence: step=%+v commits=%+v", step2, r.Commits)
+	}
+
+	// Work after the last boundary is committed separately at finalization.
+	if err := os.WriteFile(filepath.Join(ws, "trailing.txt"), []byte("trailing\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svc.FinalizeRunFrom(context.Background(), r, executor.RunResult{ExitCode: 0, Completed: true}, before)
+	if r.Status != state.StatusCompleted || len(r.Commits) != 2 {
+		t.Fatalf("finalization commits wrong: status=%s commits=%+v err=%q", r.Status, r.Commits, r.Error)
+	}
+	var stepHash, endHash string
+	for _, c := range r.Commits {
+		switch c.Trigger {
+		case "auto-step":
+			stepHash = c.Hash
+		case "auto-end":
+			endHash = c.Hash
+		}
+	}
+	if stepHash == "" || endHash == "" || stepHash == endHash {
+		t.Fatalf("step/trailing commits not distinct: %+v", r.Commits)
+	}
+	stepFiles := gitRun(t, ws, "show", "--name-only", "--format=", stepHash)
+	endFiles := gitRun(t, ws, "show", "--name-only", "--format=", endHash)
+	if strings.TrimSpace(stepFiles) != "one.txt" || strings.TrimSpace(endFiles) != "trailing.txt" {
+		t.Fatalf("commit isolation wrong: step=%q end=%q", stepFiles, endFiles)
+	}
+	status = gitRun(t, ws, "status", "--porcelain")
+	if strings.Contains(status, "one.txt") || strings.Contains(status, "trailing.txt") || !strings.Contains(status, "b.txt") {
+		t.Fatalf("final working tree wrong: %q", status)
+	}
+	if r.Summary == nil || len(r.Summary.Commits) != 2 {
+		t.Fatalf("summary commits wrong: %+v", r.Summary)
+	}
+}
+
+func TestStepEvidenceCommitFailureIsVisibleAndPreservesTree(t *testing.T) {
+	ws := newRepo(t)
+	svc := policyService(t, ws)
+	// Stage a pre-existing user change that a failed step commit must preserve.
+	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("user staged\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitRun(t, ws, "add", "a.txt")
+	before := git.Observe(context.Background(), ws)
+	r := policyRun(svc, ws, before, settings.GitPolicyStep)
+	if err := os.WriteFile(filepath.Join(ws, "failed.txt"), []byte("needs commit\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	branch := gitRun(t, ws, "symbolic-ref", "--short", "HEAD")
+	lock := filepath.Join(ws, ".git", "refs", "heads", branch+".lock")
+	if err := os.WriteFile(lock, []byte("locked"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.Append(event.Event{ID: "fail-start", Time: time.Now(), Type: event.StepStarted, AgentID: "root", Name: "implement", Status: "started", Data: map[string]any{"index": 1}}, 100)
+	r.Append(event.Event{ID: "fail-complete", Time: time.Now(), Type: event.StepCompleted, AgentID: "root", Name: "implement", Status: "completed", Data: map[string]any{"index": 1}}, 100)
+	step := r.StepByIndex(1)
+	ev := CollectStepEvidence(context.Background(), StepSpec{Workspace: ws, BaseHead: r.BaseHead, Subject: "Policy work", Policy: settings.GitPolicyStep, StepIndex: 1, StepLabel: "implement", Explicit: true, AllowAuto: true, Before: before})
+	ApplyStepEvidence(r, step, ev)
+	if ev.AutoCommitError == "" {
+		t.Fatalf("expected forced commit failure: %+v", ev)
+	}
+	if step.Commit != "" || step.Source != "auto-commit failed" || step.FinalizedAt.IsZero() || !strings.Contains(r.Error, "step auto-commit failed") {
+		t.Fatalf("commit failure not recorded on step/run: step=%+v err=%q", step, r.Error)
+	}
+	if len(r.Commits) != 0 {
+		t.Fatalf("failed commit fabricated commit evidence: %+v", r.Commits)
+	}
+	status := gitRun(t, ws, "status", "--porcelain")
+	staged := gitRun(t, ws, "diff", "--cached", "--name-only")
+	if !strings.Contains(status, "a.txt") || !strings.Contains(status, "?? failed.txt") || strings.TrimSpace(staged) != "a.txt" {
+		t.Fatalf("failed commit did not preserve index/worktree: status=%q staged=%q", status, staged)
+	}
+	s := r.BuildSummary(time.Now())
+	if !strings.Contains(strings.Join(s.Remaining, "\n"), "step auto-commit failed (implement)") {
+		t.Fatalf("summary missing failed step evidence: %+v", s.Remaining)
+	}
+	_ = os.Remove(lock)
+}

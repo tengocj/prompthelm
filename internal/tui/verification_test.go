@@ -145,6 +145,17 @@ case "$1" in
       done
       exit 0
     fi
+    if [ "$mode" = "steps" ]; then
+      printf '\n// verify step run %s\n' "$n" >> calc.go
+      printf '{"type":"step_start","timestamp":1700000000000,"sessionID":"%s","part":{"id":"p1","sessionID":"%s"}}\n' "$sid" "$sid"
+      printf '{"type":"text","timestamp":1700000000001,"sessionID":"%s","part":{"id":"t1","messageID":"m1","text":"Begin [[PROMPTHELM_STEP_"}}\n' "$sid"
+      printf '{"type":"text","timestamp":1700000000002,"sessionID":"%s","part":{"id":"t1","messageID":"m1","text":"START:1]] "}}\n' "$sid"
+      printf '{"type":"text","timestamp":1700000000003,"sessionID":"%s","part":{"id":"t1","messageID":"m1","text":"[[PROMPTHELM_STEP_COMPLETE:1]]"}}\n' "$sid"
+      printf 'step two run %s\n' "$n" > "step-two-$n.txt"
+      printf '{"type":"text","timestamp":1700000000004,"sessionID":"%s","part":{"id":"t2","messageID":"m1","text":"[[PROMPTHELM_STEP_START:2]] [[PROMPTHELM_STEP_COMPLETE:2]]"}}\n' "$sid"
+      printf '{"type":"step_finish","timestamp":1700000000005,"sessionID":"%s","part":{"id":"p1","reason":"stop","cost":0.03,"tokens":{"input":20,"output":8,"total":28}}}\n' "$sid"
+      exit 0
+    fi
     deny="${VERIFY_OC_DENY:-1}"
     if [ "$mode" = "denied" ] && [ "$deny" = "1" ]; then
       printf '%s\n' 'permission requested but auto-rejected in non-interactive mode' >&2
@@ -503,6 +514,79 @@ func TestVerificationHandsFreeFakeClaudeAutoFlowAndExactBytes(t *testing.T) {
 	}
 	if m.Mode() == ModeApproval {
 		t.Fatal("hands-free handed control back to manual approval")
+	}
+}
+
+func TestVerificationOpenCodeMarkersCommitExplicitStepsRepeatedly(t *testing.T) {
+	m, ws := setupVerifyModel(t, settings.PlannerCodex, "planner-model-a", "provider-a/model-a", "build", func(s *settings.Settings) {
+		s.GitPolicy = settings.GitPolicyStep
+		s.AutoCommit = true
+		s.HandsFree = true
+	})
+	t.Setenv("VERIFY_OC_MODE", "steps")
+	runOnce := func() *state.Run {
+		t.Helper()
+		send(m, "add a guarded divide helper")
+		sendAndPump(m, "enter")
+		if m.Mode() != ModeRunning {
+			t.Fatalf("steps flow mode=%s err=%q view:\n%s", m.Mode(), m.errMsg, plainView(m))
+		}
+		run := m.Run()
+		if run == nil || run.Status != state.StatusCompleted {
+			t.Fatalf("marker run did not complete: %+v", run)
+		}
+		if len(run.Steps) != 2 {
+			t.Fatalf("expected two explicit planned steps, got %+v", run.Steps)
+		}
+		for i, step := range run.Steps {
+			idx := i + 1
+			if step.Index != idx || !step.Explicit || step.Status != "completed" || step.FinalizedAt.IsZero() || !step.Verified {
+				t.Fatalf("planned step %d wrong: %+v", idx, step)
+			}
+		}
+		if run.Steps[0].Commit == "" || run.Steps[1].Commit != "" {
+			t.Fatalf("step commits wrong (step2 had no changes): steps=%+v", run.Steps)
+		}
+		if len(run.Commits) != 1 || run.Commits[0].Trigger != "auto-step" || run.Commits[0].Step != 1 {
+			t.Fatalf("run commits wrong: %+v", run.Commits)
+		}
+		if run.Summary == nil || strings.Contains(strings.Join(run.Summary.Completed, "\n"), "no explicit step boundaries") {
+			t.Fatalf("summary missing explicit boundary evidence: %+v", run.Summary)
+		}
+		if len(run.Summary.Commits) != 1 {
+			t.Fatalf("summary commit evidence wrong: %+v", run.Summary.Commits)
+		}
+		return run
+	}
+	first := runOnce()
+	// Re-run the same multi-step workflow from the home composer; each run must
+	// produce its own explicit boundaries and isolated step commit.
+	sendAndPump(m, "esc")
+	if m.Mode() != ModeHome {
+		t.Fatalf("esc after finalized run mode=%s want compose", m.Mode())
+	}
+	sendAndPump(m, "ctrl+u")
+	second := runOnce()
+	if second.ID == first.ID {
+		t.Fatalf("second run reused run id %q", second.ID)
+	}
+	if second.Commits[0].Hash == first.Commits[0].Hash {
+		t.Fatalf("second run did not create a distinct commit: %+v %+v", first.Commits, second.Commits)
+	}
+	if first.Commits[0].Hash == "" || second.Steps[0].Commit != second.Commits[0].Hash {
+		t.Fatalf("step commit linkage wrong: first=%+v second=%+v", first.Commits, second.Steps)
+	}
+	status := gitStatusForVerify(t, ws)
+	if strings.TrimSpace(status) != "" {
+		t.Fatalf("working tree not clean after marker runs: %q", status)
+	}
+	cmd := exec.Command("git", "-C", ws, "log", "--format=%s")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git log: %v\n%s", err, out)
+	}
+	if count := strings.Count(string(out), "step 1:"); count != 2 {
+		t.Fatalf("expected two per-step commits, got %d in:\n%s", count, out)
 	}
 }
 

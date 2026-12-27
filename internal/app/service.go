@@ -509,6 +509,10 @@ type StepEvidence struct {
 	SkippedPaths    []string
 	GitError        string
 	Now             time.Time
+	// Explicit records whether this evidence was collected for an explicitly
+	// correlated boundary. Callers use it to detect a boundary upgraded while
+	// collection was in flight.
+	Explicit bool
 }
 
 // CollectStepEvidence observes Git and optionally creates a step commit
@@ -519,7 +523,7 @@ func CollectStepEvidence(ctx context.Context, spec StepSpec) StepEvidence {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	ev := StepEvidence{Now: now}
+	ev := StepEvidence{Now: now, Explicit: spec.Explicit}
 	before := spec.Before
 	if before.HeadFull == "" && before.Head != "" {
 		before.HeadFull = before.Head
@@ -627,17 +631,30 @@ func ApplyStepEvidence(r *state.Run, step *state.StepBoundary, ev StepEvidence) 
 	if r == nil || step == nil {
 		return
 	}
-	already := !step.FinalizedAt.IsZero() || step.Verified
-	mergeStep := func() {
-		if !already {
-			step.ChangedFiles = mergeChangedFiles(step.ChangedFiles, ev.Changed)
-		}
-		for _, c := range ev.ObservedCommits {
-			r.AddCommit(c)
-			addStepCommit(step, c)
+	// FinalizedAt is the idempotency marker: evidence for an already finalized
+	// step may still reconcile late commits, but must not re-merge observations
+	// or restart finalization. A step reopened for explicit correlation has a
+	// zero FinalizedAt and is eligible again.
+	already := !step.FinalizedAt.IsZero()
+	if !already {
+		// A fresh finalization (including an explicit re-finalization after an
+		// implicit boundary was reopened) replaces prior boundary observations
+		// and skip metadata instead of leaving stale evidence behind. Duplicate
+		// evidence for an already finalized step continues to reconcile below.
+		step.ChangedFiles = mergeChangedFiles(nil, ev.Changed)
+		step.SkipReason = ev.SkipReason
+		step.SkippedPaths = appendUnique(nil, ev.SkippedPaths...)
+		if step.Source == "auto-commit failed" {
+			step.Source = ""
+			if strings.HasPrefix(r.Error, "step auto-commit failed:") {
+				r.Error = ""
+			}
 		}
 	}
-	mergeStep()
+	for _, c := range ev.ObservedCommits {
+		r.AddCommit(c)
+		addStepCommit(step, c)
+	}
 	r.ChangedFiles = mergeChangedFiles(r.ChangedFiles, ev.Changed)
 	if ev.GitError != "" {
 		if r.GitEvidenceError == "" {
@@ -646,26 +663,29 @@ func ApplyStepEvidence(r *state.Run, step *state.StepBoundary, ev StepEvidence) 
 			r.GitEvidenceError += "; " + ev.GitError
 		}
 	}
-	if ev.SkipReason != "" && step.SkipReason == "" {
-		step.SkipReason = ev.SkipReason
-	}
-	step.SkippedPaths = appendUnique(step.SkippedPaths, ev.SkippedPaths...)
 	if ev.AutoCommit != nil && step.Commit == "" {
 		c := *ev.AutoCommit
 		r.AutoCommitted = true
 		r.AddCommit(c)
 		addStepCommit(step, c)
 		step.Commit = c.Hash
+		if step.Source == "auto-commit failed" {
+			step.Source = ""
+		}
 		markCommitted(r, step, ev.CommittedPaths, c.Hash)
 	}
-	if ev.AutoCommitError != "" {
+	if ev.AutoCommitError != "" && step.Commit == "" {
 		r.Error = "step auto-commit failed: " + ev.AutoCommitError
 		r.AutoCommitted = false
 		step.Source = "auto-commit failed"
 	}
 	if !already {
 		step.Verified = ev.After.IsRepo || step.Verified
-		step.FinalizedAt = ev.Now
+		now := ev.Now
+		if now.IsZero() {
+			now = time.Now().UTC()
+		}
+		step.FinalizedAt = now
 	}
 }
 

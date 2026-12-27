@@ -5,6 +5,7 @@ package state
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -882,35 +883,46 @@ func (r *Run) applySideEffects(e event.Event) {
 			r.liveModelTurnEvent(e)
 			return
 		}
-		label := strings.TrimSpace(e.Name)
-		if label == "" || label == "step" {
-			label = strings.TrimSpace(e.Text)
+		idx, explicit, malformed := StepIndexFromEvent(e)
+		if malformed {
+			// An explicitly supplied but malformed step index must not be
+			// confused with an implicit boundary or complete another step.
+			return
 		}
-		idx := 0
-		explicit := false
-		if n, ok := dataInt(e.Data, "index"); ok && n > 0 {
-			idx = n
-			explicit = true
-		}
-		if idx > 0 {
+		label := r.stepLabelForEvent(e, idx, explicit)
+		if explicit {
 			// Explicit indices are authoritative: never reuse a different
-			// step's boundary for an unknown explicit index.
+			// step's boundary for an unknown explicit index. Duplicate and
+			// late starts are idempotent and never regress a completed step.
 			if step := r.stepByIndex(idx); step != nil {
-				if step.StartedAt.IsZero() {
+				if !e.Time.IsZero() && (step.StartedAt.IsZero() || e.Time.Before(step.StartedAt)) {
+					step.StartedAt = e.Time
+				} else if step.StartedAt.IsZero() {
 					step.StartedAt = e.Time
 				}
-				if label != "" {
+				if label != "" && (step.Label == "" || !step.Explicit) {
 					step.Label = label
 				}
+				upgraded := !step.Explicit
+				step.Explicit = true
 				if step.Status == "" {
 					step.Status = "started"
 				}
+				if upgraded && step.Status == "completed" && !step.FinalizedAt.IsZero() {
+					// An implicit completed/finalized boundary became explicit;
+					// allow the explicit boundary to collect evidence.
+					step.FinalizedAt = time.Time{}
+					step.Verified = false
+				}
 				return
 			}
-		} else if n := len(r.Steps); n > 0 {
+			r.Steps = append(r.Steps, StepBoundary{Index: idx, Label: label, Status: "started", StartedAt: e.Time, Explicit: true})
+			return
+		}
+		if n := len(r.Steps); n > 0 {
 			last := &r.Steps[n-1]
 			if last.Status == "started" && !last.Explicit {
-				if last.StartedAt.IsZero() {
+				if last.StartedAt.IsZero() || (!e.Time.IsZero() && e.Time.Before(last.StartedAt)) {
 					last.StartedAt = e.Time
 				}
 				if label != "" {
@@ -922,7 +934,7 @@ func (r *Run) applySideEffects(e event.Event) {
 		} else {
 			idx = 1
 		}
-		r.Steps = append(r.Steps, StepBoundary{Index: idx, Label: label, Status: "started", StartedAt: e.Time, Explicit: explicit})
+		r.Steps = append(r.Steps, StepBoundary{Index: idx, Label: label, Status: "started", StartedAt: e.Time, Explicit: false})
 	case event.StepCompleted:
 		if IsModelTurn(e) {
 			r.liveModelTurnEvent(e)
@@ -931,21 +943,18 @@ func (r *Run) applySideEffects(e event.Event) {
 			}
 			return
 		}
-		label := strings.TrimSpace(e.Name)
-		if label == "" || label == "step" {
-			label = strings.TrimSpace(e.Text)
+		idx, explicit, malformed := StepIndexFromEvent(e)
+		if malformed {
+			if e.Usage != nil {
+				r.Usage.Merge(*e.Usage)
+			}
+			return
 		}
-		idx := 0
-		explicit := false
-		if n, ok := dataInt(e.Data, "index"); ok && n > 0 {
-			idx = n
-			explicit = true
-		}
+		label := r.stepLabelForEvent(e, idx, explicit)
 		var step *StepBoundary
-		if idx > 0 {
+		if explicit {
 			step = r.stepByIndex(idx)
-		}
-		if step == nil && !explicit {
+		} else {
 			// An uncorrelated completion only closes an implicit step. Never
 			// let a generic completion close an explicitly indexed step and
 			// turn it into a step-commit trigger.
@@ -956,29 +965,45 @@ func (r *Run) applySideEffects(e event.Event) {
 				}
 			}
 		}
-		if step == nil {
-			if idx == 0 {
+		newBoundary := step == nil
+		usageNew := newBoundary
+		if newBoundary {
+			if !explicit {
 				idx = r.nextStepIndex()
 			}
-			r.Steps = append(r.Steps, StepBoundary{Index: idx, Label: label, Status: "completed", StartedAt: e.Time, CompletedAt: e.Time, Explicit: explicit})
+			// A completion-only explicit boundary does not fabricate a start
+			// timestamp; a delayed matching start can fill it in later.
+			r.Steps = append(r.Steps, StepBoundary{Index: idx, Label: label, Status: "completed", CompletedAt: e.Time, Explicit: explicit})
 			step = &r.Steps[len(r.Steps)-1]
 		} else {
-			if label != "" {
+			wasCompleted := step.Status == "completed"
+			if label != "" && (step.Label == "" || step.Label == "step" || explicit) {
 				step.Label = label
 			}
 			step.Status = "completed"
-			if step.CompletedAt.IsZero() || e.Time.Before(step.CompletedAt) {
+			if step.CompletedAt.IsZero() || (!e.Time.IsZero() && e.Time.Before(step.CompletedAt)) {
 				step.CompletedAt = e.Time
+			}
+			if !wasCompleted {
+				usageNew = true
 			}
 			if explicit && !step.Explicit {
 				step.Explicit = true
+				usageNew = true
 				// If an implicit completion already finalized this boundary via
 				// a skipped evidence pass, reopen finalization so the explicit
 				// correlated completion can commit and merge its evidence.
 				step.FinalizedAt = time.Time{}
+				step.Verified = false
+			}
+			if !wasCompleted && explicit && !step.FinalizedAt.IsZero() {
+				// A fresh explicit completion transition must be eligible for
+				// evidence collection even if an earlier partial pass finalized it.
+				step.FinalizedAt = time.Time{}
+				step.Verified = false
 			}
 		}
-		if e.Usage != nil {
+		if e.Usage != nil && usageNew {
 			r.Usage.Merge(*e.Usage)
 		}
 	case event.TestResult:
@@ -1002,6 +1027,126 @@ func IsModelTurn(e event.Event) bool {
 	}
 	kind, _ := e.Data["kind"].(string)
 	return kind == "model_turn"
+}
+
+// StepIndexFromEvent extracts a 1-based planned step index from event Data.
+// It returns explicit=true only for a well-formed positive integer index.
+// malformed is true when an "index" key is present but unusable (zero,
+// negative, fractional, non-numeric, or nil); callers must not confuse that
+// with an implicit boundary that omitted the key entirely.
+func StepIndexFromEvent(e event.Event) (idx int, explicit bool, malformed bool) {
+	if e.Data == nil {
+		return 0, false, false
+	}
+	v, ok := e.Data["index"]
+	if !ok {
+		return 0, false, false
+	}
+	n, ok := stepIndexValue(v)
+	if !ok || n <= 0 {
+		return 0, false, true
+	}
+	return n, true, false
+}
+
+func stepIndexValue(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int8:
+		return int(n), true
+	case int16:
+		return int(n), true
+	case int32:
+		return int(n), true
+	case int64:
+		if int64(int(n)) != n {
+			return 0, false
+		}
+		return int(n), true
+	case uint:
+		if uint64(int(n)) != uint64(n) {
+			return 0, false
+		}
+		return int(n), true
+	case uint8:
+		return int(n), true
+	case uint16:
+		return int(n), true
+	case uint32:
+		if uint32(int(n)) != n {
+			return 0, false
+		}
+		return int(n), true
+	case uint64:
+		if uint64(int(n)) != n {
+			return 0, false
+		}
+		return int(n), true
+	case float32:
+		f := float64(n)
+		if f != float64(int64(f)) {
+			return 0, false
+		}
+		return int(f), true
+	case float64:
+		if n != float64(int64(n)) {
+			return 0, false
+		}
+		return int(n), true
+	case string:
+		s := strings.TrimSpace(n)
+		if s == "" {
+			return 0, false
+		}
+		parsed, err := strconv.Atoi(s)
+		if err != nil {
+			return 0, false
+		}
+		return parsed, true
+	case interface{ String() string }:
+		// json.Number and similar numeric wrappers.
+		s := strings.TrimSpace(n.String())
+		if s == "" {
+			return 0, false
+		}
+		parsed, err := strconv.Atoi(s)
+		if err != nil {
+			return 0, false
+		}
+		return parsed, true
+	default:
+		return 0, false
+	}
+}
+
+func stepLabelFromEvent(e event.Event) string {
+	if label := strings.TrimSpace(stringData(e.Data, "label")); label != "" {
+		return label
+	}
+	if e.Data != nil {
+		if kind, _ := e.Data["kind"].(string); kind == "planned_step" {
+			// Executor marker events carry generic transport text; the planned
+			// brief step label (when available) is more meaningful and stable.
+			return ""
+		}
+	}
+	label := strings.TrimSpace(e.Name)
+	if label == "" || label == "step" {
+		label = strings.TrimSpace(e.Text)
+	}
+	return label
+}
+
+// stepLabelForEvent resolves a human-readable label for an explicit boundary,
+// falling back to the approved brief's step label when the event carries only
+// synthetic marker metadata.
+func (r *Run) stepLabelForEvent(e event.Event, idx int, explicit bool) string {
+	label := stepLabelFromEvent(e)
+	if label == "" && explicit && r != nil && r.Brief != nil && idx >= 1 && idx <= len(r.Brief.Steps) {
+		label = strings.TrimSpace(r.Brief.Steps[idx-1])
+	}
+	return label
 }
 
 func (r *Run) stepByIndex(idx int) *StepBoundary {
@@ -1282,11 +1427,14 @@ func (r *Run) BuildSummary(now time.Time) *RunSummary {
 		}
 		s.GitPaths = append(s.GitPaths, label)
 	}
-	listedSteps := 0
+	hasExplicitStep := false
 	for _, step := range r.Steps {
 		label := strings.TrimSpace(step.Label)
 		if label == "" {
 			label = fmt.Sprintf("step %d", step.Index)
+		}
+		if step.Explicit {
+			hasExplicitStep = true
 		}
 		if step.Status == "completed" {
 			s.Completed = append(s.Completed, "step completed: "+label)
@@ -1304,12 +1452,9 @@ func (r *Run) BuildSummary(now time.Time) *RunSummary {
 		if step.Source == "auto-commit failed" && step.SkipReason == "" {
 			s.Remaining = append(s.Remaining, "step auto-commit failed ("+label+")")
 		}
-		listedSteps++
 	}
-	if listedSteps == 0 {
-		if r.Status == StatusCompleted {
-			s.Completed = append(s.Completed, "run completed (no explicit step boundaries reported)")
-		}
+	if !hasExplicitStep && r.Status == StatusCompleted {
+		s.Completed = append(s.Completed, "run completed (no explicit step boundaries reported)")
 	}
 	if r.ModelTurns > 0 {
 		s.Evidence = append(s.Evidence, fmt.Sprintf("%d model turn(s) observed (not planned step completion)", r.ModelTurns))

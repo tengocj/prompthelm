@@ -1076,3 +1076,101 @@ func TestAgentTreeOrderingStableByLastActivityWithEqualStartTimes(t *testing.T) 
 		}
 	}
 }
+
+func TestStepBoundaryValidationDuplicatesOutOfOrderAndMalformed(t *testing.T) {
+	now := time.Date(2026, 10, 1, 8, 0, 0, 0, time.UTC)
+	r := NewRun("run-boundaries", now)
+	r.Status = StatusRunning
+	r.Brief = &brief.Brief{Title: "Boundaries", Objective: "Boundaries", Steps: []string{"one", "two", "three"}}
+	usage := event.Usage{InputTokens: event.Int64(9), OutputTokens: event.Int64(2), Source: "provider"}
+
+	// Explicit boundaries can arrive out of order; duplicate starts/completions
+	// are idempotent and usage is merged once per observed boundary.
+	r.Append(event.Event{ID: "start-2", Time: now, Type: event.StepStarted, AgentID: "root", Name: "step", Status: "started", Data: map[string]any{"index": 2, "kind": "planned_step"}}, 100)
+	r.Append(event.Event{ID: "complete-2", Time: now.Add(2 * time.Second), Type: event.StepCompleted, AgentID: "root", Name: "step", Status: "completed", Usage: &usage, Data: map[string]any{"index": 2, "kind": "planned_step"}}, 100)
+	r.Append(event.Event{ID: "start-2-dup", Time: now.Add(time.Second), Type: event.StepStarted, AgentID: "root", Name: "duplicate", Status: "started", Data: map[string]any{"index": 2, "kind": "planned_step"}}, 100)
+	r.Append(event.Event{ID: "complete-2-dup", Time: now.Add(3 * time.Second), Type: event.StepCompleted, AgentID: "root", Name: "duplicate", Status: "completed", Usage: &usage, Data: map[string]any{"index": 2, "kind": "planned_step"}}, 100)
+
+	// Malformed indices are ignored (usage still observes) and must neither
+	// create a boundary nor complete another step.
+	bad := []any{0, -1, 1.5, "bad", "", nil, true}
+	for i, v := range bad {
+		prefix := "bad-" + string(rune('a'+i))
+		r.Append(event.Event{ID: prefix + "-start", Time: now.Add(4 * time.Second), Type: event.StepStarted, AgentID: "root", Name: "bad", Status: "started", Data: map[string]any{"index": v}}, 100)
+		r.Append(event.Event{ID: prefix + "-complete", Time: now.Add(4 * time.Second), Type: event.StepCompleted, AgentID: "root", Name: "bad", Status: "completed", Data: map[string]any{"index": v}}, 100)
+	}
+	if len(r.Steps) != 1 {
+		t.Fatalf("malformed/duplicate boundaries changed steps: %+v", r.Steps)
+	}
+	step2 := r.StepByIndex(2)
+	if step2 == nil || !step2.Explicit || step2.Status != "completed" || step2.Label != "two" {
+		t.Fatalf("step 2 wrong: %+v", step2)
+	}
+	if !step2.StartedAt.Equal(now) || !step2.CompletedAt.Equal(now.Add(2*time.Second)) {
+		t.Fatalf("duplicate boundaries regressed timestamps: %+v", step2)
+	}
+	if r.Usage.InputTokens == nil || *r.Usage.InputTokens != 9 {
+		t.Fatalf("duplicate completion double-counted usage: %+v", r.Usage)
+	}
+
+	// A missing explicit index remains an implicit boundary, and nextStepIndex
+	// avoids collisions with already observed explicit indices.
+	r.Append(event.Event{ID: "implicit-complete", Time: now.Add(5 * time.Second), Type: event.StepCompleted, AgentID: "root", Name: "generic", Status: "completed"}, 100)
+	if len(r.Steps) != 2 || r.Steps[1].Index != 1 || r.Steps[1].Explicit {
+		t.Fatalf("implicit boundary wrong: %+v", r.Steps)
+	}
+	if r.StepByIndex(2) == nil || r.StepByIndex(2).Status != "completed" {
+		t.Fatalf("implicit boundary corrupted explicit step: %+v", r.Steps)
+	}
+
+	// A late explicit completion after an implicit finalized skip reopens it
+	// and restores the planned label; a duplicate explicit completion stays put.
+	r2 := NewRun("run-reopen", now)
+	r2.Status = StatusRunning
+	r2.Brief = &brief.Brief{Title: "Reopen", Objective: "Reopen", Steps: []string{"one"}}
+	r2.Append(event.Event{ID: "imp-start", Time: now, Type: event.StepStarted, AgentID: "root", Name: "step", Status: "started"}, 100)
+	r2.Append(event.Event{ID: "imp-done", Time: now.Add(time.Second), Type: event.StepCompleted, AgentID: "root", Name: "step", Status: "completed"}, 100)
+	r2.Steps[0].FinalizedAt = now.Add(2 * time.Second)
+	r2.Steps[0].Verified = true
+	r2.Steps[0].SkipReason = "no explicit correlated step index; changes left uncommitted"
+	r2.Append(event.Event{ID: "late-start", Time: now.Add(3 * time.Second), Type: event.StepStarted, AgentID: "root", Name: "step", Status: "started", Data: map[string]any{"index": 1, "kind": "planned_step"}}, 100)
+	reopened := r2.StepByIndex(1)
+	if reopened == nil || !reopened.Explicit || !reopened.FinalizedAt.IsZero() || reopened.Verified || reopened.Status != "completed" || reopened.Label != "one" {
+		t.Fatalf("late explicit start did not reopen boundary: %+v", reopened)
+	}
+	r2.Steps[0].FinalizedAt = now.Add(4 * time.Second)
+	r2.Steps[0].Verified = true
+	r2.Append(event.Event{ID: "late-complete", Time: now.Add(5 * time.Second), Type: event.StepCompleted, AgentID: "root", Name: "step", Status: "completed", Data: map[string]any{"index": 1, "kind": "planned_step"}}, 100)
+	if got := r2.StepByIndex(1); got.Status != "completed" || got.FinalizedAt.IsZero() {
+		t.Fatalf("duplicate explicit completion after reopen changed finalized state: %+v", got)
+	}
+
+	// Explicit completion before start records completion without fabricating a
+	// start time; a delayed start only fills the start timestamp.
+	r3 := NewRun("run-out-of-order", now)
+	r3.Status = StatusRunning
+	r3.Append(event.Event{ID: "o-complete", Time: now.Add(time.Second), Type: event.StepCompleted, AgentID: "root", Name: "step", Status: "completed", Data: map[string]any{"index": 3}}, 100)
+	if s := r3.StepByIndex(3); s == nil || !s.StartedAt.IsZero() || !s.CompletedAt.Equal(now.Add(time.Second)) || !s.Explicit {
+		t.Fatalf("completion-only boundary wrong: %+v", s)
+	}
+	r3.Append(event.Event{ID: "o-start", Time: now, Type: event.StepStarted, AgentID: "root", Name: "step", Status: "started", Data: map[string]any{"index": 3}}, 100)
+	if s := r3.StepByIndex(3); s == nil || !s.StartedAt.Equal(now) || s.Status != "completed" || !s.Explicit {
+		t.Fatalf("delayed start wrong: %+v", s)
+	}
+
+	// Summary missing-boundary warning appears only when no explicit boundary
+	// was reported for a completed run.
+	completed := NewRun("run-warning", now)
+	completed.Status = StatusCompleted
+	completed.ChangedFiles = []FileChange{{Path: "a.txt", Status: "M"}}
+	// Explicit requirement says warning is retained for genuine missing
+	// boundaries: no explicit boundaries means the warning is genuine.
+	s := completed.BuildSummary(now)
+	if !containsString(s.Completed, "run completed (no explicit step boundaries reported)") {
+		t.Fatalf("missing boundary warning absent: %+v", s.Completed)
+	}
+	completed.Steps = []StepBoundary{{Index: 1, Label: "one", Status: "completed", Explicit: true}}
+	if s := completed.BuildSummary(now); containsString(s.Completed, "run completed (no explicit step boundaries reported)") {
+		t.Fatalf("warning emitted despite explicit boundary: %+v", s.Completed)
+	}
+}

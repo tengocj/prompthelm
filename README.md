@@ -666,13 +666,20 @@ remain visible as changed-path evidence for review.
   changed during the run and were not pre-existing (or left uncommitted by an
   executor commit). Executor-created commits are reconciled/deduped, not
   duplicated. The legacy `auto_commit=true` boolean upgrades to `end`.
-- `step`: at each observed completed step boundary, PromptHelm commits the
+- `step`: the execution prompt asks the executor to emit standalone
+  `[[PROMPTHELM_STEP_START:<n>]]` / `[[PROMPTHELM_STEP_COMPLETE:<n>]]` marker
+  lines using the brief's 1-based step numbers (OpenCode `step_start` /
+  `step_finish` events remain model turns, not planned steps). At each
+  explicitly correlated completed step boundary, PromptHelm commits the
   Git-observed paths that changed since the previous boundary (again excluding
-  pre-existing dirty paths). At finalization, any remaining changed paths are
-  committed as trailing work. Each commit records its trigger (`auto-step` or
-  `auto-end`), step index, and subject; step evidence is stored with the step
-  boundary. Executor commits made during the step are reconciled alongside the
-  step commit and never duplicated.
+  pre-existing dirty paths); steps with no new changes complete without empty
+  commits. Pending boundary evidence is finalized before trailing work, and any
+  remaining changed paths are committed as trailing work at finalization. Each
+  commit records its trigger (`auto-step` or `auto-end`), step index, and
+  subject; step evidence is stored with the step boundary. Duplicate,
+  out-of-order, and malformed boundaries stay idempotent and explicit.
+  Executor commits made during the step are reconciled alongside the step
+  commit and never duplicated.
 
 Commit messages are bounded and derived from the brief title/objective or task
 (`prompthelm: ...` / `prompthelm: step N: label — subject`). History is never
@@ -706,9 +713,10 @@ and skipped Git evidence, and summarize Completed versus Remaining observations.
 Repeated consecutive events collapse into one row with a `×N` count; the full
 sanitized detail remains available in the separate `/logs` view.
 OpenCode `step_start`/`step_finish` events are model turns, not planned step
-completions; only explicitly correlated planned step boundaries can trigger
-per-step Git commits, and ambiguous/pre-existing changes are skipped with a
-visible reason.
+completions; only explicitly correlated planned step boundaries (for example
+the `[[PROMPTHELM_STEP_START:<n>]]` / `[[PROMPTHELM_STEP_COMPLETE:<n>]]`
+markers requested by the brief) can trigger per-step Git commits, and
+ambiguous/pre-existing changes are skipped with a visible reason.
 
 The frames in this section are illustrative, abridged offline-demo views
 (synthetic data), abbreviated to about 80 columns where the terminal is wider,

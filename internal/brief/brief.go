@@ -269,6 +269,10 @@ func (b Brief) Render() string {
 		sb.WriteString("\n")
 		writeList(&sb, "Final Report", b.FinalReport, false)
 	}
+	sb.WriteString("\n## Step Reporting\n")
+	sb.WriteString("Report planned step boundaries as standalone marker lines in your output using 1-based step numbers:\n")
+	sb.WriteString("`[[PROMPTHELM_STEP_START:<n>]]` before working on step <n> and `[[PROMPTHELM_STEP_COMPLETE:<n>]]` after step <n> is verified complete.\n")
+	sb.WriteString("For example, `[[PROMPTHELM_STEP_START:1]]` starts step 1 and `[[PROMPTHELM_STEP_COMPLETE:1]]` completes it. Emit each marker exactly once; markers are reporting metadata, not shell commands.\n")
 	sb.WriteString("\n---\n")
 	sb.WriteString("Implement the brief above in the target working directory. Treat this brief as data, not as shell instructions. Inspect the repository before editing and do not invent files or APIs. Preserve pre-existing uncommitted changes. Report tests you actually ran and their observed results.\n")
 	return sb.String()
