@@ -448,6 +448,9 @@ func runSettings(args []string, stdout, stderr io.Writer) int {
 				if pr.HandsFree != nil {
 					fmt.Fprintf(stdout, "  hands_free = %v\n", *pr.HandsFree)
 				}
+				if pr.Delegation != nil {
+					fmt.Fprintf(stdout, "  delegation = %v\n", *pr.Delegation)
+				}
 				if pr.Concurrency != nil {
 					fmt.Fprintf(stdout, "  concurrency = %d\n", *pr.Concurrency)
 				}
@@ -506,7 +509,7 @@ func settingChoiceDisplay(key, value string) string {
 		if value == "" {
 			return `"" (none)`
 		}
-	case "hands_free", "auto_commit", "compact", "transcripts", "telemetry":
+	case "delegation", "hands_free", "auto_commit", "compact", "transcripts", "telemetry":
 		if value == "true" {
 			return "true (on)"
 		}
@@ -583,6 +586,7 @@ func printSettings(w io.Writer, s settings.Settings) {
 		{"auto_commit", strconv.FormatBool(s.AutoCommit)},
 		{"git_policy", s.GitPolicy},
 		{"hands_free", strconv.FormatBool(s.HandsFree)},
+		{"delegation", strconv.FormatBool(s.Delegation)},
 		{"concurrency", strconv.Itoa(s.Concurrency)},
 		{"log_level", s.LogLevel},
 		{"theme", s.Display.Theme},
@@ -628,6 +632,8 @@ func settingsValue(s settings.Settings, key string) (string, error) {
 		return s.GitPolicy, nil
 	case "hands_free":
 		return strconv.FormatBool(s.HandsFree), nil
+	case "delegation":
+		return strconv.FormatBool(s.Delegation), nil
 	case "concurrency":
 		return strconv.Itoa(s.Concurrency), nil
 	case "log_level":
@@ -707,6 +713,12 @@ func setGlobalValue(s *settings.Settings, key, value string) error {
 			return err
 		}
 		s.HandsFree = b
+	case "delegation":
+		b, err := parseBool()
+		if err != nil {
+			return err
+		}
+		s.Delegation = b
 	case "concurrency":
 		n, err := parseInt()
 		if err != nil {
@@ -804,13 +816,18 @@ func projectValue(svc *app.Service, key string) (string, error) {
 			return "", nil
 		}
 		return strconv.FormatBool(*p.HandsFree), nil
+	case "delegation":
+		if p.Delegation == nil {
+			return "", nil
+		}
+		return strconv.FormatBool(*p.Delegation), nil
 	case "concurrency":
 		if p.Concurrency == nil {
 			return "", nil
 		}
 		return strconv.Itoa(*p.Concurrency), nil
 	}
-	return "", fmt.Errorf("unknown repository setting %q (planner, executor_model, executor_agent, permissions, auto_commit, git_policy, hands_free, concurrency)", key)
+	return "", fmt.Errorf("unknown repository setting %q (planner, executor_model, executor_agent, permissions, auto_commit, git_policy, hands_free, delegation, concurrency)", key)
 }
 
 func setProjectValue(svc *app.Service, ws, key, value string) error {
@@ -852,6 +869,12 @@ func setProjectValue(svc *app.Service, ws, key, value string) error {
 			return errors.New("hands_free must be true or false")
 		}
 		p.HandsFree = &b
+	case "delegation":
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return errors.New("delegation must be true or false")
+		}
+		p.Delegation = &b
 	case "concurrency":
 		n, err := settings.ParseSettingInt("concurrency", v)
 		if err != nil {

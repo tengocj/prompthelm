@@ -111,6 +111,7 @@ type Consent struct {
 	AgentRationale     string           `json:"agent_rationale"`
 	Permissions        string           `json:"permissions"`
 	GitPolicy          string           `json:"git_policy"`
+	Delegation         bool             `json:"delegation"`
 	Concurrency        int              `json:"concurrency"`
 	ContextRoot        string           `json:"context_root,omitempty"`
 	RunRoot            string           `json:"run_root,omitempty"`

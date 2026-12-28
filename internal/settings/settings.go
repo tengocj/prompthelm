@@ -82,6 +82,7 @@ type Settings struct {
 	AutoCommit    bool            `json:"auto_commit"`
 	GitPolicy     string          `json:"git_policy,omitempty"`
 	HandsFree     bool            `json:"hands_free,omitempty"`
+	Delegation    bool            `json:"delegation"`
 	Concurrency   int             `json:"concurrency"`
 	LogLevel      string          `json:"log_level"`
 	Privacy       Privacy         `json:"privacy"`
@@ -102,6 +103,7 @@ func Defaults() Settings {
 		Permissions:   PermissionsStandard,
 		AutoCommit:    false,
 		GitPolicy:     GitPolicyOff,
+		Delegation:    true,
 		Concurrency:   0,
 		LogLevel:      "info",
 		Privacy:       Privacy{Transcripts: false, Telemetry: false},
@@ -249,9 +251,14 @@ func FieldSpecs() []FieldSpec {
 			Hint: "Opt-in: auto-plan, resolve questions with assumptions, auto-approve, and execute. Toggle per session with /hands-free or h on approval.",
 		},
 		{
+			Key: "delegation", Label: "Delegation", Kind: FieldBool,
+			Choices: []string{"false", "true"}, DefaultValue: "true",
+			Hint: "Route matching work to capability-matched specialist subagents; false keeps execution primary-only with no subagents.",
+		},
+		{
 			Key: "concurrency", Label: "Concurrency", Kind: FieldInt,
 			DefaultValue: "0", Min: ConcurrencyMin, Max: ConcurrencyMax, HasRange: true,
-			Hint: "Reserved compatibility field; 0 uses the OpenCode default.",
+			Hint: "Maximum concurrent delegated subagents; 0 uses the OpenCode default.",
 		},
 		{
 			Key: "log_level", Label: "Log level", Kind: FieldChoice,
@@ -441,6 +448,11 @@ func (s *Settings) Normalize() {
 	// agent field: LoadGlobal unmarshals into Defaults(), so the omitted field
 	// keeps Auto. An explicit empty string remains the manual OpenCode default
 	// primary choice (no --agent override).
+	//
+	// Delegation likewise defaults to enabled: LoadGlobal unmarshals into
+	// Defaults(), so legacy files that omit the field keep true while an
+	// explicit false round-trips distinctly. Normalize therefore does not
+	// force Delegation true on a bare zero-value Settings struct.
 	if s.GitPolicy == "" {
 		if s.AutoCommit {
 			s.GitPolicy = GitPolicyEnd
@@ -542,6 +554,7 @@ type Project struct {
 	AutoCommit    *bool   `json:"auto_commit,omitempty"`
 	GitPolicy     *string `json:"git_policy,omitempty"`
 	HandsFree     *bool   `json:"hands_free,omitempty"`
+	Delegation    *bool   `json:"delegation,omitempty"`
 	Concurrency   *int    `json:"concurrency,omitempty"`
 }
 
@@ -593,6 +606,9 @@ func ApplyProject(base Settings, p Project) (Settings, error) {
 	}
 	if p.HandsFree != nil {
 		out.HandsFree = *p.HandsFree
+	}
+	if p.Delegation != nil {
+		out.Delegation = *p.Delegation
 	}
 	if p.Concurrency != nil {
 		out.Concurrency = *p.Concurrency

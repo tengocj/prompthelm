@@ -145,6 +145,22 @@ func TestSettingsCLIRoundTripAndProjectTrust(t *testing.T) {
 	if code != 0 || strings.TrimSpace(out) != "true" {
 		t.Fatalf("hands_free=%q", out)
 	}
+	// Delegation defaults on, round-trips false explicitly, and can be
+	// overridden per repository alongside the other execution settings.
+	code, out, _ = invoke("settings", "get", "delegation")
+	if code != 0 || strings.TrimSpace(out) != "true" {
+		t.Fatalf("default delegation=%q code=%d", out, code)
+	}
+	if code, out, errOut := invoke("settings", "set", "delegation", "false"); code != 0 || !strings.Contains(out, "saved delegation = false") || errOut != "" {
+		t.Fatalf("set delegation code=%d out=%q err=%q", code, out, errOut)
+	}
+	code, out, _ = invoke("settings", "get", "delegation")
+	if code != 0 || strings.TrimSpace(out) != "false" {
+		t.Fatalf("delegation after false=%q code=%d", out, code)
+	}
+	if code, _, errOut := invoke("settings", "set", "delegation", "maybe"); code != 1 || !strings.Contains(errOut, "delegation") {
+		t.Fatalf("invalid delegation code=%d err=%q", code, errOut)
+	}
 	if code, _, errOut := invoke("settings", "set", "git_policy", "sometimes"); code != 1 || !strings.Contains(errOut, "git_policy") {
 		t.Fatalf("invalid git_policy code=%d err=%q", code, errOut)
 	}
@@ -199,8 +215,18 @@ func TestSettingsCLIRoundTripAndProjectTrust(t *testing.T) {
 	if code != 0 || strings.TrimSpace(out) != "true" {
 		t.Fatalf("project get hands_free=%q code=%d", out, code)
 	}
-	// Trust output lists the repository's new policy/setup overrides.
-	if code, out, errOut := invoke("settings", "trust", "--dir", ws); code != 0 || !strings.Contains(out, "git_policy = step") || !strings.Contains(out, "hands_free = true") || !strings.Contains(out, "trusted") {
+	if code, _, errOut := invoke("settings", "set", "delegation", "true", "--project", "--dir", ws); code != 0 || errOut != "" {
+		t.Fatalf("project set delegation code=%d err=%q", code, errOut)
+	}
+	code, out, _ = invoke("settings", "get", "delegation", "--project", "--dir", ws)
+	if code != 0 || strings.TrimSpace(out) != "true" {
+		t.Fatalf("project get delegation=%q code=%d", out, code)
+	}
+	if code, _, errOut := invoke("settings", "set", "delegation", "false", "--project", "--dir", ws); code != 0 || errOut != "" {
+		t.Fatalf("project set delegation false code=%d err=%q", code, errOut)
+	}
+	// Trust output lists the repository's new policy/setup/delegation overrides.
+	if code, out, errOut := invoke("settings", "trust", "--dir", ws); code != 0 || !strings.Contains(out, "git_policy = step") || !strings.Contains(out, "hands_free = true") || !strings.Contains(out, "delegation = false") || !strings.Contains(out, "trusted") {
 		t.Fatalf("trust listing code=%d out=%q err=%q", code, out, errOut)
 	}
 	if code, out, _ := invoke("settings", "untrust", "--dir", ws); code != 0 || !strings.Contains(out, "untrusted") {

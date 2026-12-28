@@ -31,8 +31,11 @@ approval, and reports only observed evidence from OpenCode and Git.
    optionally overlays trusted repository settings. Legacy/reserved keys
    (`auto_commit`, `concurrency`, `log_level`, `compact`, `telemetry`) remain
    accepted for compatibility but are hidden from the TUI settings list in
-   favor of canonical rows such as `git_policy`. `doctor` probes planners and
-   OpenCode without requiring either planner.
+   favor of canonical rows such as `git_policy` and `delegation`. `delegation`
+   defaults to `true`; legacy config files that omit it stay enabled while an
+   explicit `false` round-trips, and trusted repository overrides can change it
+   independently. `doctor` probes planners and OpenCode without requiring
+   either planner.
 2. **Task & planning** — the user submits a task. Selected context files are
    copied into a clean temporary planner directory (only selected paths at
    relative paths; bounded by count/bytes). The chosen planner runs read-only
@@ -75,13 +78,18 @@ approval, and reports only observed evidence from OpenCode and Git.
    agent and routing rationale/evidence/proposed roles/parallel guidance,
    working directory, permissions, Git policy, setup mode, planner and context
    paths/contents, trust state, resume target, plus a binding hash over all
-   material inputs (including routing policy/evidence, planner model, and
-   concurrency). Proposed roles are labelled separately from observed activity.
-   Any change (brief edit, revision, model, agent/routing state, working dir,
-   settings, trust, planner, context, setup mode) marks approval dirty and
-   requires reconfirmation. The approved hash, `GitPolicy`, `HandsFree`, routing
-   policy/rationale/evidence/proposed roles, and queue provenance persist on
-   the run.
+   material inputs (including routing policy/evidence, delegation state,
+   planner model, and concurrency). Proposed roles are labelled separately
+   from observed activity. When delegation is enabled, the execution prompt
+   adds capability-based guidance from discovered specialist subagents (role
+   assignments, simple-task skip, graceful unavailable-specialist fallback,
+   non-overlapping scopes, and the configured concurrent-subagent cap); when
+   disabled it instructs primary-only execution with no subagents and proposes
+   no specialist roles. Any change (brief edit, revision, model, agent/routing
+   state, delegation, working dir, settings, trust, planner, context, setup
+   mode) marks approval dirty and requires reconfirmation. The approved hash,
+   `GitPolicy`, `HandsFree`, `Delegation`, routing policy/rationale/evidence/
+   proposed roles, and queue provenance persist on the run.
 5. **Execution** — OpenCode runs with an argument array. `standard` permissions
    omit `--auto`; `auto` passes `--auto` only when configured. Stdout JSONL is
    normalized into run events; stderr permission auto-rejections become events
@@ -94,17 +102,25 @@ approval, and reports only observed evidence from OpenCode and Git.
    `[[PROMPTHELM_STEP_COMPLETE:<n>]]` markers, which the streaming adapter
    parses tolerantly into explicit indexed boundary events (including across
    fragmented output) and dedupes. Scoped session totals are attached
-   separately.
+   separately. Delegated child agents are tracked from OpenCode `task`/
+   subagent tool states (including running/pending states) under their parent;
+   required active children defer step evidence/commits so their edits stay
+   with the correct stage. A failed child records the failure on its observed
+   step boundary without blocking unrelated verified stages.
 6. **Finalization** — for real runs, Git is observed against the pre-run
    snapshot: commits since base and working-tree changes are recorded as
    Git-verified. With Git policy `off` only observation happens; `end` commits
    remaining non-pre-existing changed paths after a completed run; `step`
    commits only at explicitly correlated, verified step boundaries (isolating
-   newly changed paths and recording a visible skip reason for implicit or
-   ambiguous evidence) after pending boundary evidence is serialized, and
-   commits trailing changes at finalization. Steps with no new changes complete
-   without empty commits; duplicate, out-of-order, and malformed boundaries are
-   handled idempotently. Executor
+   newly changed paths and recording a visible skip reason for implicit,
+   ambiguous, or delegation-failed evidence) after pending boundary evidence is
+   serialized and required delegated subagents are terminal, and commits
+   trailing changes at finalization unless a delegated child failed. Steps
+   with no new changes complete without empty commits; duplicate, out-of-order,
+   and malformed boundaries are handled idempotently. Any delegated child still
+   active when the event stream closes is marked failed explicitly before
+   evidence/finalization; failed or unfinished child work stays uncommitted
+   with its failure and skipped paths surfaced for review. Executor
    commits are reconciled/deduped with trigger tags (`executor`, `auto-step`,
    `auto-end`), pre-existing dirty paths are never swept in, failed auto-commits
    restore the index and surface the error, and committed paths keep their
@@ -119,8 +135,9 @@ approval, and reports only observed evidence from OpenCode and Git.
    atomic restrictive writes, bounded requests/items/stale notices, and
    sanitized text. Explicit consent captures a snapshot of the exact pending
    requests plus the execution scope (workspace, planner/model, agent policy
-   and manual resolved choice, permissions, Git policy, concurrency, selected
-   context). Authorization binds the finite batch fingerprint; dispatch
+   and manual resolved choice, permissions, Git policy, delegation,
+   concurrency, selected context). Authorization binds the finite batch
+   fingerprint; dispatch
    revalidates scope/request hashes, trust, branch, and locks. Each item is
    claimed durably before planning, links its run via queue item/batch IDs, and
    dispatches the next item only after a successful run finalizes (streams
@@ -197,6 +214,14 @@ Automated tests keep the contract honest without paid provider calls:
   while CLI-driven model turns are also verified not to create steps), path
   isolation/skip reasons, executor commit reconciliation, index rollback on
   failure, and idempotent evidence application.
+- **Delegation and step commits** — `internal/tui/delegation_test.go` uses
+  disposable real Git repositories to cover the commit × delegation toggle
+  matrix, active-child gating before step evidence/commit, failed and
+  unfinished children leaving their own stage/trailing work uncommitted while
+  later verified stages commit, pre-existing path isolation, and capability-
+  based specialist guidance, disabled primary-only guidance, fallback wording,
+  approval fingerprint/state persistence, and settings CLI/config round-trips.
+  Executor tests cover early child start from running `task` states.
 - **Failure and recovery** — denied permission stderr, missing usage/session
   data, missing OpenCode CLI, failed/cancelled summaries, fresh continuation
   fallback, and persisted next actions are covered in

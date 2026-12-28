@@ -118,17 +118,30 @@ opencode run --format json [--model <provider/model[#variant]>] \
   as sanitized info events. Events are deduped by stable IDs/hash keys
   (including timestamp, payload data, and usage when no provider ID exists) and
   scoped to the run ID. Callback emission is serialized so stdout/stderr
-  concurrency is race-free.
+  concurrency is race-free. Delegated `task`/subagent tool states emit an
+  active child `AgentStarted` as soon as the tool is running/pending (and the
+  terminal tool event closes it), so orchestration can wait for required child
+  work to finish or fail explicitly before stage verification.
 - **Git evidence and commits** — Git observation runs against the pre-run
   snapshot regardless of policy. Policy `off` only reports; `end` commits
   remaining changed non-pre-existing paths after a completed run; `step`
   commits only at explicitly correlated verified step boundaries (isolating
-  newly changed non-pre-existing paths, with visible skip reasons for implicit
-  or ambiguous evidence) and trailing changes at finalization. Executor-created
+  newly changed non-pre-existing paths, with visible skip reasons for implicit,
+  ambiguous, or failed-delegation evidence) and trailing changes at
+  finalization. Active delegated subagents defer step evidence and
+  finalization; a failed child blocks only its affected stage (and trailing
+  auto-commit), leaving its work uncommitted and visible, while a child that
+  never finishes is explicitly failed when the stream closes. Executor-created
   commits are reconciled with
   `trigger=executor`; PromptHelm commits use `auto-step`/`auto-end` and carry
   their step index/subject. Path staging is explicit; pre-existing dirty paths
   are not swept in; duplicate hashes are deduped.
+- **Delegation guidance** — when enabled in settings, the approved prompt
+  carries capability-based role assignments from `DiscoverAgents`, simple-task
+  skip/fallback guidance, and the configured `concurrency` cap (0 leaves
+  scheduling to OpenCode); when disabled it instructs primary-only execution
+  with no subagents. The adapter does not invent subagent activity; observed
+  child lifecycle comes only from streamed tool events.
 - **Session discovery and usage** — `DiscoverSessions` lists sessions whose
   directory matches the workspace with `opencode session list --format json`;
   `FetchSession` verifies the same workspace scope via `opencode session export

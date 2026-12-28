@@ -343,6 +343,7 @@ func (s *Service) NewRun(now time.Time, demo bool, task string) *state.Run {
 	r.AgentName = s.Settings.ExecutorAgent
 	r.Permissions = s.Settings.Permissions
 	r.Concurrency = s.Settings.Concurrency
+	r.Delegation = s.Settings.Delegation
 	r.GitPolicy = s.Settings.GitPolicy
 	if r.GitPolicy == "" {
 		if s.Settings.AutoCommit {
@@ -416,6 +417,10 @@ func (s *Service) FinalizeRunFrom(ctx context.Context, r *state.Run, res executo
 		r.Summary = r.BuildSummary(now)
 		return
 	}
+	// A subagent that never reported completion is an explicit failure before
+	// finalization so step commits and trailing commits are never attributed to
+	// unfinished delegated work.
+	r.FailActiveDelegatedSubagents(now, "did not report completion before run ended")
 	if !before.IsRepo && s != nil && s.Git.IsRepo && (r.Workspace == "" || normalizePathCompare(s.Workspace, r.Workspace)) {
 		before = s.Git
 	}
@@ -448,7 +453,27 @@ func (s *Service) FinalizeRunFrom(ctx context.Context, r *state.Run, res executo
 			if len(skipped) > 0 {
 				r.SkippedPaths = appendUnique(r.SkippedPaths, skipped...)
 			}
-			if len(paths) > 0 {
+			if fails := r.FailedDelegatedSubagents(); len(fails) > 0 {
+				// A failed delegated child leaves the stage unverified; keep the
+				// remaining changes uncommitted and surface the failure.
+				r.SkippedPaths = appendUnique(r.SkippedPaths, paths...)
+				if len(paths) > 0 {
+					names := make([]string, 0, len(fails))
+					for _, a := range fails {
+						name := a.Name
+						if name == "" {
+							name = a.ID
+						}
+						names = append(names, redact.SanitizeLine(name))
+					}
+					note := "delegated subagent failed (" + strings.Join(names, ", ") + "); trailing changes left uncommitted for review"
+					if r.StepSkipNote == "" {
+						r.StepSkipNote = note
+					} else if !strings.Contains(r.StepSkipNote, note) {
+						r.StepSkipNote += "; " + note
+					}
+				}
+			} else if len(paths) > 0 {
 				msg := git.CommitMessage(runSubject(r))
 				if hash, err := git.AutoCommit(ctx, r.Workspace, msg, paths); err != nil {
 					r.Error = "auto-commit failed: " + redact.SanitizeLine(err.Error())
@@ -465,7 +490,12 @@ func (s *Service) FinalizeRunFrom(ctx context.Context, r *state.Run, res executo
 				}
 			}
 			if policy == settings.GitPolicyStep && len(skipped) > 0 {
-				r.StepSkipNote = fmt.Sprintf("pre-existing dirty path(s) left uncommitted for review: %s", strings.Join(skipped, ", "))
+				note := fmt.Sprintf("pre-existing dirty path(s) left uncommitted for review: %s", strings.Join(skipped, ", "))
+				if r.StepSkipNote == "" {
+					r.StepSkipNote = note
+				} else if !strings.Contains(r.StepSkipNote, note) {
+					r.StepSkipNote += "; " + note
+				}
 			}
 			// Reconcile any commits observed after the final auto-commit.
 			if errMsg := addObservedCommits(ctx, r, base, now, nil); errMsg != "" {
@@ -484,16 +514,17 @@ func normalizePathCompare(a, b string) bool {
 // StepSpec is the immutable input for collecting Git evidence at one explicit
 // correlated step boundary. It is safe to execute off the UI goroutine.
 type StepSpec struct {
-	Workspace string
-	BaseHead  string
-	Subject   string
-	Policy    string
-	StepIndex int
-	StepLabel string
-	Explicit  bool
-	AllowAuto bool
-	Before    git.Snapshot
-	Now       time.Time
+	Workspace          string
+	BaseHead           string
+	Subject            string
+	Policy             string
+	StepIndex          int
+	StepLabel          string
+	Explicit           bool
+	AllowAuto          bool
+	DelegationFailures []string
+	Before             git.Snapshot
+	Now                time.Time
 }
 
 // StepEvidence is the Git observation collected for a step boundary. The
@@ -565,6 +596,14 @@ func CollectStepEvidence(ctx context.Context, spec StepSpec) StepEvidence {
 		}
 	}
 	if spec.Policy != settings.GitPolicyStep {
+		return ev
+	}
+	if len(spec.DelegationFailures) > 0 {
+		paths, skipped := isolatedPaths(changed)
+		ev.SkippedPaths = append(ev.SkippedPaths, paths...)
+		ev.SkippedPaths = append(ev.SkippedPaths, skipped...)
+		sort.Strings(ev.SkippedPaths)
+		ev.SkipReason = "delegated subagent failed (" + strings.Join(spec.DelegationFailures, ", ") + "); changes left uncommitted for review"
 		return ev
 	}
 	if !spec.Explicit {
@@ -699,15 +738,16 @@ func (s *Service) FinalizeStep(ctx context.Context, r *state.Run, step *state.St
 	}
 	policy := runGitPolicy(r)
 	ev := CollectStepEvidence(ctx, StepSpec{
-		Workspace: r.Workspace,
-		BaseHead:  r.BaseHead,
-		Subject:   runSubject(r),
-		Policy:    policy,
-		StepIndex: step.Index,
-		StepLabel: step.Label,
-		Explicit:  step.Explicit,
-		AllowAuto: r.Status == state.StatusRunning || r.Status == state.StatusApproved,
-		Before:    before,
+		Workspace:          r.Workspace,
+		BaseHead:           r.BaseHead,
+		Subject:            runSubject(r),
+		Policy:             policy,
+		StepIndex:          step.Index,
+		StepLabel:          step.Label,
+		Explicit:           step.Explicit,
+		AllowAuto:          r.Status == state.StatusRunning || r.Status == state.StatusApproved,
+		DelegationFailures: append([]string(nil), step.DelegationFailures...),
+		Before:             before,
 	})
 	ApplyStepEvidence(r, step, ev)
 	return ev.After

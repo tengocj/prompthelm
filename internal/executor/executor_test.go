@@ -801,3 +801,82 @@ func TestRunnerParsesPlannedStepMarkersTolerantly(t *testing.T) {
 		t.Fatalf("model turns counted wrong: %d", r.ModelTurns)
 	}
 }
+
+func TestRunnerRunningTaskEmitsEarlySubagentStart(t *testing.T) {
+	stream := strings.Join([]string{
+		`{"type":"step_start","timestamp":1700000000000,"sessionID":"ses-run","part":{"id":"p1"}}`,
+		`{"type":"tool_use","timestamp":1700000000001,"sessionID":"ses-run","part":{"id":"call-3","tool":"task","state":{"status":"running","input":{"subagent_type":"tester","description":"run tests"},"time":{"start":1700000000001}}}}`,
+		`{"type":"tool_use","timestamp":1700000000002,"sessionID":"ses-run","part":{"id":"call-3","tool":"task","state":{"status":"completed","input":{"subagent_type":"tester","description":"run tests"},"output":"passed","time":{"start":1700000000001,"end":1700000000002}}}}`,
+		`{"type":"step_finish","timestamp":1700000000003,"sessionID":"ses-run","part":{"id":"p1","reason":"stop"}}`,
+	}, "\n") + "\n"
+	streamPath := filepath.Join(t.TempDir(), "stream.jsonl")
+	if err := os.WriteFile(streamPath, []byte(stream), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir, _ := writeFakeOpenCode(t, `
+cat "$FAKE_STREAM"
+exit 0
+`)
+	t.Setenv("FAKE_STREAM", streamPath)
+	var events []event.Event
+	runner := &Runner{Path: filepath.Join(dir, "opencode"), Flags: fakeCapabilities()}
+	res := runner.Run(context.Background(), RunRequest{RunID: "run-early", Prompt: "delegate", Workspace: t.TempDir(), Model: "p/m", Agent: "build", Permissions: "standard", OnEvent: func(e event.Event) { events = append(events, e) }})
+	if !res.Completed {
+		t.Fatalf("result=%+v", res)
+	}
+	// A running task state must expose the child as started before the task
+	// reaches its terminal completed state.
+	sawStartBeforeComplete := false
+	sawToolComplete := false
+	for _, e := range events {
+		if e.Type == event.AgentStarted && e.AgentID == "child:call-3" {
+			sawStartBeforeComplete = !sawToolComplete
+		}
+		if e.Type == event.ToolCompleted && e.AgentID == "child:call-3" {
+			sawToolComplete = true
+		}
+	}
+	if !sawStartBeforeComplete {
+		t.Fatalf("running task did not emit early child start: %+v", events)
+	}
+	if !sawToolComplete {
+		t.Fatalf("terminal task completion missing: %+v", events)
+	}
+	// Feeding the raw stream into run state yields one active->done child.
+	r := state.NewRun("run-early", time.Now().UTC())
+	counts := map[event.Type]int{}
+	for _, e := range events {
+		if r.Append(e, 1000) {
+			counts[e.Type]++
+		}
+	}
+	child := r.Agents["child:call-3"]
+	if child == nil || child.Role != "subagent" || child.Status != state.AgentDone {
+		t.Fatalf("child lifecycle=%+v", child)
+	}
+	if counts[event.AgentStarted] != 1 {
+		t.Fatalf("child start duplicated across running/terminal task states: %v", counts)
+	}
+	if agents := r.ActiveDelegatedSubagents(); len(agents) != 0 {
+		t.Fatalf("terminal child still active: %+v", agents)
+	}
+}
+
+func TestDemoRunDisabledDelegationEmitsNoSubagents(t *testing.T) {
+	t.Setenv("PROMPTHELM_DEMO_PACE", "0")
+	var events []event.Event
+	res := DemoRun(context.Background(), RunRequest{RunID: "demo-off", Prompt: "demo", DisableDelegation: true, OnEvent: func(e event.Event) { events = append(events, e) }})
+	if !res.Completed {
+		t.Fatalf("demo result=%+v", res)
+	}
+	for _, e := range events {
+		if e.Data != nil {
+			if role, _ := e.Data["role"].(string); role == "subagent" {
+				t.Fatalf("delegation disabled demo emitted subagent event: %+v", e)
+			}
+		}
+		if strings.HasPrefix(e.AgentID, "child:") {
+			t.Fatalf("delegation disabled demo emitted child agent: %+v", e)
+		}
+	}
+}

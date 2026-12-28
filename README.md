@@ -492,12 +492,12 @@ tools you configure:
 
 The approval screen shows the exact prompt that will be sent to OpenCode as one
 argument (never through a shell), the destination model, agent and resolved
-routing rationale/evidence/proposed roles/parallel guidance, working directory,
-permissions, Git commit policy, setup mode, planner, context, and a short
-binding hash. The prompt, destination model, agent, routing policy/decision
-evidence, working directory, permissions, Git policy, hands-free state,
-planner, planner model, selected context, and concurrency are all part of the
-approval fingerprint.
+routing rationale/evidence/proposed roles/parallel guidance with the delegation
+state, working directory, permissions, Git commit policy, setup mode, planner,
+context, and a short binding hash. The prompt, destination model, agent,
+routing policy/decision evidence, delegation setting, working directory,
+permissions, Git policy, hands-free state, planner, planner model, selected
+context, and concurrency are all part of the approval fingerprint.
 
 ```text
 ◆ PROMPTHELM │ approve                                              offline demo
@@ -505,7 +505,7 @@ approval fingerprint.
 Approve execution
 Destination model demo/synthetic (offline simulation — nothing is executed or
 written)
-Agent (default primary)
+Agent (default primary) · delegation on
 Working directory ~/projects/calculator
 Permissions standard · OpenCode non-interactive auto-rejects permission asks
 Git policy off (off by default; observe only — leaves changes uncommitted)
@@ -615,6 +615,40 @@ The approval screen, Home Agent row, picker, and Queue consent all show the
 policy and resolved decision. Proposed roles from routing are labelled
 `[proposed, not observed]` and never appear as observed activity.
 
+### Delegation and specialist subagents
+
+`delegation` defaults to `true` and can be overridden per trusted repository.
+When enabled, the execution prompt includes capability-based delegation
+guidance built from fresh `opencode debug agents` discovery:
+
+- Matching specialist subagents are listed as proposed role assignments (for
+  example implementation, testing, review) distinct from observed activity;
+  discovered read-only specialists are marked `[read-only]`.
+- The primary agent remains responsible for integration and verification, is
+  told to skip delegation for simple tasks it can finish directly, to keep
+  distinct subagents on non-overlapping files/scopes, and not to delegate
+  pre-existing uncommitted changes.
+- If no specialist matches, discovery fails, or a listed specialist is
+  unavailable/fails to start, guidance says to continue gracefully with the
+  primary agent and report the fallback without inventing agents or roles.
+- `concurrency` (0..16; 0 uses OpenCode's default) is presented to the
+  executor as the maximum number of concurrent delegated subagents and stored
+  in run metadata and the approval fingerprint.
+- Required delegated subagents are observed from OpenCode `task`/subagent tool
+  states as soon as they are running. A completed step waits for its active
+  delegated work to finish or fail explicitly before evidence/commit
+  collection, so delegated edits cannot leak into an unrelated step commit.
+  A failed delegated child leaves only its affected stage uncommitted with a
+  visible skip reason and preserves its work for review; later verified stages
+  can still commit. A child that never reports a terminal outcome by run end
+  is marked failed explicitly before finalization. When any delegated child
+  failed, trailing-run commit is skipped so unfinished work is not presented
+  as verified.
+
+When `delegation` is `false`, the prompt instructs the primary agent to work
+directly and not spawn subagents; no specialist role assignments are proposed.
+The setting is part of the approval fingerprint and persisted on the run.
+
 ### Follow-up queue and hands-free batches
 
 `/queue` opens a durable, per-workspace FIFO queue of follow-up requests stored
@@ -628,7 +662,7 @@ run and survives restarts:
   queue; `s` stops after the current item; `r` reloads from disk.
 - Consent is explicit: `enter` opens a preview of the exact finite pending
   batch and the execution scope (workspace, planner/executor model, agent
-  policy, permissions, Git policy, concurrency, selected context). Pressing
+  policy, permissions, Git policy, delegation, concurrency, selected context). Pressing
   `enter` there authorizes and arms that exact batch. Submitting a non-empty
   follow-up from `/steer` while a run is active also queues and authorizes the
   updated pending batch without interrupting that run; manual-mode approval of
@@ -679,7 +713,10 @@ remain visible as changed-path evidence for review.
   subject; step evidence is stored with the step boundary. Duplicate,
   out-of-order, and malformed boundaries stay idempotent and explicit.
   Executor commits made during the step are reconciled alongside the step
-  commit and never duplicated.
+  commit and never duplicated. Step evidence/commits and finalization wait
+  until required delegated subagents are terminal; a failed or unfinished
+  delegated child leaves the affected stage (and trailing work) uncommitted
+  with the failure and skipped paths surfaced for review.
 
 Commit messages are bounded and derived from the brief title/objective or task
 (`prompthelm: ...` / `prompthelm: step N: label — subject`). History is never
@@ -1067,11 +1104,15 @@ prompthelm settings get executor_model
 prompthelm settings set git_policy step
 prompthelm settings get git_policy
 prompthelm settings set hands_free true
+prompthelm settings set delegation false
+prompthelm settings get delegation
 prompthelm settings trust --dir .
 prompthelm settings set executor_agent "build" --project --dir .
 prompthelm settings set git_policy end --project --dir .
 prompthelm settings get executor_agent --project --dir .
 prompthelm settings get git_policy --project --dir .
+prompthelm settings set delegation false --project --dir .
+prompthelm settings get delegation --project --dir .
 prompthelm settings untrust --dir .
 ```
 
@@ -1117,7 +1158,8 @@ Global settings and defaults:
 | `git_policy` | `off` | `off` observe only · `end` commit changed paths after a completed run · `step` commit at completed step boundaries plus trailing work |
 | `auto_commit` | `false` | Legacy compatibility boolean kept synchronized with `git_policy` (`false` when policy is `off`); CLI/config only, hidden in the TUI |
 | `hands_free` | `false` | Opt-in setup mode: auto-plan, log assumptions for clarifications, auto-approve, run |
-| `concurrency` | `0` (range 0..16) | Reserved compatibility field stored in run metadata and the approval fingerprint; OpenCode currently decides its own concurrency |
+| `delegation` | `true` | Capability-based delegation to matching specialist subagents; `false` keeps execution primary-only with no subagents |
+| `concurrency` | `0` (range 0..16) | Maximum concurrent delegated subagents (0 uses the OpenCode default); passed as delegation guidance and stored in run metadata and the approval fingerprint |
 | `log_level` | `info` | Reserved compatibility field (`debug`, `info`, `warn`, `error`); local output is not filtered by level yet |
 | `theme` | `harbor` | `harbor`, `contrast`, or `mono` (no color) |
 | `compact` | `false` | Reserved compatibility flag; dense layout is chosen from terminal size |
@@ -1140,8 +1182,8 @@ you trust the repository**:
   requested overrides) and then
   `prompthelm settings set KEY VALUE --project --dir DIR`.
 - Overridable keys: `planner`, `executor_model`, `executor_agent`,
-  `permissions`, `git_policy`, `hands_free` (shown in the TUI), plus legacy
-  `auto_commit` and `concurrency` for CLI/config compatibility.
+  `permissions`, `git_policy`, `hands_free`, `delegation` (shown in the TUI),
+  plus legacy `auto_commit` and `concurrency` for CLI/config compatibility.
 - The TUI `/settings` screen shows canonical rows and hides legacy/reserved
   compatibility fields (`auto_commit`, `concurrency`, `log_level`, `compact`,
   `telemetry`), which remain available through config files and
@@ -1226,7 +1268,7 @@ their commits and changed-path counts, continuation provenance (`resume_of`,
 mode/reason, follow-up), and summary lines (headline, outcome, usage, completed,
 remaining, next actions, commits, uncommitted paths) in addition to the brief,
 event count, and usage. `--json` includes the full schema (`steps`, `summary`,
-`approval_hash`, `git_policy`, `hands_free`, `session_usage`, etc.).
+`approval_hash`, `git_policy`, `hands_free`, `delegation`, `session_usage`, etc.).
 
 ## Noninteractive CLI reference
 

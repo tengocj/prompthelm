@@ -24,6 +24,7 @@ func globalSettingDefs() []settingDef {
 		{Key: "git_policy", Label: "Git commit policy", Kind: "cycle", Cycle: settings.GitPolicies(), Hint: "off keeps changes uncommitted; end commits changed paths after a completed run; step commits at observed step boundaries."},
 		{Key: "workspace", Label: "Default workspace", Kind: "text", Hint: "Directory used as default working directory; empty uses the launch cwd."},
 		{Key: "hands_free", Label: "Setup mode (hands-free)", Kind: "bool", Hint: "Opt-in: auto-plan, auto-resolve questions with assumptions, auto-approve, and execute. Toggle per session with /hands-free or h on approval."},
+		{Key: "delegation", Label: "Delegation", Kind: "bool", Hint: "Route matching work to capability-matched specialist subagents; off keeps execution primary-only with no subagents."},
 		{Key: "theme", Label: "Theme", Kind: "cycle", Cycle: ThemeNames(), Hint: "harbor, contrast, or mono (mono uses no color)."},
 		{Key: "transcripts", Label: "Transcripts", Kind: "bool", Hint: "Opt-in redacted local transcript persistence (off by default)."},
 		{Key: "favorites", Label: "Favorite models", Kind: "text", Hint: "Comma-separated model IDs marked with ★ in the model picker."},
@@ -43,6 +44,7 @@ func repoSettingDefs() []settingDef {
 		{Key: "permissions", Label: "Permissions", Kind: "cycle", Cycle: settings.PermissionsChoices(), Hint: "Repository override for permissions."},
 		{Key: "git_policy", Label: "Git commit policy", Kind: "cycle", Cycle: settings.GitPolicies(), Hint: "Repository override for the commit policy (off, end, or step)."},
 		{Key: "hands_free", Label: "Setup mode (hands-free)", Kind: "bool", Hint: "Repository override for hands-free setup mode."},
+		{Key: "delegation", Label: "Delegation", Kind: "bool", Hint: "Repository override for capability-based subagent delegation."},
 	}
 }
 
@@ -91,7 +93,7 @@ func displaySettingValue(key, raw string) string {
 		if raw == "" {
 			return "(none)"
 		}
-	case "auto_commit", "hands_free", "compact", "transcripts", "telemetry":
+	case "auto_commit", "hands_free", "delegation", "compact", "transcripts", "telemetry":
 		b, err := strconv.ParseBool(raw)
 		if err == nil {
 			return onOff(b)
@@ -159,6 +161,11 @@ func settingChoiceText(key, value string) (label, detail string) {
 		}
 	case "log_level":
 		return value, "Reserved compatibility field; local output is not filtered yet"
+	case "delegation":
+		if value == "true" {
+			return "on (true)", "Delegate matching work to specialist subagents; skip delegation for simple tasks"
+		}
+		return "off (false)", "Primary agent only; do not spawn subagents"
 	case "hands_free", "auto_commit", "compact", "transcripts", "telemetry":
 		if value == "true" {
 			return "on (true)", "Enabled"
@@ -355,7 +362,7 @@ func (m *Model) settingHelpLines(def settingDef, width int) []string {
 	}
 	if m.setScope == "repo" {
 		switch def.Key {
-		case "planner", "executor_model", "executor_agent", "permissions", "git_policy", "hands_free":
+		case "planner", "executor_model", "executor_agent", "permissions", "git_policy", "hands_free", "delegation":
 			add("  Repository: choose a value to override; press u to clear the override and inherit global")
 		}
 	}
@@ -460,6 +467,8 @@ func (m *Model) globalSettingValue(key string) (raw string, display string) {
 		return p, p
 	case "hands_free":
 		return strconv.FormatBool(g.HandsFree), onOff(g.HandsFree)
+	case "delegation":
+		return strconv.FormatBool(g.Delegation), onOff(g.Delegation)
 	}
 	return "", ""
 }
@@ -520,6 +529,11 @@ func (m *Model) repoSettingValue(key string) (isOverride bool, display string) {
 			return true, onOff(*p.HandsFree)
 		}
 		return false, "(inherit: " + onOff(eff.HandsFree) + ")"
+	case "delegation":
+		if p.Delegation != nil {
+			return true, onOff(*p.Delegation)
+		}
+		return false, "(inherit: " + onOff(eff.Delegation) + ")"
 	}
 	return false, ""
 }
@@ -716,6 +730,11 @@ func (m *Model) currentRawValue(key string) string {
 				return strconv.FormatBool(*p.HandsFree)
 			}
 			return strconv.FormatBool(m.svc.Settings.HandsFree)
+		case "delegation":
+			if p.Delegation != nil {
+				return strconv.FormatBool(*p.Delegation)
+			}
+			return strconv.FormatBool(m.svc.Settings.Delegation)
 		}
 	}
 	raw, _ := m.globalSettingValue(key)
@@ -771,6 +790,12 @@ func (m *Model) applyGlobalSetting(key, value string) error {
 			return fmt.Errorf("hands_free must be true or false")
 		}
 		cand.HandsFree = b
+	case "delegation":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("delegation must be true or false")
+		}
+		cand.Delegation = b
 	case "concurrency":
 		n, err := settings.ParseSettingInt(key, value)
 		if err != nil {
@@ -877,6 +902,12 @@ func (m *Model) applyRepoSetting(key, value string) error {
 			return fmt.Errorf("hands_free must be true or false")
 		}
 		cand.HandsFree = &b
+	case "delegation":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("delegation must be true or false")
+		}
+		cand.Delegation = &b
 	case "concurrency":
 		n, err := settings.ParseSettingInt(key, value)
 		if err != nil {
@@ -926,6 +957,8 @@ func (m *Model) clearRepoOverride(key string) error {
 		cand.GitPolicy = nil
 	case "hands_free":
 		cand.HandsFree = nil
+	case "delegation":
+		cand.Delegation = nil
 	case "concurrency":
 		cand.Concurrency = nil
 	default:
@@ -982,6 +1015,10 @@ func (m *Model) syncActiveFromSettings(key string) {
 		if m.run != nil && !m.running && m.pendingResume == nil {
 			m.run.HandsFree = m.handsFreeEnabled()
 		}
+	case "delegation":
+		if m.run != nil && !m.running && m.pendingResume == nil {
+			m.run.Delegation = eff.Delegation
+		}
 	case "theme":
 		m.st = m.stylesForTheme(eff.Display.Theme)
 	}
@@ -998,7 +1035,7 @@ func (m *Model) syncActiveFromSettings(key string) {
 }
 
 func (m *Model) syncAllFromSettings() {
-	for _, key := range []string{"planner", "executor_model", "executor_agent", "permissions", "auto_commit", "git_policy", "hands_free", "theme"} {
+	for _, key := range []string{"planner", "executor_model", "executor_agent", "permissions", "auto_commit", "git_policy", "hands_free", "delegation", "theme"} {
 		m.syncActiveFromSettings(key)
 	}
 }
@@ -1207,6 +1244,10 @@ func (m *Model) globalSettingValueDisplay(key string) string {
 		case "hands_free":
 			if p.HandsFree != nil {
 				return displaySettingValue(key, strconv.FormatBool(*p.HandsFree))
+			}
+		case "delegation":
+			if p.Delegation != nil {
+				return displaySettingValue(key, strconv.FormatBool(*p.Delegation))
 			}
 		}
 	}

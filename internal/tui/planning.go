@@ -876,7 +876,8 @@ func (m *Model) executionPrompt() string {
 	if m.brief == nil {
 		return redact.Clean(m.prompt)
 	}
-	base := redact.Clean(m.brief.Render())
+	rendered := redact.Clean(m.brief.Render())
+	base := redact.Clean(m.appendDelegationGuidance(rendered))
 	if m.pendingResume != nil {
 		old := m.pendingResume
 		basePrompt := redact.Clean(old.Prompt)
@@ -887,7 +888,9 @@ func (m *Model) executionPrompt() string {
 				basePrompt = base
 			}
 		}
-		if old.Brief == nil || base != redact.Clean(old.Brief.Render()) {
+		// Re-render when the brief changed or delegation guidance is active so
+		// the prompt/hash always reflect the current delegation configuration.
+		if old.Brief == nil || rendered != redact.Clean(old.Brief.Render()) || base != rendered {
 			basePrompt = base
 		}
 		if m.steerFollowUp != "" {
@@ -2120,7 +2123,14 @@ func (m *Model) approvalMeta() []string {
 		permNote = "auto · --auto (tools run without asking)"
 	}
 	out = append(out, m.metaWrapped("Destination model  ", model, "")...)
-	out = append(out, m.metaWrapped("Agent              ", agent, agentNote)...)
+	delegationNote := " · delegation on"
+	if !m.delegationEnabled() {
+		delegationNote = " · delegation off"
+		if !m.isDemoExecution() {
+			delegationNote = " · delegation off (primary only)"
+		}
+	}
+	out = append(out, m.metaWrapped("Agent              ", agent, agentNote+delegationNote)...)
 	out = append(out, m.metaWrapped("Working directory  ", m.workspace, "")...)
 	out = append(out, m.metaWrapped("Permissions        ", permNote, "")...)
 	policy := gitPolicyLabel(m.svc.Settings)
@@ -2453,6 +2463,7 @@ func (m *Model) startRun(tickSeq int) tea.Cmd {
 	run.GitPolicy = gitPolicyLabel(m.svc.Settings)
 	run.AutoCommit = run.GitPolicy != settings.GitPolicyOff && !demo
 	run.HandsFree = m.handsFreeEnabled()
+	run.Delegation = m.delegationEnabled()
 	run.ApprovalHash = m.approvalHash
 	if run.ApprovalHash == "" {
 		run.ApprovalHash = m.approvalFingerprint()
@@ -2536,15 +2547,16 @@ func (m *Model) startRun(tickSeq int) tea.Cmd {
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancelRun = cancel
 	req := executor.RunRequest{
-		RunID:       run.ID,
-		Prompt:      run.Prompt,
-		Workspace:   run.Workspace,
-		Model:       run.ExecutorModel,
-		Agent:       run.AgentName,
-		Permissions: run.Permissions,
-		Concurrency: run.Concurrency,
-		FollowUp:    run.FollowUp,
-		ResumeOf:    run.ResumeOf,
+		RunID:             run.ID,
+		Prompt:            run.Prompt,
+		Workspace:         run.Workspace,
+		Model:             run.ExecutorModel,
+		Agent:             run.AgentName,
+		Permissions:       run.Permissions,
+		Concurrency:       run.Concurrency,
+		DisableDelegation: !run.Delegation,
+		FollowUp:          run.FollowUp,
+		ResumeOf:          run.ResumeOf,
 		OnEvent: func(e event.Event) {
 			select {
 			case ch <- e:
@@ -2607,10 +2619,15 @@ func (m *Model) ingestEvent(run *state.Run, e event.Event) tea.Cmd {
 	if (e.Type == event.StepCompleted || e.Type == event.StepStarted) && !run.Demo && !state.IsModelTurn(e) {
 		// Completed boundaries queue Git evidence. A late explicit start that
 		// upgrades an already-completed implicit boundary reopens it in state,
-		// so it is also eligible for evidence collection.
+		// so it is also eligible for evidence collection. Active delegated
+		// subagents defer the evidence pass until their work is terminal.
 		if step := completedStepFor(run, e); step != nil {
 			stepCmd = m.enqueueStepEvidence(run, step)
 		}
+	}
+	if stepCmd == nil && e.Type == event.AgentCompleted && !run.Demo {
+		// Child completion/failure makes deferred boundaries eligible again.
+		stepCmd = m.flushDeferredStepEvidence(run)
 	}
 	important := e.Type == event.AgentStarted || e.Type == event.AgentCompleted || e.Type == event.Error ||
 		e.Type == event.Retry || e.Type == event.PermissionAsked || e.Type == event.StepStarted || e.Type == event.StepCompleted
@@ -2663,10 +2680,20 @@ func (m *Model) enqueueStepEvidence(run *state.Run, step *state.StepBoundary) te
 	}
 	m.stepPendingKeys[key] = true
 	m.stepQueue = append(m.stepQueue, stepEvidenceTask{runID: run.ID, index: step.Index})
-	if m.stepEvidenceBusy {
+	if m.stepEvidenceBusy || len(run.ActiveDelegatedSubagents()) > 0 {
 		return nil
 	}
 	return m.startNextStepEvidence()
+}
+
+// flushDeferredStepEvidence releases queued/pending completed boundaries once
+// no delegated subagent is still active. It returns a command only when an
+// evidence pass can start immediately.
+func (m *Model) flushDeferredStepEvidence(run *state.Run) tea.Cmd {
+	if run == nil || run.Demo || len(run.ActiveDelegatedSubagents()) > 0 {
+		return nil
+	}
+	return m.enqueuePendingStepEvidence(run)
 }
 
 // startNextStepEvidence collects Git evidence off the UI goroutine, one step
@@ -2676,7 +2703,6 @@ func (m *Model) startNextStepEvidence() tea.Cmd {
 		return nil
 	}
 	task := m.stepQueue[0]
-	m.stepQueue = m.stepQueue[1:]
 	var run *state.Run
 	switch {
 	case m.activeRun != nil && m.activeRun.ID == task.runID:
@@ -2689,15 +2715,23 @@ func (m *Model) startNextStepEvidence() tea.Cmd {
 		}
 	}
 	if run == nil {
+		m.stepQueue = m.stepQueue[1:]
 		delete(m.stepPendingKeys, stepKey(task.runID, task.index))
 		return m.startNextStepEvidence()
+	}
+	// Required delegated work must be terminal before a stage is verified or
+	// committed. Keep the task queued; a child completion/failure flushes it.
+	if len(run.ActiveDelegatedSubagents()) > 0 {
+		return nil
 	}
 	key := stepKey(task.runID, task.index)
 	step := run.StepByIndex(task.index)
 	if step == nil {
+		m.stepQueue = m.stepQueue[1:]
 		delete(m.stepPendingKeys, key)
 		return m.startNextStepEvidence()
 	}
+	m.stepQueue = m.stepQueue[1:]
 	m.stepEvidenceBusy = true
 	// Reopened boundaries (for example an implicit boundary upgraded by a
 	// late explicit marker) reuse the baseline observed before the boundary
@@ -2714,16 +2748,17 @@ func (m *Model) startNextStepEvidence() tea.Cmd {
 		m.stepStarts[key] = before
 	}
 	spec := app.StepSpec{
-		Workspace: run.Workspace,
-		BaseHead:  run.BaseHead,
-		Subject:   runSubjectForUI(run),
-		Policy:    runGitPolicy(run),
-		StepIndex: step.Index,
-		StepLabel: step.Label,
-		Explicit:  step.Explicit,
-		AllowAuto: run.Status == state.StatusRunning || run.Status == state.StatusApproved || m.isActiveRun(run),
-		Before:    before,
-		Now:       m.now(),
+		Workspace:          run.Workspace,
+		BaseHead:           run.BaseHead,
+		Subject:            runSubjectForUI(run),
+		Policy:             runGitPolicy(run),
+		StepIndex:          step.Index,
+		StepLabel:          step.Label,
+		Explicit:           step.Explicit,
+		AllowAuto:          run.Status == state.StatusRunning || run.Status == state.StatusApproved || m.isActiveRun(run),
+		DelegationFailures: append([]string(nil), step.DelegationFailures...),
+		Before:             before,
+		Now:                m.now(),
 	}
 	runID, idx := task.runID, task.index
 	return func() tea.Msg {
@@ -2844,6 +2879,9 @@ func (m *Model) enqueuePendingStepEvidence(run *state.Run) tea.Cmd {
 			first = cmd
 		}
 	}
+	if first == nil && !m.stepEvidenceBusy && len(m.stepQueue) > 0 {
+		first = m.startNextStepEvidence()
+	}
 	return first
 }
 
@@ -2860,6 +2898,12 @@ func (m *Model) maybeFinalizeRun() tea.Cmd {
 	}
 	if run == nil {
 		return nil
+	}
+	// The stream is closed, so any delegated subagent still active never
+	// reported a terminal outcome. Fail it explicitly before verifying steps or
+	// finalizing so unfinished work cannot be committed as verified.
+	if !run.Demo && len(run.ActiveDelegatedSubagents()) > 0 {
+		run.FailActiveDelegatedSubagents(m.now(), "did not report completion before run ended")
 	}
 	// Serialize any completed-but-unfinalized boundaries before finalization
 	// so per-step evidence and commits always precede trailing-run commits,

@@ -158,6 +158,7 @@ func (m *Model) queueConsentBase() queue.Consent {
 		AgentRationale: rationale,
 		Permissions:    cfg.Permissions,
 		GitPolicy:      gitPolicyLabel(cfg),
+		Delegation:     cfg.Delegation,
 		Concurrency:    cfg.Concurrency,
 		ContextRoot:    m.workspace + "|" + strings.Join(ctxPaths, ","),
 	}
@@ -1690,7 +1691,8 @@ func (m *Model) viewQueueConsent() string {
 		{"Agent policy", base.AgentPolicy + queueResolvedSuffix(base)},
 		{"Permissions", base.Permissions},
 		{"Git policy", base.GitPolicy},
-		{"Concurrency", fmt.Sprintf("%d", base.Concurrency)},
+		{"Delegation", onOff(base.Delegation)},
+		{"Concurrency", fmt.Sprintf("%d (0 = OpenCode default)", base.Concurrency)},
 		{"Context", fmt.Sprintf("%d selected file(s)", len(m.selectedContextPaths()))},
 		{"Trust", trustLabel(m.svc != nil && m.svc.Trusted)},
 		{"Batch mode", m.queueModeLabel()},

@@ -183,6 +183,7 @@ func (m *Model) approvalFingerprint() string {
 		prompt, model, agent, workspace, perm, gitPolicy, planner,
 		m.plannerModel, ctx, contextDigest, contextErr,
 		fmt.Sprintf("hf=%t", m.handsFreeEnabled()),
+		fmt.Sprintf("delegation=%t", m.delegationEnabled()),
 		fmt.Sprintf("conc=%d", concurrency),
 		fmt.Sprintf("trusted=%t", trusted),
 		fmt.Sprintf("project=%t", projectOK),

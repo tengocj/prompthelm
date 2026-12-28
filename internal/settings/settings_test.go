@@ -271,3 +271,46 @@ func TestGitPolicyAndHandsFreeNormalizeAndProjectOverrides(t *testing.T) {
 		t.Fatalf("legacy project auto_commit override: %+v", merged)
 	}
 }
+
+func TestDelegationDefaultLegacyFalseAndProjectOverride(t *testing.T) {
+	if !Defaults().Delegation {
+		t.Fatal("delegation must default to enabled")
+	}
+	dir := t.TempDir()
+	// Legacy file omits delegation and keeps the implicit true default.
+	legacy := `{"version":1,"planner":"demo","permissions":"standard"}`
+	if err := os.WriteFile(GlobalPath(dir), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadGlobal(dir)
+	if err != nil || !got.Delegation {
+		t.Fatalf("legacy omitted delegation=%v err=%v", got.Delegation, err)
+	}
+	// Explicit false round-trips distinctly from the default.
+	s := Defaults()
+	s.Delegation = false
+	if err := SaveGlobal(dir, s); err != nil {
+		t.Fatal(err)
+	}
+	got, err = LoadGlobal(dir)
+	if err != nil || got.Delegation {
+		t.Fatalf("explicit false delegation=%v err=%v", got.Delegation, err)
+	}
+	// Repository overrides can disable or re-enable delegation independently.
+	off := false
+	base := Defaults()
+	merged, err := ApplyProject(base, Project{Delegation: &off})
+	if err != nil || merged.Delegation {
+		t.Fatalf("project false delegation=%v err=%v", merged.Delegation, err)
+	}
+	on := true
+	merged, err = ApplyProject(merged, Project{Delegation: &on})
+	if err != nil || !merged.Delegation {
+		t.Fatalf("project true delegation=%v err=%v", merged.Delegation, err)
+	}
+	// Missing project file has no overrides and preserves base delegation.
+	p, ok, err := LoadProject(t.TempDir())
+	if err != nil || ok || p.Delegation != nil {
+		t.Fatalf("missing project=%+v ok=%v err=%v", p, ok, err)
+	}
+}

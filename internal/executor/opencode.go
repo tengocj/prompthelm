@@ -350,18 +350,19 @@ func DiscoverAgents(ctx context.Context) ([]AgentInfo, error) {
 
 // RunRequest is one approved execution request.
 type RunRequest struct {
-	RunID       string
-	Prompt      string
-	Workspace   string
-	Model       string
-	Agent       string
-	Permissions string // "standard" or "auto"
-	SessionID   string // non-empty resumes that OpenCode session
-	Resume      bool
-	Concurrency int
-	FollowUp    string // sanitized operator follow-up for synthetic demo runs
-	ResumeOf    string // source run ID for continuations/follow-ups
-	OnEvent     func(event.Event)
+	RunID             string
+	Prompt            string
+	Workspace         string
+	Model             string
+	Agent             string
+	Permissions       string // "standard" or "auto"
+	SessionID         string // non-empty resumes that OpenCode session
+	Resume            bool
+	Concurrency       int
+	DisableDelegation bool   // primary-only run (no delegated subagents in demo fixtures)
+	FollowUp          string // sanitized operator follow-up for synthetic demo runs
+	ResumeOf          string // source run ID for continuations/follow-ups
+	OnEvent           func(event.Event)
 }
 
 // RunResult is the observed result of a subprocess run.
@@ -1258,6 +1259,25 @@ func (s *runStreamState) handleTool(env ocEnvelope, ts time.Time) {
 	terminal := st.Status == "" || failed ||
 		strings.EqualFold(st.Status, "completed") || strings.EqualFold(st.Status, "done") ||
 		strings.EqualFold(st.Status, "success")
+	lowerTool := strings.ToLower(tool)
+	isSubagent := lowerTool == "task" || lowerTool == "subagent" || lowerTool == "agent" || lowerTool == "delegate" || strings.Contains(lowerTool, "subagent")
+	childID := "child:" + callID
+	childName := ""
+	task := ""
+	startTime := eventTime
+	if st.Time != nil && st.Time.Start > 0 {
+		startTime = s.now(st.Time.Start)
+	}
+	if isSubagent {
+		childName = firstInputString(st.Input, "subagent_type", "agent", "name", "description")
+		if childName == "" {
+			childName = "subagent"
+		}
+		task = firstInputString(st.Input, "description", "prompt", "task")
+		if task == "" {
+			task = inputSummary
+		}
+	}
 	if !terminal {
 		// OpenCode may emit pending/running updates before the terminal tool
 		// state. Emit a distinct start event (never the terminal dedup ID) so a
@@ -1280,6 +1300,23 @@ func (s *runStreamState) handleTool(env ocEnvelope, ts time.Time) {
 			},
 			Reported: true,
 		})
+		if isSubagent {
+			// Track delegated work as an active child from its running/pending
+			// state so step verification waits for it to finish or fail.
+			s.emitNormalized(event.Event{
+				ID:       "oc:agent_started:" + childID,
+				Time:     startTime,
+				Type:     event.AgentStarted,
+				Source:   "executor",
+				AgentID:  childID,
+				ParentID: s.rootID,
+				Name:     redact.SanitizeLine(childName),
+				Status:   "active",
+				Text:     redact.Truncate(redact.SanitizeLine(task), 240),
+				Data:     map[string]any{"role": "subagent", "tool": tool, "call_id": callID, "state": startStatus},
+				Reported: true,
+			})
+		}
 		return
 	}
 	evType := event.ToolCompleted
@@ -1288,23 +1325,7 @@ func (s *runStreamState) handleTool(env ocEnvelope, ts time.Time) {
 		evType = event.ToolFailed
 		status = "error"
 	}
-
-	lowerTool := strings.ToLower(tool)
-	isSubagent := lowerTool == "task" || lowerTool == "subagent" || lowerTool == "agent" || lowerTool == "delegate" || strings.Contains(lowerTool, "subagent")
-	childID := "child:" + callID
 	if isSubagent {
-		childName := firstInputString(st.Input, "subagent_type", "agent", "name", "description")
-		if childName == "" {
-			childName = "subagent"
-		}
-		task := firstInputString(st.Input, "description", "prompt", "task")
-		if task == "" {
-			task = inputSummary
-		}
-		startTime := eventTime
-		if st.Time != nil && st.Time.Start > 0 {
-			startTime = s.now(st.Time.Start)
-		}
 		s.emitNormalized(event.Event{
 			ID:       "oc:agent_started:" + childID,
 			Time:     startTime,

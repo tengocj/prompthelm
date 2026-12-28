@@ -58,6 +58,10 @@ type Agent struct {
 	LastAction     string      `json:"last_action,omitempty"`
 	Blocker        string      `json:"blocker,omitempty"`
 	Error          string      `json:"error,omitempty"`
+	// StepIndex records the planned step boundary current when a delegated
+	// subagent started, so a later failure blocks that stage rather than an
+	// unrelated one. Zero means no step boundary was observed at start.
+	StepIndex int `json:"step_index,omitempty"`
 }
 
 // ApprovalWait is one permission/approval request observed in a run. It is
@@ -130,6 +134,10 @@ type StepBoundary struct {
 	FinalizedAt  time.Time `json:"finalized_at,omitempty"`
 	SkipReason   string    `json:"skip_reason,omitempty"`
 	SkippedPaths []string  `json:"skipped_paths,omitempty"`
+	// DelegationFailures records delegated subagents that failed while this
+	// boundary was the active/unfinalized stage. Such a stage is unverified and
+	// must not produce a misleading step commit.
+	DelegationFailures []string `json:"delegation_failures,omitempty"`
 }
 
 // RunSummary is the persisted end-of-run digest and action menu evidence.
@@ -200,6 +208,7 @@ type Run struct {
 	GitPolicy          string              `json:"git_policy,omitempty"`
 	AutoCommitted      bool                `json:"auto_committed,omitempty"`
 	HandsFree          bool                `json:"hands_free,omitempty"`
+	Delegation         bool                `json:"delegation"`
 	ApprovalHash       string              `json:"approval_hash,omitempty"`
 	Demo               bool                `json:"demo,omitempty"`
 	Task               string              `json:"task,omitempty"`
@@ -553,6 +562,11 @@ func (r *Run) applySideEffects(e event.Event) {
 				case !stale:
 					reactivate = true
 				}
+				if a.Role == "subagent" && a.StepIndex == 0 {
+					if current := r.CurrentStep(); current != nil {
+						a.StepIndex = current.Index
+					}
+				}
 				if reactivate {
 					a.Status = AgentActive
 					if a.Role == "background" || e.Status == "waiting" {
@@ -636,6 +650,13 @@ func (r *Run) applySideEffects(e event.Event) {
 				}
 				if errMsg != "" && (applied || a.Error == "") {
 					a.Error = errMsg
+				}
+				if a.Role == "subagent" && a.Status == AgentFailed {
+					name := a.Name
+					if strings.TrimSpace(name) == "" {
+						name = a.ID
+					}
+					r.recordDelegationFailureForStep(a.StepIndex, name)
 				}
 			}
 		}
@@ -1846,6 +1867,118 @@ func (r *Run) AgentList() []*Agent {
 		return ai.Status < aj.Status
 	})
 	return out
+}
+
+// IsDelegatedSubagent reports whether a is a delegated child specialist.
+func (a *Agent) IsDelegatedSubagent() bool {
+	return a != nil && a.Role == "subagent"
+}
+
+// ActiveDelegatedSubagents returns delegated subagents that have started and
+// have not yet reported a terminal done/failed/inactive outcome.
+func (r *Run) ActiveDelegatedSubagents() []*Agent {
+	var out []*Agent
+	for _, a := range r.AgentList() {
+		if !a.IsDelegatedSubagent() {
+			continue
+		}
+		switch a.Status {
+		case AgentActive, AgentWaiting, "":
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// FailedDelegatedSubagents returns delegated subagents that explicitly failed.
+func (r *Run) FailedDelegatedSubagents() []*Agent {
+	var out []*Agent
+	for _, a := range r.AgentList() {
+		if a.IsDelegatedSubagent() && a.Status == AgentFailed {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// FailActiveDelegatedSubagents explicitly fails any delegated subagent still
+// active or waiting when a run ends without a terminal child event. It returns
+// the number of agents marked failed so callers can surface the condition.
+func (r *Run) FailActiveDelegatedSubagents(now time.Time, reason string) int {
+	active := r.ActiveDelegatedSubagents()
+	for _, a := range active {
+		name := a.Name
+		if strings.TrimSpace(name) == "" {
+			name = a.ID
+		}
+		r.recordDelegationFailureForStep(a.StepIndex, name)
+		a.Status = AgentFailed
+		if strings.TrimSpace(reason) != "" && a.Error == "" {
+			a.Error = reason
+		}
+		a.Blocker = ""
+		if a.EndedAt.IsZero() || now.After(a.EndedAt) {
+			a.EndedAt = now
+		}
+		if a.LastActivityAt.IsZero() || now.After(a.LastActivityAt) {
+			a.LastActivityAt = now
+		}
+	}
+	if len(active) > 0 {
+		r.UpdatedAt = now
+	}
+	return len(active)
+}
+
+// RecordDelegationFailure attaches a failed delegated subagent to the current
+// stage boundary (the newest incomplete or unfinalized boundary, else the
+// newest boundary). It is idempotent per display name.
+func (r *Run) RecordDelegationFailure(name string) {
+	name = strings.TrimSpace(name)
+	if r == nil || name == "" || len(r.Steps) == 0 {
+		return
+	}
+	idx := -1
+	for i := len(r.Steps) - 1; i >= 0; i-- {
+		if r.Steps[i].Status != "completed" || r.Steps[i].FinalizedAt.IsZero() {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		idx = len(r.Steps) - 1
+	}
+	r.addDelegationFailureAt(idx, name)
+}
+
+// recordDelegationFailureForStep prefers the boundary recorded when the child
+// started and falls back to the currently active boundary.
+func (r *Run) recordDelegationFailureForStep(stepIndex int, name string) {
+	if r == nil || strings.TrimSpace(name) == "" {
+		return
+	}
+	name = strings.TrimSpace(name)
+	if stepIndex > 0 {
+		for i := range r.Steps {
+			if r.Steps[i].Index == stepIndex {
+				r.addDelegationFailureAt(i, name)
+				return
+			}
+		}
+	}
+	r.RecordDelegationFailure(name)
+}
+
+func (r *Run) addDelegationFailureAt(idx int, name string) {
+	if r == nil || idx < 0 || idx >= len(r.Steps) || name == "" {
+		return
+	}
+	for _, existing := range r.Steps[idx].DelegationFailures {
+		if existing == name {
+			return
+		}
+	}
+	r.Steps[idx].DelegationFailures = append(r.Steps[idx].DelegationFailures, name)
 }
 
 // ActiveAgents returns agents currently observed active (not background jobs).

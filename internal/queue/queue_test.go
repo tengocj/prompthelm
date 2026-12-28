@@ -723,6 +723,11 @@ func TestConsentFingerprintDeterministic(t *testing.T) {
 	if c4.Fingerprint() == fp1 || c4.ScopeFingerprint() == c.ScopeFingerprint() {
 		t.Fatal("scope change must change fingerprint")
 	}
+	c5 := c
+	c5.Delegation = !c.Delegation
+	if c5.Fingerprint() == fp1 || c5.ScopeFingerprint() == c.ScopeFingerprint() {
+		t.Fatal("delegation toggle must change consent scope fingerprint")
+	}
 	if c.ScopeFingerprint() != c4.Prepared().ScopeFingerprint() && false {
 		t.Fatal("unreachable")
 	}
