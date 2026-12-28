@@ -166,6 +166,32 @@ func (s *ptySession) waitForSince(sub string, from int, timeout time.Duration) {
 	s.t.Fatalf("timed out waiting for %q; output tail:\n%s", sub, s.tail(2000))
 }
 
+// waitForSummarySection waits for a newly opened summary frame, then scrolls
+// the summary when the requested section is below the viewport. A transient
+// status row shrinks the body at small sizes, so the top frame can omit later
+// sections until the status clears or the user scrolls. screenFrom must be
+// captured before the key that opens the summary so matches cannot come from
+// an earlier screen.
+func (s *ptySession) waitForSummarySection(screenFrom int, timeout time.Duration, section string) string {
+	s.t.Helper()
+	s.waitForSince("Run summary", screenFrom, timeout)
+	s.waitForSince("Completed (observed)", screenFrom, timeout)
+	out := s.output()
+	if screenFrom < 0 || screenFrom > len(out) {
+		screenFrom = 0
+	}
+	if !strings.Contains(out[screenFrom:], section) {
+		navFrom := len(out)
+		s.send(" ") // pgdown scrolls the summary viewport
+		s.waitForSince(section, navFrom, timeout)
+	}
+	out = s.output()
+	if screenFrom > len(out) {
+		screenFrom = 0
+	}
+	return out[screenFrom:]
+}
+
 func (s *ptySession) tail(n int) string {
 	out := s.output()
 	if len(out) > n {
@@ -281,10 +307,8 @@ func TestPTYGuidedDemoFlowMultipleSizes(t *testing.T) {
 			// observed completion from remaining/unresolved evidence.
 			from := len(s.output())
 			s.send("s")
-			s.waitForSince("Run summary", from, 4*time.Second)
 			summaryWants := []string{"Completed (observed)", "Remaining / unresolved"}
-			waitLabels(from, 4*time.Second, summaryWants...)
-			summary := s.output()[from:]
+			summary := s.waitForSummarySection(from, 4*time.Second, "Remaining / unresolved")
 			for _, want := range summaryWants {
 				if !strings.Contains(summary, want) {
 					t.Fatalf("summary frame missing %q at %dx%d:\n%s", want, size.cols, size.rows, s.tail(2000))
@@ -357,8 +381,12 @@ func TestPTYGuidedDemoFlowMultipleSizes(t *testing.T) {
 			s.waitForSince("Run completed", from, 6*time.Second)
 			from = len(s.output())
 			s.send("s")
-			s.waitForSince("Run summary", from, 4*time.Second)
-			waitLabels(from, 4*time.Second, "Remaining / unresolved")
+			summary = s.waitForSummarySection(from, 4*time.Second, "Remaining / unresolved")
+			for _, want := range []string{"Completed (observed)", "Remaining / unresolved"} {
+				if !strings.Contains(summary, want) {
+					t.Fatalf("follow-up summary frame missing %q at %dx%d:\n%s", want, size.cols, size.rows, s.tail(2000))
+				}
+			}
 
 			runs = loadPTYRuns(t, filepath.Join(s.root, "data"))
 			var cont state.Run

@@ -103,6 +103,77 @@ func TestOverviewSummaryScrollCopyAndStats(t *testing.T) {
 	}
 }
 
+// TestOverviewSummaryRemainingReachableWithTransientStatus guards the small
+// viewport case where the run-completed status row shrinks the summary body so
+// Remaining / unresolved sits below the first frame. The section must be
+// reachable by scrolling at every supported size without waiting for the
+// status row to clear.
+func TestOverviewSummaryRemainingReachableWithTransientStatus(t *testing.T) {
+	sizes := []struct {
+		name string
+		w, h int
+	}{
+		{"80x24", 80, 24},
+		{"120x40", 120, 40},
+		{"64x20", 64, 20},
+		{"250x32", 250, 32},
+	}
+	for _, size := range sizes {
+		t.Run(size.name, func(t *testing.T) {
+			m, _ := newTestModel(t, false)
+			pump(m, m.Init())
+			r := newAgentsTestRun()
+			r.Status = state.StatusCompleted
+			r.Summary = &state.RunSummary{
+				Status:   string(state.StatusCompleted),
+				Headline: "Run completed with no observed failures",
+				Elapsed:  "<1s",
+				Outcome:  "completed · remaining 1",
+				Completed: []string{
+					"step completed: step 1 started (demo follow-up)",
+					"step completed: step 2 started (demo follow-up summary)",
+					"run completed (no explicit step boundaries reported)",
+					"1 reported test result(s)",
+					"follow-up completed",
+				},
+				Remaining:     []string{"verify the zero guard returns an explicit error"},
+				TestsReported: 1,
+				TestsPassed:   1,
+			}
+			m.run = r
+			m.mode = ModeSummary
+			m.summaryReturn = ModeRunning
+			m.summaryScroll = 0
+			m.summaryPinned = false
+			m.status = "✓ Run completed"
+			m.Update(tea.WindowSizeMsg{Width: size.w, Height: size.h})
+
+			top := plainView(m)
+			if !strings.Contains(top, "Run summary") || !strings.Contains(top, "Completed (observed)") {
+				t.Fatalf("%s summary top missing core sections:\n%s", size.name, top)
+			}
+			if size.name == "64x20" {
+				if strings.Contains(top, "Remaining / unresolved") {
+					t.Fatalf("64x20 summary unexpectedly fits Remaining above the fold:\n%s", top)
+				}
+				if !strings.Contains(top, "more below") {
+					t.Fatalf("64x20 summary missing more-below indicator:\n%s", top)
+				}
+			}
+			if !strings.Contains(top, "Remaining / unresolved") {
+				sendAndPump(m, "pgdown")
+			}
+			view := plainView(m)
+			for _, want := range []string{"Remaining / unresolved", "verify the zero guard returns an explicit error"} {
+				if !strings.Contains(view, want) {
+					t.Fatalf("%s scrolled summary missing %q:\n%s", size.name, want, view)
+				}
+			}
+			assertFrameBounds(t, m)
+		})
+	}
+}
+
 func TestOverviewSessionUsageUnknownsAndErrorsStayRunScoped(t *testing.T) {
 	unknown := sessionUsageLine(executor.SessionInfo{})
 	if !strings.Contains(unknown, "in unknown") || !strings.Contains(unknown, "out unknown") || !strings.Contains(unknown, "cost unknown") {
