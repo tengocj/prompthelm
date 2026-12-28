@@ -5,9 +5,9 @@ after running the command/evidence and recording the result.
 
 ## Owner decisions (resolve before public release)
 
-- [ ] **License choice** — choose and add a `LICENSE` file (candidate options:
-      MIT, Apache-2.0, or another owner-preferred license). The repository
-      currently has no license file.
+- [x] **License choice** — Apache-2.0 selected and added as `LICENSE`
+      (copyright 2026 tengocj), with attribution in `NOTICE` and a License
+      section in `README.md`.
 - [ ] **Publication destination** — confirm the canonical repository URL and
       module path (`github.com/prompthelm/prompthelm` may be changed before
       tagging if the owner chooses a different namespace).

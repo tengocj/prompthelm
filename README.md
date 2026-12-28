@@ -1415,6 +1415,7 @@ those separately if desired.
 
 ## License
 
-The repository owner has not selected a license yet; see
-[docs/release-checklist.md](docs/release-checklist.md) for the pending owner
-decision before public release.
+PromptHelm is licensed under the [Apache License, Version 2.0](LICENSE).
+Copyright 2026 tengocj. See [NOTICE](NOTICE) for attribution details,
+including the vendored MIT-licensed copy of Bubble Tea in
+`third_party/bubbletea`.
