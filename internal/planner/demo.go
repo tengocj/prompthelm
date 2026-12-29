@@ -470,8 +470,8 @@ func demoBrief(task, answer string, contextPaths []string, gitPolicy string) bri
 		},
 		Steps: []string{
 			demoInspectStep(contextPaths),
-			"Implement the change described in the objective.",
-			"Add or update focused tests for the new behavior and edge cases.",
+			"Implement: " + singleLine(task, 120),
+			"Add or update focused tests for: " + singleLine(task, 100) + " and edge cases.",
 			"Run the project's tests and review the diff.",
 		},
 		AcceptanceCriteria: []string{

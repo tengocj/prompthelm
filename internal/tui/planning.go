@@ -2747,18 +2747,26 @@ func (m *Model) startNextStepEvidence() tea.Cmd {
 		}
 		m.stepStarts[key] = before
 	}
+	preexisting := make(map[string]bool, len(run.Preexisting))
+	for _, p := range run.Preexisting {
+		if p != "" {
+			preexisting[p] = true
+		}
+	}
 	spec := app.StepSpec{
-		Workspace:          run.Workspace,
-		BaseHead:           run.BaseHead,
-		Subject:            runSubjectForUI(run),
-		Policy:             runGitPolicy(run),
-		StepIndex:          step.Index,
-		StepLabel:          step.Label,
-		Explicit:           step.Explicit,
-		AllowAuto:          run.Status == state.StatusRunning || run.Status == state.StatusApproved || m.isActiveRun(run),
-		DelegationFailures: append([]string(nil), step.DelegationFailures...),
-		Before:             before,
-		Now:                m.now(),
+		Workspace:            run.Workspace,
+		BaseHead:             run.BaseHead,
+		Subject:              runSubjectForUI(run),
+		Policy:               runGitPolicy(run),
+		StepIndex:            step.Index,
+		StepLabel:            step.Label,
+		Explicit:             step.Explicit,
+		AllowAuto:            run.Status == state.StatusRunning || run.Status == state.StatusApproved || m.isActiveRun(run),
+		DelegationFailures:   append([]string(nil), step.DelegationFailures...),
+		VerificationFailures: run.StepVerificationFailures(step),
+		PreexistingPaths:     preexisting,
+		Before:               before,
+		Now:                  m.now(),
 	}
 	runID, idx := task.runID, task.index
 	return func() tea.Msg {
@@ -2809,10 +2817,15 @@ func (m *Model) applyStepEvidenceMsg(msg stepEvidenceMsg) tea.Cmd {
 				m.stepPendingKeys[key] = true
 				task := stepEvidenceTask{runID: run.ID, index: step.Index}
 				m.stepQueue = append([]stepEvidenceTask{task}, m.stepQueue...)
-				if next := m.startNextStepEvidence(); next != nil {
-					return next
+				next := m.startNextStepEvidence()
+				var cmds []tea.Cmd
+				if next != nil {
+					cmds = append(cmds, next)
 				}
-				return nil
+				if cmd := m.resumeRunEventsAfterStepEvidence(msg.runID); cmd != nil {
+					cmds = append(cmds, cmd)
+				}
+				return tea.Batch(cmds...)
 			}
 			app.ApplyStepEvidence(run, step, msg.ev)
 			if m.stepBases == nil {
@@ -2822,7 +2835,7 @@ func (m *Model) applyStepEvidenceMsg(msg stepEvidenceMsg) tea.Cmd {
 			if m.activeRun != nil && m.activeRun.ID == run.ID {
 				m.stepBase = msg.ev.After
 			}
-			if step.Explicit && m.stepStarts != nil {
+			if step.Explicit && m.stepStarts != nil && !step.RetryableFailure() {
 				delete(m.stepStarts, key)
 			}
 			run.Summary = run.BuildSummary(m.now())
@@ -2841,7 +2854,28 @@ func (m *Model) applyStepEvidenceMsg(msg stepEvidenceMsg) tea.Cmd {
 			cmds = append(cmds, fin)
 		}
 	}
+	// When stream reads were paused behind this step boundary commit, resume
+	// only after every queued boundary evidence pass has completed. This keeps
+	// an observed boundary's commit ordered before the next step's events are
+	// ingested (and prevents an empty commit if the boundary had no changes).
+	if cmd := m.resumeRunEventsAfterStepEvidence(msg.runID); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
 	return tea.Batch(cmds...)
+}
+
+// resumeRunEventsAfterStepEvidence restarts the event read loop paused while
+// step evidence was pending. A still-queued boundary (for example one deferred
+// behind an active delegated child) also needs stream reads resumed so the
+// child's completion can release it.
+func (m *Model) resumeRunEventsAfterStepEvidence(runID string) tea.Cmd {
+	if m.stepEvidenceBusy || m.runEvCh == nil || m.eventsClosed {
+		return nil
+	}
+	if active := m.activeRun; active != nil && active.ID == runID {
+		return m.waitRunEvent(m.runEvCh, active.ID)
+	}
+	return nil
 }
 
 func cloneRunForFinalize(r *state.Run) *state.Run {

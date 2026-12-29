@@ -261,7 +261,9 @@ Once a planner is selected, the Home composer opens. The normal flow is:
    percentages are shown. `esc` cancels planning and restores the task to the
    composer; follow-up planning preserves the steer draft and source run.
 4. **Review the brief.** It contains title, objective, scope, out-of-scope,
-   constraints, ordered steps, acceptance criteria, tests, commit policy,
+   constraints, ordered steps (one explicit step per independently actionable
+   subtask, each with a concrete work label and verification/completion
+   boundary), acceptance criteria, tests, commit policy,
    assumptions, risks/mitigations, and final-report expectations. You can edit
    a field (`e` or `enter`), ask the planner to revise it (`r`), view the diff
    (`d`), undo the last edit/revision (`u`), copy the exact execution prompt
@@ -700,27 +702,40 @@ remain visible as changed-path evidence for review.
   changed during the run and were not pre-existing (or left uncommitted by an
   executor commit). Executor-created commits are reconciled/deduped, not
   duplicated. The legacy `auto_commit=true` boolean upgrades to `end`.
-- `step`: the execution prompt asks the executor to emit standalone
-  `[[PROMPTHELM_STEP_START:<n>]]` / `[[PROMPTHELM_STEP_COMPLETE:<n>]]` marker
-  lines using the brief's 1-based step numbers (OpenCode `step_start` /
-  `step_finish` events remain model turns, not planned steps). At each
-  explicitly correlated completed step boundary, PromptHelm commits the
-  Git-observed paths that changed since the previous boundary (again excluding
-  pre-existing dirty paths); steps with no new changes complete without empty
-  commits. Pending boundary evidence is finalized before trailing work, and any
-  remaining changed paths are committed as trailing work at finalization. Each
-  commit records its trigger (`auto-step` or `auto-end`), step index, and
-  subject; step evidence is stored with the step boundary. Duplicate,
-  out-of-order, and malformed boundaries stay idempotent and explicit.
-  Executor commits made during the step are reconciled alongside the step
-  commit and never duplicated. Step evidence/commits and finalization wait
+- `step`: the planner is instructed to create one explicit ordered step per
+  independently actionable subtask, with a concrete work label and
+  verification/completion boundary, and the execution prompt asks the executor
+  to emit standalone `[[PROMPTHELM_STEP_START:<n>]]` /
+  `[[PROMPTHELM_STEP_COMPLETE:<n>]]` marker lines using the brief's 1-based
+  step numbers (OpenCode `step_start` / `step_finish` events remain model
+  turns, not planned steps). The executor emits COMPLETE only after that
+  step's verification passes and lets PromptHelm own commits. At each
+  explicitly correlated verified step boundary, PromptHelm commits the
+  Git-observed paths that changed since the previous boundary before later
+  step events are ingested (again excluding pre-existing dirty paths); repeated
+  edits to the same file across subtasks each produce a new boundary commit
+  when content changed. Steps with no new changes complete without empty
+  commits. Failed verification (a reported failing test in the step window or
+  a failed completion status) marks the boundary unverified, skips its commit
+  with a visible reason, and leaves the changes dirty so a later verified step
+  or finalization can still preserve them. Pending boundary evidence is
+  finalized before trailing work, and finalization only commits genuinely
+  outstanding changed paths as trailing work, preserving earlier incremental
+  commits. Each commit records its trigger (`auto-step` or `auto-end`), step
+  index, and subject; step evidence is stored with the step boundary.
+  Duplicate, out-of-order, and malformed boundaries stay idempotent and
+  explicit. Executor commits made during the step are reconciled alongside the
+  step commit and never duplicated. Step evidence/commits and finalization wait
   until required delegated subagents are terminal; a failed or unfinished
   delegated child leaves the affected stage (and trailing work) uncommitted
   with the failure and skipped paths surfaced for review.
 
-Commit messages are bounded and derived from the brief title/objective or task
-(`prompthelm: ...` / `prompthelm: step N: label — subject`). History is never
-rewritten: only explicit path staging/commit is used.
+Commit messages are unbranded (no injected product prefix), bounded, and
+derived from the planned step label and brief title/objective/task
+(`step N: label — subject`, or `subject` for trailing commits). The actual
+work label is always included; generic labels fall back to the brief subject,
+and existing conventional-commit prefixes in a label or subject are preserved.
+History is never rewritten: only explicit path staging/commit is used.
 
 Set the policy globally or per trusted repository (`--project` writes require
 `prompthelm settings trust --dir DIR` first):

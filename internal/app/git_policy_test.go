@@ -426,6 +426,55 @@ func TestStepEvidenceExplicitReopenNoEmptyCommitTrailingAndPreexisting(t *testin
 	}
 }
 
+func TestStepVerificationFailureSkipsCommitAndLaterStepPreservesChanges(t *testing.T) {
+	ws := newRepo(t)
+	svc := policyService(t, ws)
+	before := git.Observe(context.Background(), ws)
+	r := policyRun(svc, ws, before, settings.GitPolicyStep)
+	r.Brief.Steps = []string{"Implement shared behavior", "Verify and refine shared behavior"}
+	base := time.Now().UTC()
+	if err := os.WriteFile(filepath.Join(ws, "shared.txt"), []byte("first attempt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.Append(event.Event{ID: "s1-start", Time: base.Add(time.Second), Type: event.StepStarted, AgentID: "root", Name: "Implement shared behavior", Status: "started", Data: map[string]any{"index": 1}}, 100)
+	r.Append(event.Event{ID: "s1-fail", Time: base.Add(2 * time.Second), Type: event.TestResult, AgentID: "root", Name: "go test ./...", Status: "reported fail"}, 100)
+	r.Append(event.Event{ID: "s1-complete", Time: base.Add(3 * time.Second), Type: event.StepCompleted, AgentID: "root", Name: "Implement shared behavior", Status: "completed", Data: map[string]any{"index": 1}}, 100)
+	step1 := r.StepByIndex(1)
+	baseSnap := svc.FinalizeStep(context.Background(), r, step1, before)
+	if step1.Commit != "" || len(r.Commits) != 0 || step1.Verified || !strings.Contains(step1.SkipReason, "verification failed") {
+		t.Fatalf("failed verification should leave step uncommitted: step=%+v commits=%+v", step1, r.Commits)
+	}
+	if status := gitRun(t, ws, "status", "--porcelain"); !strings.Contains(status, "shared.txt") {
+		t.Fatalf("failed verification change lost: %q", status)
+	}
+	// The next verified step edits the same file and commits the pending work.
+	if err := os.WriteFile(filepath.Join(ws, "shared.txt"), []byte("first attempt\nverified second attempt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.Append(event.Event{ID: "s2-start", Time: base.Add(4 * time.Second), Type: event.StepStarted, AgentID: "root", Name: "Verify and refine shared behavior", Status: "started", Data: map[string]any{"index": 2}}, 100)
+	r.Append(event.Event{ID: "s2-pass", Time: base.Add(5 * time.Second), Type: event.TestResult, AgentID: "root", Name: "go test ./...", Status: "reported pass"}, 100)
+	r.Append(event.Event{ID: "s2-complete", Time: base.Add(6 * time.Second), Type: event.StepCompleted, AgentID: "root", Name: "Verify and refine shared behavior", Status: "completed", Data: map[string]any{"index": 2}}, 100)
+	step2 := r.StepByIndex(2)
+	baseSnap = svc.FinalizeStep(context.Background(), r, step2, baseSnap)
+	if step2.Commit == "" || !step2.Verified || len(r.Commits) != 1 || r.Commits[0].Step != 2 {
+		t.Fatalf("later verified step commit wrong: step=%+v commits=%+v err=%q", step2, r.Commits, r.Error)
+	}
+	if strings.Contains(strings.ToLower(r.Commits[0].Subject), "prompthelm") {
+		t.Fatalf("step subject leaked branding: %q", r.Commits[0].Subject)
+	}
+	show := gitRun(t, ws, "show", "--format=", r.Commits[0].Hash)
+	if !strings.Contains(show, "first attempt") || !strings.Contains(show, "verified second attempt") {
+		t.Fatalf("later step commit lost pending changes: %s", show)
+	}
+	svc.FinalizeRunFrom(context.Background(), r, executor.RunResult{ExitCode: 0, Completed: true}, before)
+	if len(r.Commits) != 1 {
+		t.Fatalf("finalization duplicated incremental work: %+v", r.Commits)
+	}
+	if status := gitRun(t, ws, "status", "--porcelain"); status != "" {
+		t.Fatalf("working tree not clean: %q", status)
+	}
+}
+
 func TestStepEvidenceCommitFailureIsVisibleAndPreservesTree(t *testing.T) {
 	ws := newRepo(t)
 	svc := policyService(t, ws)

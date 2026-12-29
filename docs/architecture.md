@@ -99,10 +99,10 @@ approval, and reports only observed evidence from OpenCode and Git.
    planned `Run.Steps`; planned step completion requires an explicitly
    correlated index boundary. The rendered brief instructs the executor to
    report standalone `[[PROMPTHELM_STEP_START:<n>]]` /
-   `[[PROMPTHELM_STEP_COMPLETE:<n>]]` markers, which the streaming adapter
-   parses tolerantly into explicit indexed boundary events (including across
-   fragmented output) and dedupes. Scoped session totals are attached
-   separately. Delegated child agents are tracked from OpenCode `task`/
+   `[[PROMPTHELM_STEP_COMPLETE:<n>]]` markers only after each step's
+   verification/completion check, which the streaming adapter parses tolerantly
+   into explicit indexed boundary events (including across fragmented output)
+   and dedupes. Scoped session totals are attached separately. Delegated child agents are tracked from OpenCode `task`/
    subagent tool states (including running/pending states) under their parent;
    required active children defer step evidence/commits so their edits stay
    with the correct stage. A failed child records the failure on its observed
@@ -113,11 +113,15 @@ approval, and reports only observed evidence from OpenCode and Git.
    remaining non-pre-existing changed paths after a completed run; `step`
    commits only at explicitly correlated, verified step boundaries (isolating
    newly changed paths and recording a visible skip reason for implicit,
-   ambiguous, or delegation-failed evidence) after pending boundary evidence is
-   serialized and required delegated subagents are terminal, and commits
-   trailing changes at finalization unless a delegated child failed. Steps
-   with no new changes complete without empty commits; duplicate, out-of-order,
-   and malformed boundaries are handled idempotently. Any delegated child still
+   ambiguous, delegation-failed, or failed-verification evidence) after pending
+   boundary evidence is serialized and required delegated subagents are
+   terminal, and commits only genuinely outstanding trailing changes at
+   finalization unless a delegated child failed. Steps with no new changes
+   complete without empty commits; repeated edits to the same file across
+   subtasks each commit when content changed; duplicate, out-of-order, and
+   malformed boundaries are handled idempotently. Automatic subjects are
+   unbranded and derived from the actual step work label and brief subject,
+   preserving conventional prefixes. Any delegated child still
    active when the event stream closes is marked failed explicitly before
    evidence/finalization; failed or unfinished child work stays uncommitted
    with its failure and skipped paths surfaced for review. Executor

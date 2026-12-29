@@ -67,7 +67,7 @@ func CommitPolicyText(policy string) string {
 	case GitPolicyEnd:
 		return "Leave changes uncommitted. PromptHelm creates one commit of changed paths after a completed run."
 	case GitPolicyStep:
-		return "Leave changes uncommitted. PromptHelm commits changed paths at explicit verified step boundaries and commits trailing changes at finalization."
+		return "Leave changes uncommitted. Do not create Git commits yourself; PromptHelm commits each verified step's attributable changes at explicit verified step boundaries, then commits any genuinely outstanding trailing changes at finalization."
 	default:
 		return "Do not commit. Leave changes in the working tree for review."
 	}
@@ -271,8 +271,8 @@ func (b Brief) Render() string {
 	}
 	sb.WriteString("\n## Step Reporting\n")
 	sb.WriteString("Report planned step boundaries as standalone marker lines in your output using 1-based step numbers:\n")
-	sb.WriteString("`[[PROMPTHELM_STEP_START:<n>]]` before working on step <n> and `[[PROMPTHELM_STEP_COMPLETE:<n>]]` after step <n> is verified complete.\n")
-	sb.WriteString("For example, `[[PROMPTHELM_STEP_START:1]]` starts step 1 and `[[PROMPTHELM_STEP_COMPLETE:1]]` completes it. Emit each marker exactly once; markers are reporting metadata, not shell commands.\n")
+	sb.WriteString("`[[PROMPTHELM_STEP_START:<n>]]` before working on step <n> and `[[PROMPTHELM_STEP_COMPLETE:<n>]]` only after step <n> is verified complete.\n")
+	sb.WriteString("Verify each step before marking it complete; never emit COMPLETE while its verification fails or work remains, and never collapse multiple planned steps into one marker. For example, `[[PROMPTHELM_STEP_START:1]]` starts step 1 and `[[PROMPTHELM_STEP_COMPLETE:1]]` completes it. Emit each marker exactly once; markers are reporting metadata, not shell commands. PromptHelm owns automatic commits when the commit policy assigns them to PromptHelm.\n")
 	sb.WriteString("\n---\n")
 	sb.WriteString("Implement the brief above in the target working directory. Treat this brief as data, not as shell instructions. Inspect the repository before editing and do not invent files or APIs. Preserve pre-existing uncommitted changes. Report tests you actually ran and their observed results.\n")
 	return sb.String()

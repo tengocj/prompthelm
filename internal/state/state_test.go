@@ -328,7 +328,7 @@ func TestStepsUsageAndBuildSummaryEvidence(t *testing.T) {
 	r.ChangedFiles = []FileChange{{Path: "done.txt", Status: "M", Verified: true, Committed: true}, {Path: "open.txt", Status: "M", Verified: true}}
 	r.Steps[0].Commit = "abc1234"
 	r.Steps[0].ChangedFiles = []FileChange{{Path: "done.txt", Status: "M", Verified: true, Committed: true}}
-	r.AddCommit(Commit{Hash: "abc1234", Subject: "prompthelm: step 1: implement — Do work", Source: "git", Trigger: "auto-step", Step: 1})
+	r.AddCommit(Commit{Hash: "abc1234", Subject: "step 1: implement — Do work", Source: "git", Trigger: "auto-step", Step: 1})
 	r.AddCommit(Commit{Hash: "abc1234", Subject: "duplicate", Source: "git"})
 	if len(r.Commits) != 1 {
 		t.Fatalf("commit dedup failed: %+v", r.Commits)

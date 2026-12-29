@@ -147,6 +147,8 @@ func BuildPrompt(req Request) string {
 	sb.WriteString(`{"kind":"brief","brief":{"title":"...","objective":"...","scope":["..."],"out_of_scope":["..."],"constraints":["..."],"steps":["..."],"acceptance_criteria":["..."],"tests":["..."],"commit_policy":"...","assumptions":["..."],"risks":["..."],"final_report":["..."]}}` + "\n\n")
 	sb.WriteString("Rules:\n")
 	sb.WriteString("- objective, steps, acceptance_criteria, and commit_policy must be populated; scope, out_of_scope, constraints, tests, assumptions, risks, and final_report may be empty arrays.\n")
+	sb.WriteString("- Create one explicit ordered step for every independently actionable subtask. Do not collapse distinct subtasks (separate files/modules, behaviors, or validation phases) into one step.\n")
+	sb.WriteString("- Give each step a concrete action-oriented label describing the actual work (for example \"Add zero-divisor guard to Divide\"), not a generic label like \"step 1\" or \"implement\". Each step must end at a clear completion and verification boundary so the executor can verify it before marking it complete and starting the next step.\n")
 	sb.WriteString("- Include a first step that inspects the relevant repository files and existing tests, then concrete ordered implementation steps, focused validation/tests, and a final verification step.\n")
 	sb.WriteString("- Acceptance criteria must be testable and specific. Include risk handling or rollback notes when relevant, and final_report items covering changes made, tests run with observed results, and remaining issues.\n")
 	sb.WriteString("- Preserve the user's intent, constraints, and corrections from the transcript. Mark uncertainty in assumptions instead of guessing repository facts.\n")

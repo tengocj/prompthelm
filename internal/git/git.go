@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"syscall"
@@ -323,7 +324,7 @@ func AutoCommit(ctx context.Context, dir, message string, paths []string) (strin
 		return "", fmt.Errorf("git add: %w", err)
 	}
 	if message == "" {
-		message = "prompthelm: apply reviewed brief"
+		message = "apply reviewed brief"
 	}
 	commitArgs := append([]string{"commit", "-m", message, "--"}, commitPaths...)
 	if _, err := runGit(ctx, root, commitArgs...); err != nil {
@@ -424,17 +425,39 @@ func restoreIndex(dir, indexPath string, data []byte, existed bool) {
 	}
 }
 
+var (
+	genericStepLabelPattern = regexp.MustCompile(`(?i)^(?:step|subtask)\s+\d+[.:)\-]?$`)
+	conventionalPrefixRE    = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]*(?:\([^)]*\))?!?:[ \t]*`)
+)
+
 // StepCommitMessage builds a bounded, data-only commit subject for a commit
-// created at an observed step boundary.
+// created at an observed step boundary. The planned step label describes the
+// actual work; a generic/empty label falls back to the brief subject. Existing
+// conventional-commit prefixes on the label or brief subject are preserved.
 func StepCommitMessage(subject string, idx int, label string) string {
-	base := strings.TrimPrefix(CommitMessage(subject), "prompthelm: ")
-	detail := strings.TrimSpace(strings.Join(strings.Fields(redact.Clean(label)), " "))
-	if detail == "" || strings.EqualFold(detail, "step") {
-		detail = fmt.Sprintf("step %d", idx)
-	} else {
-		detail = fmt.Sprintf("step %d: %s", idx, detail)
+	base := CommitMessage(subject)
+	detail := strings.Join(strings.Fields(redact.Clean(label)), " ")
+	if genericStepLabel(detail) {
+		detail = ""
 	}
-	msg := "prompthelm: " + detail + " — " + base
+	var msg string
+	switch {
+	case detail != "" && conventionalPrefix(detail) != "":
+		// The planned step already carries a repository commit convention.
+		msg = detail
+	case detail != "":
+		if prefix := conventionalPrefix(base); prefix != "" {
+			msg = prefix + detail
+		} else if strings.EqualFold(detail, strings.TrimSuffix(base, "…")) {
+			msg = fmt.Sprintf("step %d: %s", idx, detail)
+		} else {
+			msg = fmt.Sprintf("step %d: %s — %s", idx, detail, base)
+		}
+	case conventionalPrefix(base) != "":
+		msg = base
+	default:
+		msg = fmt.Sprintf("step %d: %s", idx, base)
+	}
 	r := []rune(msg)
 	if len(r) > 100 {
 		msg = string(r[:99]) + "…"
@@ -442,8 +465,21 @@ func StepCommitMessage(subject string, idx int, label string) string {
 	return msg
 }
 
+func genericStepLabel(label string) bool {
+	label = strings.TrimSpace(label)
+	if label == "" || strings.EqualFold(label, "step") || strings.EqualFold(label, "step.") {
+		return true
+	}
+	return genericStepLabelPattern.MatchString(label)
+}
+
+func conventionalPrefix(subject string) string {
+	return conventionalPrefixRE.FindString(subject)
+}
+
 // CommitMessage builds a bounded, data-only commit subject from a brief title
-// or objective.
+// or objective without injecting product branding. Existing conventional
+// prefixes are preserved as-is.
 func CommitMessage(subject string) string {
 	s := strings.Join(strings.Fields(redact.Clean(subject)), " ")
 	if s == "" {
@@ -453,5 +489,5 @@ func CommitMessage(subject string) string {
 	if len(r) > 60 {
 		s = string(r[:59]) + "…"
 	}
-	return "prompthelm: " + s
+	return s
 }

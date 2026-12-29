@@ -138,6 +138,10 @@ type StepBoundary struct {
 	// boundary was the active/unfinalized stage. Such a stage is unverified and
 	// must not produce a misleading step commit.
 	DelegationFailures []string `json:"delegation_failures,omitempty"`
+	// VerificationFailed records an explicitly failed completion status. Test
+	// results are attributed by the observed step window when evidence is
+	// collected.
+	VerificationFailed bool `json:"verification_failed,omitempty"`
 }
 
 // RunSummary is the persisted end-of-run digest and action menu evidence.
@@ -994,14 +998,16 @@ func (r *Run) applySideEffects(e event.Event) {
 			}
 			// A completion-only explicit boundary does not fabricate a start
 			// timestamp; a delayed matching start can fill it in later.
-			r.Steps = append(r.Steps, StepBoundary{Index: idx, Label: label, Status: "completed", CompletedAt: e.Time, Explicit: explicit})
+			r.Steps = append(r.Steps, StepBoundary{Index: idx, Label: label, Status: "completed", CompletedAt: e.Time, Explicit: explicit, VerificationFailed: completionFailed(e.Status)})
 			step = &r.Steps[len(r.Steps)-1]
 		} else {
 			wasCompleted := step.Status == "completed"
 			if label != "" && (step.Label == "" || step.Label == "step" || explicit) {
 				step.Label = label
 			}
+			retryFailure := step.retryableFailure()
 			step.Status = "completed"
+			step.VerificationFailed = completionFailed(e.Status)
 			if step.CompletedAt.IsZero() || (!e.Time.IsZero() && e.Time.Before(step.CompletedAt)) {
 				step.CompletedAt = e.Time
 			}
@@ -1017,11 +1023,15 @@ func (r *Run) applySideEffects(e event.Event) {
 				step.FinalizedAt = time.Time{}
 				step.Verified = false
 			}
-			if !wasCompleted && explicit && !step.FinalizedAt.IsZero() {
-				// A fresh explicit completion transition must be eligible for
-				// evidence collection even if an earlier partial pass finalized it.
+			if explicit && !step.FinalizedAt.IsZero() && (!wasCompleted || retryFailure) {
+				// A fresh explicit completion transition (or a retry after a
+				// failed verification/commit) must be eligible for evidence
+				// collection even if an earlier pass finalized it.
 				step.FinalizedAt = time.Time{}
 				step.Verified = false
+				if wasCompleted && !e.Time.IsZero() && e.Time.After(step.CompletedAt) {
+					step.CompletedAt = e.Time
+				}
 			}
 		}
 		if e.Usage != nil && usageNew {
@@ -1037,6 +1047,89 @@ func (r *Run) applySideEffects(e event.Event) {
 			Reported: true,
 		})
 	}
+}
+
+// retryableFailure reports whether a finalized boundary failed verification or
+// auto-commit and can be retried when the same explicit step completes again.
+func (s *StepBoundary) retryableFailure() bool {
+	if s == nil || s.FinalizedAt.IsZero() {
+		return false
+	}
+	if s.Source == "auto-commit failed" {
+		return true
+	}
+	return strings.Contains(strings.ToLower(s.SkipReason), "verification failed")
+}
+
+// RetryableFailure is the exported form used by orchestration to preserve the
+// original boundary baseline while a failed step can still be retried.
+func (s *StepBoundary) RetryableFailure() bool { return s.retryableFailure() }
+
+func completionFailed(status string) bool {
+	lower := strings.ToLower(strings.TrimSpace(status))
+	return strings.Contains(lower, "fail") || strings.Contains(lower, "error")
+}
+
+// StepVerificationFailures returns reported test names whose latest result in
+// this step's observed window failed, plus an explicit failed completion
+// status. A later pass for the same test clears the earlier failure.
+func (r *Run) StepVerificationFailures(step *StepBoundary) []string {
+	if r == nil || step == nil {
+		return nil
+	}
+	start := step.StartedAt
+	if start.IsZero() {
+		for i := range r.Steps {
+			if &r.Steps[i] != step {
+				continue
+			}
+			if i > 0 {
+				start = r.Steps[i-1].CompletedAt
+				if start.IsZero() {
+					start = r.Steps[i-1].StartedAt
+				}
+			}
+			break
+		}
+	}
+	if start.IsZero() {
+		start = r.StartedAt
+	}
+	if start.IsZero() {
+		start = r.CreatedAt
+	}
+	end := step.CompletedAt
+	if end.IsZero() {
+		end = r.UpdatedAt
+	}
+	if end.IsZero() {
+		end = time.Now().UTC()
+	}
+	latest := map[string]bool{}
+	for _, t := range r.Tests {
+		if !start.IsZero() && t.Time.Before(start) {
+			continue
+		}
+		if !t.Time.IsZero() && t.Time.After(end) {
+			continue
+		}
+		name := strings.TrimSpace(t.Name)
+		if name == "" {
+			name = "test command"
+		}
+		lower := strings.ToLower(t.Status)
+		latest[name] = strings.Contains(lower, "fail") || strings.Contains(lower, "error")
+	}
+	var out []string
+	for _, name := range sortedKeys(latest) {
+		if latest[name] {
+			out = append(out, name)
+		}
+	}
+	if step.VerificationFailed {
+		out = appendUniqueStrings(out, "step completion reported failure")
+	}
+	return out
 }
 
 // IsModelTurn reports whether a step event is an executor model turn (for

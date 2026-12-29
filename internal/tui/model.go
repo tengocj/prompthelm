@@ -720,7 +720,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if stepCmd != nil {
 			cmds = append(cmds, stepCmd)
 		}
-		if m.runEvCh != nil {
+		// While a completed step boundary is being committed, pause reading the
+		// stream so the commit is applied before the next step's events enter
+		// state; applyStepEvidenceMsg resumes the read loop when done.
+		if m.runEvCh != nil && !m.stepEvidenceBusy {
 			cmds = append(cmds, m.waitRunEvent(m.runEvCh, active.ID))
 		}
 		return m, tea.Batch(cmds...)

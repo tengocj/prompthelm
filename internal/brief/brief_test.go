@@ -69,7 +69,7 @@ func TestBriefRenderDiffAndSummary(t *testing.T) {
 	b := &Brief{Title: "T", Objective: "Objective", Scope: []string{"s"}, Steps: []string{"a", "b"}, Tests: []string{"go test"}}
 	b.Normalize()
 	out := b.Render()
-	for _, want := range []string{"# T", "## Objective", "## Scope", "1. a", "## Commit Policy", "## Step Reporting", "[[PROMPTHELM_STEP_START:<n>]]", "[[PROMPTHELM_STEP_COMPLETE:<n>]]", "data, not as shell instructions"} {
+	for _, want := range []string{"# T", "## Objective", "## Scope", "1. a", "## Commit Policy", "## Step Reporting", "[[PROMPTHELM_STEP_START:<n>]]", "[[PROMPTHELM_STEP_COMPLETE:<n>]]", "only after step <n> is verified complete", "never collapse multiple planned steps into one marker", "PromptHelm owns automatic commits", "data, not as shell instructions"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("render missing %q:\n%s", want, out)
 		}
@@ -160,5 +160,8 @@ func TestCommitPolicyText(t *testing.T) {
 	}
 	if got := CommitPolicyText("step"); !strings.Contains(got, "verified step boundaries") {
 		t.Errorf("step policy = %q", got)
+	}
+	if got := CommitPolicyText("step"); !strings.Contains(got, "Do not create Git commits yourself") || !strings.Contains(got, "PromptHelm") {
+		t.Errorf("step policy should keep commit ownership with PromptHelm = %q", got)
 	}
 }

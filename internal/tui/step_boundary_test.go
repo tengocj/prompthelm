@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -221,6 +222,165 @@ func TestStepPolicyTrailingChangesCommitSeparately(t *testing.T) {
 	}
 	if got := h.runGit("show", "--name-only", "--format=", h.r.Commits[1].Hash); got != "trailing.txt" {
 		t.Fatalf("trailing commit files=%q", got)
+	}
+}
+
+func TestStepPolicyTwentySubtasksCommitAtEveryBoundary(t *testing.T) {
+	const count = 20
+	labels := make([]string, count)
+	for i := range labels {
+		labels[i] = fmt.Sprintf("Apply change %02d to shared behavior", i+1)
+	}
+	h := newStepPolicyHarness(t, labels, nil)
+	for i := 1; i <= count; i++ {
+		h.ingest(h.started(i, fmt.Sprintf("s%d-start", i)), false)
+		f, err := os.OpenFile(filepath.Join(h.ws, "progress.txt"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fmt.Fprintf(f, "step %02d complete\n", i); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		h.ingest(h.completed(i, fmt.Sprintf("s%d-complete", i)), true)
+		if len(h.r.Commits) != i {
+			t.Fatalf("after subtask %d expected %d commits, got %d: %+v", i, i, len(h.r.Commits), h.r.Commits)
+		}
+		c := h.r.Commits[i-1]
+		if c.Trigger != "auto-step" || c.Step != i {
+			t.Fatalf("subtask %d commit metadata wrong: %+v", i, c)
+		}
+		subject := strings.ToLower(c.Subject)
+		if strings.Contains(subject, "prompthelm") {
+			t.Fatalf("subtask %d subject leaked branding: %q", i, c.Subject)
+		}
+		if !strings.Contains(c.Subject, fmt.Sprintf("Apply change %02d", i)) {
+			t.Fatalf("subtask %d subject missing work description: %q", i, c.Subject)
+		}
+		if got := h.runGit("show", c.Hash+":progress.txt"); !strings.Contains(got, fmt.Sprintf("step %02d complete", i)) {
+			t.Fatalf("subtask %d commit did not capture its incremental change: %q", i, got)
+		}
+		if _, err := os.Stat(filepath.Join(h.ws, "progress.txt")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Finalization must preserve the 20 incremental commits and create no
+	// empty or duplicate trailing commit.
+	h.m.pendingResult = &executor.RunResult{ExitCode: 0, Completed: true}
+	h.m.eventsClosed = true
+	pump(h.m, h.m.maybeFinalizeRun())
+	if h.r.Status != state.StatusCompleted || len(h.r.Commits) != count {
+		t.Fatalf("finalization changed incremental history: status=%s commits=%d", h.r.Status, len(h.r.Commits))
+	}
+	for i, c := range h.r.Commits {
+		if c.Trigger != "auto-step" {
+			t.Fatalf("finalization replaced/fabricated commit %d: %+v", i, c)
+		}
+	}
+	if status := h.runGit("status", "--porcelain"); status != "" {
+		t.Fatalf("working tree not clean after 20 subtasks: %q", status)
+	}
+}
+
+func TestStepPolicyFailedVerificationSkipsBoundaryAndLaterStepCommits(t *testing.T) {
+	h := newStepPolicyHarness(t, []string{"Implement shared behavior", "Verify and refine shared behavior"}, nil)
+	base := time.Now().UTC()
+	start1 := h.started(1, "s1-start")
+	start1.Time = base.Add(time.Second)
+	h.ingest(start1, false)
+	if err := os.WriteFile(filepath.Join(h.ws, "shared.txt"), []byte("first attempt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.ingest(event.Event{ID: "s1-test-fail", Time: base.Add(2 * time.Second), Type: event.TestResult, AgentID: "executor:main", Name: "go test ./...", Status: "reported fail"}, false)
+	complete1 := h.completed(1, "s1-complete")
+	complete1.Time = base.Add(3 * time.Second)
+	h.ingest(complete1, true)
+	step1 := h.r.StepByIndex(1)
+	if step1 == nil || step1.Commit != "" || len(h.r.Commits) != 0 || step1.Verified || !strings.Contains(step1.SkipReason, "verification failed") {
+		t.Fatalf("failed verification boundary should not commit: step=%+v commits=%+v", step1, h.r.Commits)
+	}
+	if status := h.runGit("status", "--porcelain"); !strings.Contains(status, "shared.txt") {
+		t.Fatalf("failed verification change was lost: %q", status)
+	}
+	// The later verified step edits the same file and commits both pending and
+	// new work, proving repeated edits are not skipped or duplicated.
+	start2 := h.started(2, "s2-start")
+	start2.Time = base.Add(4 * time.Second)
+	h.ingest(start2, false)
+	if err := os.WriteFile(filepath.Join(h.ws, "shared.txt"), []byte("first attempt\nverified second attempt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.ingest(event.Event{ID: "s2-test-pass", Time: base.Add(5 * time.Second), Type: event.TestResult, AgentID: "executor:main", Name: "go test ./...", Status: "reported pass"}, false)
+	complete2 := h.completed(2, "s2-complete")
+	complete2.Time = base.Add(6 * time.Second)
+	h.ingest(complete2, true)
+	step2 := h.r.StepByIndex(2)
+	if step2 == nil || step2.Commit == "" || !step2.Verified || len(h.r.Commits) != 1 || h.r.Commits[0].Step != 2 {
+		t.Fatalf("later verified step commit wrong: step=%+v commits=%+v", step2, h.r.Commits)
+	}
+	if strings.Contains(strings.ToLower(h.r.Commits[0].Subject), "prompthelm") || !strings.Contains(h.r.Commits[0].Subject, "Verify and refine shared behavior") {
+		t.Fatalf("later step subject wrong: %q", h.r.Commits[0].Subject)
+	}
+	if got := h.runGit("show", h.r.Commits[0].Hash+":shared.txt"); !strings.Contains(got, "first attempt") || !strings.Contains(got, "verified second attempt") {
+		t.Fatalf("later step commit lost pending changes: %q", got)
+	}
+	h.m.pendingResult = &executor.RunResult{ExitCode: 0, Completed: true}
+	h.m.eventsClosed = true
+	pump(h.m, h.m.maybeFinalizeRun())
+	if len(h.r.Commits) != 1 {
+		t.Fatalf("finalization duplicated work after verified step commit: %+v", h.r.Commits)
+	}
+	if status := h.runGit("status", "--porcelain"); status != "" {
+		t.Fatalf("working tree not clean: %q", status)
+	}
+}
+
+func TestStepPolicyCommitFailureRetryCommitsFromOriginalBaseline(t *testing.T) {
+	h := newStepPolicyHarness(t, []string{"Retryable change"}, nil)
+	if err := os.WriteFile(filepath.Join(h.ws, "retry.txt"), []byte("retry change\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	branch := h.runGit("symbolic-ref", "--short", "HEAD")
+	lock := filepath.Join(h.ws, ".git", "refs", "heads", branch+".lock")
+	if err := os.WriteFile(lock, []byte("locked"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.ingest(h.started(1, "retry-start"), false)
+	h.ingest(h.completed(1, "retry-fail"), true)
+	step := h.r.StepByIndex(1)
+	if step == nil || step.Commit != "" || step.Source != "auto-commit failed" || len(h.r.Commits) != 0 || !strings.Contains(h.r.Error, "step auto-commit failed") {
+		t.Fatalf("failed commit evidence wrong: step=%+v commits=%+v err=%q", step, h.r.Commits, h.r.Error)
+	}
+	if status := h.runGit("status", "--porcelain"); !strings.Contains(status, "retry.txt") {
+		t.Fatalf("failed commit lost work: %q", status)
+	}
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	// Retrying the same explicit step must reopen the failed boundary and
+	// commit from the original pre-step baseline without duplicating evidence.
+	h.ingest(h.started(1, "retry-start-2"), false)
+	h.ingest(h.completed(1, "retry-complete-2"), true)
+	step = h.r.StepByIndex(1)
+	if step == nil || step.Commit == "" || step.Source != "" || !step.Verified || len(h.r.Commits) != 1 {
+		t.Fatalf("retried step commit wrong: step=%+v commits=%+v err=%q", step, h.r.Commits, h.r.Error)
+	}
+	if h.r.Error != "" {
+		t.Fatalf("retry left stale commit error: %q", h.r.Error)
+	}
+	if got := h.runGit("show", "--name-only", "--format=", step.Commit); strings.TrimSpace(got) != "retry.txt" {
+		t.Fatalf("retry commit paths = %q", got)
+	}
+	// A further duplicate boundary must stay idempotent.
+	h.ingest(h.started(1, "retry-start-3"), false)
+	h.ingest(h.completed(1, "retry-complete-3"), true)
+	if len(h.r.Commits) != 1 {
+		t.Fatalf("duplicate retry commit: %+v", h.r.Commits)
+	}
+	if status := h.runGit("status", "--porcelain"); status != "" {
+		t.Fatalf("working tree not clean after retry: %q", status)
 	}
 }
 

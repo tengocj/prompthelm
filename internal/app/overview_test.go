@@ -94,8 +94,11 @@ func TestOverviewCommitMessagesSanitizedAndBounded(t *testing.T) {
 	if strings.ContainsAny(msg, "\x1b\n") {
 		t.Fatalf("unsanitized commit subject: %q", msg)
 	}
-	if !strings.Contains(msg, "step 2:") {
-		t.Fatalf("step marker missing: %q", msg)
+	if !strings.Contains(msg, "step 2:") || !strings.Contains(msg, "label") {
+		t.Fatalf("meaningful step subject missing: %q", msg)
+	}
+	if strings.Contains(strings.ToLower(msg), "prompthelm") {
+		t.Fatalf("commit subject leaked product branding: %q", msg)
 	}
 	if strings.Contains(msg, "supersecret") || strings.Contains(msg, "token=abcdef") {
 		t.Fatalf("secret leaked into commit subject: %q", msg)

@@ -115,7 +115,10 @@ func TestAutoCommitSelectiveAndCommitsSince(t *testing.T) {
 	if err != nil || len(commits) != 1 {
 		t.Fatalf("commits: %+v %v", commits, err)
 	}
-	if !strings.HasPrefix(commits[0].Subject, "prompthelm: a very long subject") || len([]rune(commits[0].Subject)) > 72 {
+	if strings.Contains(strings.ToLower(commits[0].Subject), "prompthelm") {
+		t.Fatalf("commit subject leaked product branding: %q", commits[0].Subject)
+	}
+	if !strings.HasPrefix(commits[0].Subject, "a very long subject") || len([]rune(commits[0].Subject)) > 72 {
 		t.Fatalf("subject=%q", commits[0].Subject)
 	}
 	if commits[0].Source != "git" {
@@ -133,13 +136,85 @@ func TestAutoCommitSelectiveAndCommitsSince(t *testing.T) {
 	}
 }
 
+func TestCommitMessagesUnbrandedMeaningfulAndConventionPreserving(t *testing.T) {
+	cases := []struct {
+		name         string
+		subject      string
+		idx          int
+		label        string
+		wantContains []string
+		wantPrefix   string
+		wantExclude  string
+	}{
+		{
+			name:         "plain subject",
+			subject:      "  Add safe divide helper  ",
+			wantContains: []string{"Add safe divide helper"},
+		},
+		{
+			name:         "step label describes work",
+			subject:      "Add safe divide helper",
+			idx:          3,
+			label:        "Guard zero divisor",
+			wantContains: []string{"Guard zero divisor", "Add safe divide helper"},
+		},
+		{
+			name:         "generic step label falls back to subject",
+			subject:      "Add safe divide helper",
+			idx:          2,
+			label:        "step 2",
+			wantContains: []string{"Add safe divide helper"},
+		},
+		{
+			name:         "subject conventional prefix preserved",
+			subject:      "feat(calc): add divide helper",
+			idx:          1,
+			label:        "guard zero divisor",
+			wantPrefix:   "feat(calc): ",
+			wantContains: []string{"guard zero divisor"},
+		},
+		{
+			name:       "label conventional prefix preserved",
+			subject:    "Add divide helper",
+			idx:        1,
+			label:      "fix: guard zero divisor",
+			wantPrefix: "fix: ",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := StepCommitMessage(tc.subject, tc.idx, tc.label)
+			if strings.Contains(strings.ToLower(msg), "prompthelm") {
+				t.Fatalf("subject leaks product branding: %q", msg)
+			}
+			if tc.wantPrefix != "" && !strings.HasPrefix(msg, tc.wantPrefix) {
+				t.Fatalf("subject %q missing prefix %q", msg, tc.wantPrefix)
+			}
+			for _, want := range tc.wantContains {
+				if !strings.Contains(msg, want) {
+					t.Fatalf("subject %q missing meaningful work %q", msg, want)
+				}
+			}
+			if len([]rune(msg)) > 100 {
+				t.Fatalf("subject not bounded: %d %q", len([]rune(msg)), msg)
+			}
+		})
+	}
+	if got := CommitMessage("fix: keep convention"); got != "fix: keep convention" {
+		t.Fatalf("CommitMessage altered conventional prefix: %q", got)
+	}
+}
+
 func TestObserveNonRepoAndCommitMessage(t *testing.T) {
 	s := Observe(context.Background(), t.TempDir())
 	if s.IsRepo {
 		t.Fatalf("temp dir unexpectedly in git repo: %+v", s)
 	}
-	if got := CommitMessage(""); got != "prompthelm: apply reviewed brief" {
+	if got := CommitMessage(""); got != "apply reviewed brief" {
 		t.Fatalf("default message: %q", got)
+	}
+	if strings.Contains(strings.ToLower(CommitMessage("")), "prompthelm") {
+		t.Fatalf("default message leaked product branding: %q", CommitMessage(""))
 	}
 	if _, err := CommitsSince(context.Background(), t.TempDir(), ""); err != nil {
 		t.Fatal(err)

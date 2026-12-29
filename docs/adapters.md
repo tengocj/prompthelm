@@ -109,7 +109,9 @@ opencode run --format json [--model <provider/model[#variant]>] \
   never create or complete planned steps (`Run.Steps`); only explicit correlated
   planned step boundaries do. The approved brief's execution prompt asks the
   executor to emit standalone `[[PROMPTHELM_STEP_START:<n>]]` and
-  `[[PROMPTHELM_STEP_COMPLETE:<n>]]` marker lines with 1-based step numbers.
+  `[[PROMPTHELM_STEP_COMPLETE:<n>]]` marker lines with 1-based step numbers
+  (COMPLETE only after that step's verification passes), one explicit step per
+  independently actionable subtask.
   The stream parser detects these markers tolerantly (case, bracket/separator
   variants, and markers split across fragmented or delayed text deltas),
   emits `StepStarted`/`StepCompleted` events with numeric `Data["index"]`, and
@@ -127,15 +129,16 @@ opencode run --format json [--model <provider/model[#variant]>] \
   remaining changed non-pre-existing paths after a completed run; `step`
   commits only at explicitly correlated verified step boundaries (isolating
   newly changed non-pre-existing paths, with visible skip reasons for implicit,
-  ambiguous, or failed-delegation evidence) and trailing changes at
-  finalization. Active delegated subagents defer step evidence and
+  ambiguous, failed-delegation, or failed-verification evidence) and only
+  genuinely outstanding trailing changes at finalization. Active delegated subagents defer step evidence and
   finalization; a failed child blocks only its affected stage (and trailing
   auto-commit), leaving its work uncommitted and visible, while a child that
   never finishes is explicitly failed when the stream closes. Executor-created
   commits are reconciled with
   `trigger=executor`; PromptHelm commits use `auto-step`/`auto-end` and carry
-  their step index/subject. Path staging is explicit; pre-existing dirty paths
-  are not swept in; duplicate hashes are deduped.
+  their step index and unbranded, work-descriptive subject (conventional
+  prefixes preserved). Path staging is explicit; pre-existing dirty paths are
+  not swept in; duplicate hashes are deduped.
 - **Delegation guidance** — when enabled in settings, the approved prompt
   carries capability-based role assignments from `DiscoverAgents`, simple-task
   skip/fallback guidance, and the configured `concurrency` cap (0 leaves

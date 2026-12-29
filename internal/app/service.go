@@ -514,32 +514,38 @@ func normalizePathCompare(a, b string) bool {
 // StepSpec is the immutable input for collecting Git evidence at one explicit
 // correlated step boundary. It is safe to execute off the UI goroutine.
 type StepSpec struct {
-	Workspace          string
-	BaseHead           string
-	Subject            string
-	Policy             string
-	StepIndex          int
-	StepLabel          string
-	Explicit           bool
-	AllowAuto          bool
-	DelegationFailures []string
-	Before             git.Snapshot
-	Now                time.Time
+	Workspace            string
+	BaseHead             string
+	Subject              string
+	Policy               string
+	StepIndex            int
+	StepLabel            string
+	Explicit             bool
+	AllowAuto            bool
+	DelegationFailures   []string
+	VerificationFailures []string
+	// PreexistingPaths holds the run's pre-run dirty paths. When non-nil it
+	// distinguishes unrelated user changes from files left dirty by an earlier
+	// failed/skipped step, so repeated edits to the same file still commit.
+	PreexistingPaths map[string]bool
+	Before           git.Snapshot
+	Now              time.Time
 }
 
 // StepEvidence is the Git observation collected for a step boundary. The
 // caller applies it to persisted run state on the owning goroutine.
 type StepEvidence struct {
-	After           git.Snapshot
-	Changed         []state.FileChange
-	ObservedCommits []state.Commit
-	CommittedPaths  []string
-	AutoCommit      *state.Commit
-	AutoCommitError string
-	SkipReason      string
-	SkippedPaths    []string
-	GitError        string
-	Now             time.Time
+	After                git.Snapshot
+	Changed              []state.FileChange
+	ObservedCommits      []state.Commit
+	CommittedPaths       []string
+	AutoCommit           *state.Commit
+	AutoCommitError      string
+	SkipReason           string
+	SkippedPaths         []string
+	GitError             string
+	VerificationFailures []string
+	Now                  time.Time
 	// Explicit records whether this evidence was collected for an explicitly
 	// correlated boundary. Callers use it to detect a boundary upgraded while
 	// collection was in flight.
@@ -562,6 +568,16 @@ func CollectStepEvidence(ctx context.Context, spec StepSpec) StepEvidence {
 	after := git.Observe(ctx, spec.Workspace)
 	ev.After = after
 	changed := git.ChangedSince(before, after)
+	if spec.PreexistingPaths != nil {
+		for i := range changed {
+			if changed[i].Status == "cleaned" {
+				continue
+			}
+			// Track the run's original dirty paths only; a run-created file
+			// left dirty by an earlier boundary is still attributable work.
+			changed[i].Preexisting = spec.PreexistingPaths[changed[i].Path]
+		}
+	}
 	ev.Changed = changed
 	if !before.IsRepo && after.IsRepo {
 		// No baseline repository: all dirty paths are ambiguous, not new.
@@ -621,6 +637,13 @@ func CollectStepEvidence(ctx context.Context, spec StepSpec) StepEvidence {
 	}
 	paths, skipped := isolatedPaths(changed)
 	ev.SkippedPaths = append(ev.SkippedPaths, skipped...)
+	if len(spec.VerificationFailures) > 0 {
+		ev.VerificationFailures = append([]string(nil), spec.VerificationFailures...)
+		ev.SkippedPaths = append(ev.SkippedPaths, paths...)
+		sort.Strings(ev.SkippedPaths)
+		ev.SkipReason = "verification failed (" + strings.Join(spec.VerificationFailures, ", ") + "); changes left uncommitted for review"
+		return ev
+	}
 	if len(paths) == 0 {
 		if len(skipped) > 0 {
 			ev.SkipReason = "only pre-existing paths changed; left uncommitted for review"
@@ -719,7 +742,7 @@ func ApplyStepEvidence(r *state.Run, step *state.StepBoundary, ev StepEvidence) 
 		step.Source = "auto-commit failed"
 	}
 	if !already {
-		step.Verified = ev.After.IsRepo || step.Verified
+		step.Verified = (ev.After.IsRepo || step.Verified) && len(ev.VerificationFailures) == 0
 		now := ev.Now
 		if now.IsZero() {
 			now = time.Now().UTC()
@@ -738,16 +761,18 @@ func (s *Service) FinalizeStep(ctx context.Context, r *state.Run, step *state.St
 	}
 	policy := runGitPolicy(r)
 	ev := CollectStepEvidence(ctx, StepSpec{
-		Workspace:          r.Workspace,
-		BaseHead:           r.BaseHead,
-		Subject:            runSubject(r),
-		Policy:             policy,
-		StepIndex:          step.Index,
-		StepLabel:          step.Label,
-		Explicit:           step.Explicit,
-		AllowAuto:          r.Status == state.StatusRunning || r.Status == state.StatusApproved,
-		DelegationFailures: append([]string(nil), step.DelegationFailures...),
-		Before:             before,
+		Workspace:            r.Workspace,
+		BaseHead:             r.BaseHead,
+		Subject:              runSubject(r),
+		Policy:               policy,
+		StepIndex:            step.Index,
+		StepLabel:            step.Label,
+		Explicit:             step.Explicit,
+		AllowAuto:            r.Status == state.StatusRunning || r.Status == state.StatusApproved,
+		DelegationFailures:   append([]string(nil), step.DelegationFailures...),
+		VerificationFailures: r.StepVerificationFailures(step),
+		PreexistingPaths:     pathSet(r.Preexisting),
+		Before:               before,
 	})
 	ApplyStepEvidence(r, step, ev)
 	return ev.After
@@ -862,6 +887,16 @@ func sameCommit(a, b string) bool {
 		return strings.HasPrefix(a, b) || strings.HasPrefix(b, a)
 	}
 	return false
+}
+
+func pathSet(paths []string) map[string]bool {
+	out := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		if p != "" {
+			out[p] = true
+		}
+	}
+	return out
 }
 
 func appendUnique(dst []string, items ...string) []string {
