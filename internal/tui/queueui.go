@@ -80,6 +80,10 @@ func (m *Model) initQueue() {
 // a settings/workspace change is observed before display or dispatch.
 func (m *Model) syncQueue() bool {
 	st := m.queueStore()
+	prevID := ""
+	if m.qState != nil && m.qIdx >= 0 && m.qIdx < len(m.qState.Items) {
+		prevID = m.qState.Items[m.qIdx].ID
+	}
 	if m.qWorkspace != m.workspace || m.qState == nil {
 		q, err := st.Load(m.workspace, m.now())
 		if err != nil {
@@ -89,7 +93,9 @@ func (m *Model) syncQueue() bool {
 		m.qState = q
 		m.qWorkspace = m.workspace
 		m.qErr = ""
-		m.clampQueueIdx()
+		if !m.selectQueueID(prevID) {
+			m.clampQueueIdx()
+		}
 		return true
 	}
 	q, err := st.Load(m.workspace, m.now())
@@ -99,8 +105,25 @@ func (m *Model) syncQueue() bool {
 	}
 	m.qState = q
 	m.qErr = ""
-	m.clampQueueIdx()
+	if !m.selectQueueID(prevID) {
+		m.clampQueueIdx()
+	}
 	return true
+}
+
+// selectQueueID keeps the selected queue entry stable across persisted state
+// refreshes when another instance removes or dispatches earlier entries.
+func (m *Model) selectQueueID(id string) bool {
+	if id == "" || m.qState == nil {
+		return false
+	}
+	for i, it := range m.qState.Items {
+		if it.ID == id {
+			m.qIdx = i
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Model) clampQueueIdx() {
@@ -405,9 +428,23 @@ func (m *Model) updateQueue(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, m.setError("Select a queued request to remove")
 		}
 		id := m.qState.Items[m.qIdx].ID
-		err := queueApplyUpdate(m, func(q *queue.Queue) error { return q.Remove(id, m.now()) })
+		err := queueApplyUpdate(m, func(q *queue.Queue) error { return q.RemovePending(id, m.now()) })
 		if err != nil {
-			return m, m.setError("queue remove: " + err.Error())
+			// Refresh from authoritative state so stale rows, races with
+			// dispatch, and failed removals are reflected without disturbing
+			// the active run.
+			m.syncQueue()
+			label := redact.SanitizeLine(id)
+			switch {
+			case errors.Is(err, queue.ErrNotFound):
+				return m, m.setError("queue remove: " + label + " was already removed or started — queue refreshed")
+			case errors.Is(err, queue.ErrItemRunning):
+				return m, m.setError("queue remove: " + label + " is executing — remove only pending follow-ups")
+			case errors.Is(err, queue.ErrInvalidStatus):
+				return m, m.setError("queue remove: " + label + " is no longer pending — remove only pending follow-ups")
+			default:
+				return m, m.setError("queue remove: " + err.Error())
+			}
 		}
 		return m, m.setStatus("Removed " + redact.SanitizeLine(id) + " from the queue")
 	case "c":
@@ -1476,6 +1513,9 @@ func (m *Model) queueCardLines(it queue.Item, idx int, selected bool, width int)
 	for _, l := range reqLines {
 		out = append(out, m.st.Muted.Render("    "+l))
 	}
+	if it.CanRemovePending() {
+		out = append(out, m.st.Subtle.Render(clipPlain("    [d] remove", width)))
+	}
 	meta := []string{}
 	if it.NeedsReviewReason != "" {
 		meta = append(meta, "▲ "+redact.SanitizeLine(it.NeedsReviewReason))
@@ -1602,7 +1642,7 @@ func (m *Model) viewQueue() string {
 		y := 2 + len(body) - len(card)
 		m.qZones = append(m.qZones, clickZone{Y0: y, Y1: y + len(card) - 1, X0: 0, X1: width - 1, Kind: "queue-item", Index: i})
 	}
-	return m.frame(body, "a add · enter authorize next · e edit · [ ] reorder · p pause · c cancel · x clear · r reload · esc back")
+	return m.frame(body, "a add · enter authorize next · e edit · d remove pending · [ ] reorder · p pause · c cancel · x clear · r reload · esc back")
 }
 
 func lastNoticeIdx(notices []string) int {

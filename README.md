@@ -659,7 +659,8 @@ run and survives restarts:
 
 - Add a request with `a` while a run is active or idle; it is queued without
   interrupting current work. Edit (`e`), reorder (`[`/`]`), pause/resume an item
-  (`p`), retry a failed/skipped item (`t`, bounded attempts), remove (`d`), or
+  (`p`), retry a failed/skipped item (`t`, bounded attempts), remove an
+  unstarted pending item (`d`, including while another run is active), or
   cancel an item/batch (`c`/`C`). `x` clears a scope; `space` pauses/resumes the
   queue; `s` stops after the current item; `r` reloads from disk.
 - Consent is explicit: `enter` opens a preview of the exact finite pending

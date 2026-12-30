@@ -2041,7 +2041,7 @@ func (m *Model) viewHelp() string {
 	add("  summary: ↑↓/pg scroll · enter/v run · u follow up · d diff · r runs · n home · c copy · esc back")
 	add("  follow up: type correction · enter queues during an active run (run continues) or refines a completed run with the planner · ctrl+d simple/detailed view · ctrl+p prompt · esc back")
 	add("  queued follow-ups: run screen and follow-up view show count/order/status; review, edit, or remove in /queue · automatic FIFO dispatch starts only after the predecessor run finalizes")
-	add("  queue (/queue): a add · enter consent · e edit · [ ] reorder · p pause · t retry · d remove · c/C cancel")
+	add("  queue (/queue): a add · enter consent · e edit · [ ] reorder · p pause · t retry · d remove pending · c/C cancel")
 	add("       space pause queue · s stop after current · x clear · K keep-awake · r reload · esc back")
 	add("  queue consent: enter authorize finite batch · K keep-awake · pgup/pgdn scroll · esc back")
 	add("       keep-awake (macOS): owns caffeinate while terminal stays open; stops on toggle off/stop/quit")

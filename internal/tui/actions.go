@@ -191,6 +191,7 @@ func (m *Model) actions() []action {
 			primaryAction("Authorize", "enter"),
 			secondaryAction("Add", "a"),
 			secondaryAction("Edit", "e"),
+			secondaryAction("Remove", "d"),
 			secondaryAction("Pause", "space"),
 			secondaryAction("Stop after", "s"),
 			secondaryAction("Clear", "x"),
