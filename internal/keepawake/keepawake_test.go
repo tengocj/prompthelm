@@ -150,3 +150,39 @@ func TestUnexpectedChildExitClearsActiveAndRecordsStatus(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+func TestStartUsesIdleOnlyAssertionBoundToOwningPID(t *testing.T) {
+	var gotName string
+	var gotArgs []string
+	c := &Controller{
+		GOOS: "darwin",
+		LookPath: func(name string) (string, error) {
+			return "/usr/bin/caffeinate", nil
+		},
+		Command: func(name string, args ...string) *exec.Cmd {
+			gotName = name
+			gotArgs = append([]string(nil), args...)
+			// Sleep long enough to observe the controller as active, then stop.
+			return exec.Command("sleep", "30")
+		},
+		PID: 4242,
+	}
+	active, note := c.Start()
+	lowerNote := strings.ToLower(note)
+	if !active || !strings.Contains(lowerNote, "terminal must stay open") || !strings.Contains(lowerNote, "closed lid") || !strings.Contains(lowerNote, "display may sleep") {
+		t.Fatalf("active=%v note=%q", active, note)
+	}
+	if gotName != "/usr/bin/caffeinate" {
+		t.Fatalf("command name=%q", gotName)
+	}
+	if strings.Join(gotArgs, " ") != "-i -w 4242" {
+		t.Fatalf("caffeinate args=%v want -i -w 4242", gotArgs)
+	}
+	status := c.StatusLine()
+	if !strings.Contains(status, "caffeinate -i") || !strings.Contains(status, "display may sleep") || !strings.Contains(status, "closed lid") {
+		t.Fatalf("status lacks idle/closed-lid details: %q", status)
+	}
+	if err := c.Stop(); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+}

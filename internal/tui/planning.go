@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -482,6 +483,7 @@ func (m *Model) startPlanning(revision bool, taskForRequest string) tea.Cmd {
 	m.errMsg = ""
 	m.status = ""
 	m.mode = ModeThinking
+	m.beginKeepAwakeWorkload("plan:" + strconv.Itoa(id))
 	m.tickSeq++
 	seq := m.tickSeq
 	planCmd := func() tea.Msg {
@@ -721,10 +723,7 @@ func (m *Model) updateThinking(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.followUpActive() {
 			return m.cancelFollowUpPlanning("Follow-up planning cancelled — draft preserved; source run unchanged")
 		}
-		if m.cancelPlan != nil {
-			m.cancelPlan()
-			m.cancelPlan = nil
-		}
+		m.cancelPlanningWorkload()
 		m.planID++
 		m.mode = ModeHome
 		m.restoreTaskToComposer()
@@ -757,6 +756,9 @@ func (m *Model) viewThinking() string {
 		body = append(body, m.st.Muted.Render("Completed work is preserved; the refined brief stays editable before approval."))
 	}
 	body = append(body, m.planningLifecycleLines(max(10, m.w-2), m.now())...)
+	if m.keepAwakeVisible() {
+		body = append(body, m.st.Muted.Render(clipPlain(m.keepAwakeStatusLine(), max(10, m.w-2))))
+	}
 	if m.isDemoPlanner() {
 		body = append(body, m.st.Accent.Render("Offline demo planner — deterministic scripted reply, no model call."))
 	} else {
@@ -2540,6 +2542,7 @@ func (m *Model) startRun(tickSeq int) tea.Cmd {
 	m.mode = ModeRunning
 	m.errMsg = ""
 	m.status = "Running OpenCode…"
+	m.beginKeepAwakeWorkload("run:" + run.ID)
 	m.saveRunQuiet()
 
 	ch := make(chan event.Event, 1024)
@@ -2963,6 +2966,7 @@ func (m *Model) maybeFinalizeRun() tea.Cmd {
 	cloned := cloneRunForFinalize(run)
 	if cloned == nil {
 		m.finalizing = false
+		m.endKeepAwakeWorkload("run:" + run.ID)
 		return nil
 	}
 	return func() tea.Msg {

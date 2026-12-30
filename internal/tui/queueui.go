@@ -505,8 +505,7 @@ func (m *Model) cancelClaimedWork() {
 		m.cancelActiveRun()
 	}
 	if m.cancelPlan != nil {
-		m.cancelPlan()
-		m.cancelPlan = nil
+		m.cancelPlanningWorkload()
 		m.planID++
 	}
 	m.qClaim = nil
@@ -727,37 +726,48 @@ func (m *Model) updateQueueClear(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // ---- Keep-awake ----
 
 func (m *Model) toggleQueueKeepAwake() string {
+	wasActive := m.keepAwakeController().Active()
 	m.qKeepAwake = !m.qKeepAwake
-	if m.qKeepAwake {
-		return m.startQueueKeepAwake()
+	m.keepAwakeAcquireTried = false
+	note, attempted := m.reconcileKeepAwake()
+	if !attempted {
+		if m.qKeepAwake && !wasActive && !m.keepAwakeController().Active() {
+			if msg := m.keepAwakeController().LastError(); msg != "" {
+				return "keep-awake off (" + msg + ")"
+			}
+		}
+		return m.queueKeepAwakeLine()
 	}
-	if m.qKeepAwakeCtl != nil {
-		_ = m.qKeepAwakeCtl.Stop()
+	return note
+}
+
+func (m *Model) startQueueKeepAwake() string {
+	m.keepAwakeAcquireTried = false
+	note, attempted := m.reconcileKeepAwake()
+	if attempted {
+		return note
 	}
 	return m.queueKeepAwakeLine()
 }
 
-func (m *Model) startQueueKeepAwake() string {
-	if m.qKeepAwakeCtl == nil {
-		m.qKeepAwakeCtl = keepawake.New()
-	}
-	ok, note := m.qKeepAwakeCtl.Start()
-	m.qKeepAwake = ok
-	return note
-}
-
 func (m *Model) queueKeepAwakeLine() string {
-	if m.qKeepAwakeCtl == nil {
-		return "keep-awake off · terminal must stay open/awake"
-	}
-	return m.qKeepAwakeCtl.StatusLine()
+	return m.keepAwakeStatusLine()
 }
 
 func (m *Model) stopQueueKeepAwake() {
+	m.qKeepAwake = false
+	m.keepAwakeAcquireTried = false
+	m.reconcileKeepAwake()
+}
+
+// releaseKeepAwakeNow force-releases the owned assertion for process quit.
+func (m *Model) releaseKeepAwakeNow() {
+	m.qKeepAwake = false
+	m.keepAwakeAcquireTried = false
+	m.keepAwakeWorkloads = nil
 	if m.qKeepAwakeCtl != nil {
 		_ = m.qKeepAwakeCtl.Stop()
 	}
-	m.qKeepAwake = false
 }
 
 func (m *Model) queueDisarmQuiet() {
@@ -774,7 +784,7 @@ func (m *Model) queueDisarmQuiet() {
 // before quitting the terminal program.
 func (m *Model) quitModel() tea.Cmd {
 	m.queueDisarmQuiet()
-	m.stopQueueKeepAwake()
+	m.releaseKeepAwakeNow()
 	return tea.Quit
 }
 

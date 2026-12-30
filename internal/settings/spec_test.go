@@ -36,6 +36,12 @@ func setSpecValue(s *Settings, key, value string) error {
 			return err
 		}
 		s.HandsFree = b
+	case "keep_awake":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return err
+		}
+		s.KeepAwake = b
 	case "delegation":
 		b, err := strconv.ParseBool(value)
 		if err != nil {
@@ -130,6 +136,7 @@ func TestFieldSpecsMatchValidationDefaultsAndBounds(t *testing.T) {
 		"workspace":             defaults.Workspace,
 		"auto_commit":           strconv.FormatBool(defaults.AutoCommit),
 		"hands_free":            strconv.FormatBool(defaults.HandsFree),
+		"keep_awake":            strconv.FormatBool(defaults.KeepAwake),
 		"delegation":            strconv.FormatBool(defaults.Delegation),
 		"concurrency":           strconv.Itoa(defaults.Concurrency),
 		"log_level":             defaults.LogLevel,

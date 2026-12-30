@@ -1470,6 +1470,16 @@ func (m *Model) viewRunning() string {
 			headerBlock = append(headerBlock, queueStyle(clipANSI(line, width)))
 		}
 	}
+	if m.keepAwakeVisible() {
+		line := m.keepAwakeStatusLine()
+		style := m.st.Muted.Render
+		if strings.Contains(line, "keep-awake active") {
+			style = m.st.Accent.Render
+		} else if strings.Contains(line, "off (") || strings.Contains(line, "unavailable") || strings.Contains(line, "failed") {
+			style = m.st.Warning.Render
+		}
+		headerBlock = append(headerBlock, style(clipANSI(line, width)))
+	}
 	// Current task, current planned/observed step, and observed tokens stay on
 	// one stable line right below the blockers so they are read first without
 	// inventing progress.

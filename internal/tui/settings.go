@@ -24,9 +24,9 @@ func globalSettingDefs() []settingDef {
 		{Key: "git_policy", Label: "Git commit policy", Kind: "cycle", Cycle: settings.GitPolicies(), Hint: "off keeps changes uncommitted; end commits changed paths after a completed run; step commits at observed step boundaries."},
 		{Key: "workspace", Label: "Default workspace", Kind: "text", Hint: "Directory used as default working directory; empty uses the launch cwd."},
 		{Key: "hands_free", Label: "Setup mode (hands-free)", Kind: "bool", Hint: "Opt-in: auto-plan, auto-resolve questions with assumptions, auto-approve, and execute. Toggle per session with /hands-free or h on approval."},
-		{Key: "keep_awake", Label: "Keep-awake (macOS)", Kind: "bool", Hint: "Opt-in macOS idle-sleep prevention while workloads run (off by default): caffeinate -i lets the display sleep and preserves screen locking. Closed lid needs macOS closed-display mode (power + external display + external keyboard/mouse); uses more battery/heat and never overrides forced sleep."},
 		{Key: "delegation", Label: "Delegation", Kind: "bool", Hint: "Route matching work to capability-matched specialist subagents; off keeps execution primary-only with no subagents."},
 		{Key: "theme", Label: "Theme", Kind: "cycle", Cycle: ThemeNames(), Hint: "harbor, contrast, or mono (mono uses no color)."},
+		{Key: "keep_awake", Label: "Keep-awake (macOS)", Kind: "bool", Hint: "Opt-in macOS idle-sleep prevention while workloads run (off by default): caffeinate -i lets the display sleep and preserves screen locking. Closed lid needs macOS closed-display mode (power + external display + external keyboard/mouse); uses more battery/heat and never overrides forced sleep."},
 		{Key: "transcripts", Label: "Transcripts", Kind: "bool", Hint: "Opt-in redacted local transcript persistence (off by default)."},
 		{Key: "favorites", Label: "Favorite models", Kind: "text", Hint: "Comma-separated model IDs marked with ★ in the model picker."},
 		{Key: "key_palette", Label: "Palette key", Kind: "text", Hint: "Binding for the command palette, e.g. ctrl+k or alt+p."},
@@ -167,7 +167,12 @@ func settingChoiceText(key, value string) (label, detail string) {
 			return "on (true)", "Delegate matching work to specialist subagents; skip delegation for simple tasks"
 		}
 		return "off (false)", "Primary agent only; do not spawn subagents"
-	case "hands_free", "keep_awake", "auto_commit", "compact", "transcripts", "telemetry":
+	case "keep_awake":
+		if value == "true" {
+			return "on (true)", "Prevent macOS idle sleep while workloads run; display may sleep and screen lock still works; closed lid needs macOS closed-display mode"
+		}
+		return "off (false)", "No idle-sleep assertion; normal macOS sleep behavior"
+	case "hands_free", "auto_commit", "compact", "transcripts", "telemetry":
 		if value == "true" {
 			return "on (true)", "Enabled"
 		}

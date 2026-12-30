@@ -223,10 +223,7 @@ func (m *Model) leaveFollowUpToSteer() {
 // cancelFollowUpPlanning aborts an in-flight follow-up planning turn and
 // returns to the follow-up screen without touching the source run.
 func (m *Model) cancelFollowUpPlanning(status string) (tea.Model, tea.Cmd) {
-	if m.cancelPlan != nil {
-		m.cancelPlan()
-		m.cancelPlan = nil
-	}
+	m.cancelPlanningWorkload()
 	m.planID++
 	m.leaveFollowUpToSteer()
 	if m.qClaim != nil {

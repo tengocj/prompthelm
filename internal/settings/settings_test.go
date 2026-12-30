@@ -3,6 +3,7 @@ package settings
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -312,5 +313,43 @@ func TestDelegationDefaultLegacyFalseAndProjectOverride(t *testing.T) {
 	p, ok, err := LoadProject(t.TempDir())
 	if err != nil || ok || p.Delegation != nil {
 		t.Fatalf("missing project=%+v ok=%v err=%v", p, ok, err)
+	}
+}
+
+func TestKeepAwakePreferenceDefaultsOffAndPersists(t *testing.T) {
+	if Defaults().KeepAwake {
+		t.Fatal("keep_awake must default off")
+	}
+	spec, ok := FieldSpecFor("keep_awake")
+	if !ok || spec.Kind != FieldBool || spec.DefaultValue != "false" ||
+		strings.Join(spec.Choices, ",") != "false,true" {
+		t.Fatalf("keep_awake spec unexpected: %+v ok=%v", spec, ok)
+	}
+	dir := t.TempDir()
+	s := Defaults()
+	s.KeepAwake = true
+	if err := SaveGlobal(dir, s); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadGlobal(dir)
+	if err != nil || !got.KeepAwake {
+		t.Fatalf("keep_awake true round trip=%v err=%v", got.KeepAwake, err)
+	}
+	s.KeepAwake = false
+	if err := SaveGlobal(dir, s); err != nil {
+		t.Fatal(err)
+	}
+	got, err = LoadGlobal(dir)
+	if err != nil || got.KeepAwake {
+		t.Fatalf("keep_awake false round trip=%v err=%v", got.KeepAwake, err)
+	}
+	// Legacy documents that omit the field load with the off default.
+	legacy := `{"version":1,"planner":"demo","permissions":"standard"}`
+	if err := os.WriteFile(GlobalPath(dir), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = LoadGlobal(dir)
+	if err != nil || got.KeepAwake {
+		t.Fatalf("legacy omitted keep_awake=%v err=%v", got.KeepAwake, err)
 	}
 }

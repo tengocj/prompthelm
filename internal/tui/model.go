@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -417,10 +418,13 @@ type Model struct {
 	qClearReturn   Mode
 	qKeepAwake     bool
 	qKeepAwakeCtl  *keepawake.Controller
-	qClaim         *queue.Claim
-	qLastRun       *state.Run
-	qNotices       []string
-	qBusy          bool
+	// Central keep-awake workload tracking (run/planning/finalization overlap).
+	keepAwakeWorkloads    map[string]bool
+	keepAwakeAcquireTried bool
+	qClaim                *queue.Claim
+	qLastRun              *state.Run
+	qNotices              []string
+	qBusy                 bool
 
 	// async per-step Git evidence queue (serialized; never blocks Update)
 	stepQueue        []stepEvidenceTask
@@ -704,6 +708,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.cancelPlan = nil
 		// Advance the request id so late stream events from this turn cannot
 		// append to the next screen or a subsequent planning turn.
+		m.endKeepAwakeWorkload("plan:" + strconv.Itoa(msg.reqID))
 		m.planID++
 		return m, m.handlePlanDone(msg)
 
@@ -851,6 +856,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if qCmd := m.queueAfterRunFinalized(run); qCmd != nil {
 			cmd = tea.Batch(cmd, qCmd)
 		}
+		// Release this run's keep-awake workload only after finalization and
+		// queue dispatch have settled so the next run (if any) is already
+		// tracked before the assertion can be dropped.
+		m.endKeepAwakeWorkload("run:" + run.ID)
 		if steerStopped {
 			if m.mode == ModeSteer {
 				m.steerScroll = 0
@@ -948,10 +957,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if m.followUpActive() {
 				return m.cancelFollowUpPlanning("Follow-up planning cancelled — draft preserved; source run unchanged")
 			}
-			if m.cancelPlan != nil {
-				m.cancelPlan()
-				m.cancelPlan = nil
-			}
+			m.cancelPlanningWorkload()
 			m.mode = ModeHome
 			m.planID++
 			m.restoreTaskToComposer()
@@ -1893,9 +1899,8 @@ func (m *Model) updatePalette(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m *Model) stopActiveWork() (tea.Model, tea.Cmd) {
 	switch {
 	case m.cancelPlan != nil:
-		m.cancelPlan()
+		m.cancelPlanningWorkload()
 		m.planID++
-		m.cancelPlan = nil
 		m.planCh = nil
 		m.mode = ModeHome
 		m.queueDisarmQuiet()
@@ -2044,7 +2049,8 @@ func (m *Model) viewHelp() string {
 	add("  queue (/queue): a add · enter consent · e edit · [ ] reorder · p pause · t retry · d remove pending · c/C cancel")
 	add("       space pause queue · s stop after current · x clear · K keep-awake · r reload · esc back")
 	add("  queue consent: enter authorize finite batch · K keep-awake · pgup/pgdn scroll · esc back")
-	add("       keep-awake (macOS): owns caffeinate while terminal stays open; stops on toggle off/stop/quit")
+	add("       keep-awake (macOS): keep_awake=on auto-owns caffeinate -i during active workloads; K toggles a manual override")
+	add("       idle sleep only (display may sleep; screen lock works); closed lid needs macOS closed-display mode (power + external display + keyboard/mouse)")
 	add("  runs: u follow up on selected historical run (lineage preserved) · enter view · r resume")
 	add("  sessions: ↑↓ select · enter attach evidence to current run · r refresh · esc back")
 	add("  logs: ↑↓/pg scroll sanitized detailed log · esc back")

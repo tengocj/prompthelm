@@ -484,11 +484,22 @@ tools you configure:
   reports the error with guidance.
 - **Git:** diffs, changed files, commits, and optional auto-commits are
   computed locally with Git. The commit policy is off by default.
-- **Keep-awake (optional, macOS):** toggling keep-awake owns one local
-  `caffeinate -i -w <prompthelm-pid>` process and stops it on toggle off, batch
-  completion, stop, or quit. It prevents idle sleep only while the terminal
-  stays open and PromptHelm runs; other platforms report that keep-awake is
-  unavailable and continue normally.
+- **Keep-awake (optional, macOS):** disabled by default (`keep_awake=false`).
+  When enabled in `/settings` or with `prompthelm settings set keep_awake true`,
+  PromptHelm automatically owns one local `caffeinate -i -w <prompthelm-pid>`
+  process while a planning turn, run, or finalization is active and releases it
+  when the last workload ends, is cancelled, or fails. Overlapping workloads
+  share the one assertion. `K` in the queue/consent screen toggles a manual
+  override, and the preference can be changed at runtime without restarting.
+  The owned process is stopped on disable, stop, quit, or unexpected
+  termination; failures (missing `caffeinate`, early exit) are shown in the
+  status line. It prevents **idle system sleep only** while the terminal stays
+  open and PromptHelm runs: the display may still dim/sleep and screen locking
+  still works. Closed-lid operation needs macOS closed-display mode (typically
+  power, an external display, and an external keyboard/mouse); lid-close,
+  low-battery, forced, and thermal sleep can still occur. Other platforms report
+  that keep-awake is unavailable and continue normally. See
+  [docs/macos-keep-awake.md](docs/macos-keep-awake.md).
 
 ## Approval, permissions, setup mode, and Git commit policies
 
@@ -686,9 +697,12 @@ run and survives restarts:
   work: the queue pauses for review and records a notice/summary. Interrupted
   running items are reconciled to paused/needs-review on startup and never
   rerun automatically.
-- `K` toggles optional keep-awake from the queue or consent screen (see
-  Privacy). The terminal must stay open and awake; queue progress is persisted
-  so you can also reopen it after an interruption.
+- `K` toggles a manual keep-awake override from the queue or consent screen
+  (see Privacy); with `keep_awake=true`, active workloads acquire and release
+  the assertion automatically. The assertion prevents idle sleep only while the
+  terminal stays open; closed lid additionally requires macOS closed-display
+  mode. Queue progress is persisted so you can also reopen it after an
+  interruption.
 
 ### Git commit policies
 
@@ -1174,6 +1188,7 @@ Global settings and defaults:
 | `git_policy` | `off` | `off` observe only · `end` commit changed paths after a completed run · `step` commit at completed step boundaries plus trailing work |
 | `auto_commit` | `false` | Legacy compatibility boolean kept synchronized with `git_policy` (`false` when policy is `off`); CLI/config only, hidden in the TUI |
 | `hands_free` | `false` | Opt-in setup mode: auto-plan, log assumptions for clarifications, auto-approve, run |
+| `keep_awake` | `false` | Opt-in macOS idle-sleep prevention while workloads run (`caffeinate -i`); display may sleep and screen lock still works; closed lid needs macOS closed-display mode; toggles at runtime |
 | `delegation` | `true` | Capability-based delegation to matching specialist subagents; `false` keeps execution primary-only with no subagents |
 | `concurrency` | `0` (range 0..16) | Maximum concurrent delegated subagents (0 uses the OpenCode default); passed as delegation guidance and stored in run metadata and the approval fingerprint |
 | `log_level` | `info` | Reserved compatibility field (`debug`, `info`, `warn`, `error`); local output is not filtered by level yet |

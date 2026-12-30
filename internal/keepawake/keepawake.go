@@ -1,9 +1,18 @@
 // Package keepawake manages an optional, owned macOS `caffeinate` process so
-// a long-running queue batch does not sleep while the terminal stays open.
+// an active PromptHelm workload does not idle-sleep while the terminal stays
+// open.
 //
-// PromptHelm only prevents idle system sleep while its own process (and the
-// owning terminal session) is alive; the terminal must stay open and awake.
-// On other platforms Start degrades gracefully and reports why.
+// `caffeinate -i` creates kIOPMAssertionTypePreventUserIdleSystemSleep: it
+// prevents idle system sleep only. The display may dim/sleep and screen locking
+// and authentication continue to work. macOS may still sleep on lid close,
+// Apple menu sleep, low battery, thermal protection, or other reasons; closed
+// lid operation requires a supported closed-display configuration (typically
+// power, an external display, and an external keyboard/mouse).
+//
+// `caffeinate -w <prompthelm-pid>` exits automatically when PromptHelm exits,
+// including unexpected termination, so no helper process or persistent power
+// setting is left behind. Stop additionally kills and reaps the child. On other
+// platforms Start degrades gracefully and reports why.
 package keepawake
 
 import (
@@ -16,8 +25,9 @@ import (
 	"sync"
 )
 
-// Guidance explains the terminal requirement to operators.
-const Guidance = "keep-awake prevents idle sleep while the terminal stays open and this process runs — terminal must stay open/awake; owned caffeinate stops on quit/stop"
+// Guidance explains the mechanism, terminal requirement, and closed-lid limits
+// to operators.
+const Guidance = "keep-awake prevents idle sleep while the terminal stays open and PromptHelm runs — terminal must stay open; display may sleep and screen lock still work. Closed lid needs macOS closed-display mode (power + external display + external keyboard/mouse); lid-close, low-battery, and thermal sleep still apply. PromptHelm stops its owned caffeinate on quit/stop"
 
 // Controller owns at most one caffeinate child process.
 type Controller struct {
@@ -83,7 +93,7 @@ func (c *Controller) Start() (bool, string) {
 	}
 	if goos != "darwin" {
 		c.lastErr = "keep-awake unavailable on " + goos
-		return false, "keep-awake unavailable on " + goos + " (queue still runs; keep terminal open/awake)"
+		return false, "keep-awake unavailable on " + goos + " (work still runs; terminal must stay open)"
 	}
 	look := c.LookPath
 	if look == nil {
@@ -92,7 +102,7 @@ func (c *Controller) Start() (bool, string) {
 	path, err := look("caffeinate")
 	if err != nil {
 		c.lastErr = "caffeinate not found on PATH"
-		return false, "keep-awake unavailable (caffeinate not found); keep terminal open/awake"
+		return false, "keep-awake unavailable (caffeinate not found); terminal must stay open"
 	}
 	pid := c.PID
 	if pid <= 0 {
@@ -102,8 +112,8 @@ func (c *Controller) Start() (bool, string) {
 	if cmdFn == nil {
 		cmdFn = exec.Command
 	}
-	// `-i` prevents idle sleep; `-w <pid>` makes caffeinate exit with PromptHelm
-	// even if cleanup is skipped. Process is additionally killed on Stop.
+	// `-i` prevents idle sleep only; `-w <pid>` makes caffeinate exit with
+	// PromptHelm even if cleanup is skipped. Stop additionally kills/reaps it.
 	cmd := cmdFn(path, "-i", "-w", strconv.Itoa(pid))
 	cmd.Stdout = nil
 	cmd.Stderr = nil
@@ -179,13 +189,17 @@ func (c *Controller) Stop() error {
 // StatusLine is the operator-facing keep-awake status for queue/settings UI.
 func (c *Controller) StatusLine() string {
 	if c.Active() {
-		return "keep-awake active (owned caffeinate) · terminal must stay open"
+		return "keep-awake active (owned caffeinate -i) · terminal must stay open · display may sleep; closed lid needs macOS closed-display mode"
 	}
-	if c.GOOS != "" && c.GOOS != "darwin" {
-		return "keep-awake unavailable on " + c.GOOS + " · keep terminal open/awake"
+	goos := c.GOOS
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	if goos != "darwin" {
+		return "keep-awake unavailable on " + goos + " · terminal must stay open/awake"
 	}
 	if msg := c.LastError(); msg != "" {
-		return "keep-awake off (" + msg + ") · keep terminal open/awake"
+		return "keep-awake off (" + msg + ") · terminal must stay open/awake"
 	}
 	return "keep-awake off · terminal must stay open/awake"
 }

@@ -69,6 +69,15 @@ semantic versioning.
   and queue lock recovery is ownership-safe against concurrent contenders.
 
 ### Added
+- Opt-in macOS keep-awake preference (`keep_awake`, off by default) persists in
+  global settings and toggles at runtime: PromptHelm automatically owns and
+  releases one `caffeinate -i -w <prompthelm-pid>` assertion across overlapping
+  planning/run/finalization workloads, protects it from premature release, and
+  keeps the manual queue `K` override as an explicit fallback. Status/failure
+  lines state that only idle sleep is prevented (display may sleep, screen lock
+  still works) and that closed-lid operation requires macOS closed-display mode
+  (power plus external display and keyboard/mouse); behavior is documented in
+  `docs/macos-keep-awake.md` and isolated from non-macOS platforms.
 - `prompthelm settings options [KEY] [--json]` exposes authoritative setting
   choices, ranges, formats, defaults, and guidance shared with validation and
   the TUI; `settings set` validation errors state expected values and point to

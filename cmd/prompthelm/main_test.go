@@ -467,3 +467,47 @@ func TestModelsCLIReportsMissingOpenCode(t *testing.T) {
 		t.Fatalf("agents missing code=%d err=%q", code, errOut)
 	}
 }
+
+func TestSettingsCLIKeepAwakeDefaultPersistsAndDiscoverable(t *testing.T) {
+	setupEnv(t)
+	code, out, errOut := invoke("settings", "get", "keep_awake")
+	if code != 0 || strings.TrimSpace(out) != "false" || errOut != "" {
+		t.Fatalf("default keep_awake code=%d out=%q err=%q", code, out, errOut)
+	}
+	code, out, errOut = invoke("settings", "set", "keep_awake", "true")
+	if code != 0 || !strings.Contains(out, "saved keep_awake = true") || errOut != "" {
+		t.Fatalf("set keep_awake code=%d out=%q err=%q", code, out, errOut)
+	}
+	code, out, _ = invoke("settings", "get", "keep_awake")
+	if code != 0 || strings.TrimSpace(out) != "true" {
+		t.Fatalf("get keep_awake code=%d out=%q", code, out)
+	}
+	code, out, _ = invoke("settings", "list", "--json")
+	if code != 0 {
+		t.Fatalf("settings list json code=%d out=%q", code, out)
+	}
+	var parsed struct {
+		Global   map[string]any `json:"global"`
+		Settings map[string]any `json:"settings"`
+	}
+	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+		t.Fatalf("decode list: %v\n%s", err, out)
+	}
+	if parsed.Global["keep_awake"] != true || parsed.Settings["keep_awake"] != true {
+		t.Fatalf("keep_awake missing from list json: global=%v settings=%v", parsed.Global["keep_awake"], parsed.Settings["keep_awake"])
+	}
+	code, out, errOut = invoke("settings", "options", "keep_awake")
+	if code != 0 || errOut != "" || !strings.Contains(out, "keep_awake — Keep-awake (macOS)") ||
+		!strings.Contains(out, "default: false (off)") || !strings.Contains(out, "closed-display") {
+		t.Fatalf("keep_awake options code=%d out=%q err=%q", code, out, errOut)
+	}
+	code, _, errOut = invoke("settings", "set", "keep_awake", "maybe")
+	if code != 1 || !strings.Contains(errOut, "keep_awake must be true or false") ||
+		!strings.Contains(errOut, "see: prompthelm settings options keep_awake") {
+		t.Fatalf("invalid keep_awake code=%d err=%q", code, errOut)
+	}
+	code, out, errOut = invoke("help")
+	if code != 0 || errOut != "" || !strings.Contains(out, "keep_awake=true") || !strings.Contains(out, "closed-display") {
+		t.Fatalf("help missing keep_awake guidance code=%d out=%q err=%q", code, out, errOut)
+	}
+}

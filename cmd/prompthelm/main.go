@@ -101,6 +101,8 @@ EXECUTOR
   OpenCode CLI (`+"`opencode run --format json`"+`). Models and agents are discovered at runtime.
   Git commit policy is off by default (observe only); set git_policy=end or step globally or per trusted
   repository (.prompthelm/config.json). Setup mode is hands-free only when hands_free=true or /hands-free is used.
+  Optional macOS keep-awake is off by default (keep_awake=true auto-owns caffeinate -i while workloads run;
+  display may sleep and screen lock still works; closed lid needs macOS closed-display mode).
   Non-interactive OpenCode auto-rejects permission asks unless permissions=auto (--auto) is approved.
 
 FLAGS / ENVIRONMENT
@@ -509,7 +511,7 @@ func settingChoiceDisplay(key, value string) string {
 		if value == "" {
 			return `"" (none)`
 		}
-	case "delegation", "hands_free", "auto_commit", "compact", "transcripts", "telemetry":
+	case "keep_awake", "delegation", "hands_free", "auto_commit", "compact", "transcripts", "telemetry":
 		if value == "true" {
 			return "true (on)"
 		}
@@ -586,6 +588,7 @@ func printSettings(w io.Writer, s settings.Settings) {
 		{"auto_commit", strconv.FormatBool(s.AutoCommit)},
 		{"git_policy", s.GitPolicy},
 		{"hands_free", strconv.FormatBool(s.HandsFree)},
+		{"keep_awake", strconv.FormatBool(s.KeepAwake)},
 		{"delegation", strconv.FormatBool(s.Delegation)},
 		{"concurrency", strconv.Itoa(s.Concurrency)},
 		{"log_level", s.LogLevel},
@@ -632,6 +635,8 @@ func settingsValue(s settings.Settings, key string) (string, error) {
 		return s.GitPolicy, nil
 	case "hands_free":
 		return strconv.FormatBool(s.HandsFree), nil
+	case "keep_awake":
+		return strconv.FormatBool(s.KeepAwake), nil
 	case "delegation":
 		return strconv.FormatBool(s.Delegation), nil
 	case "concurrency":
@@ -713,6 +718,12 @@ func setGlobalValue(s *settings.Settings, key, value string) error {
 			return err
 		}
 		s.HandsFree = b
+	case "keep_awake":
+		b, err := parseBool()
+		if err != nil {
+			return err
+		}
+		s.KeepAwake = b
 	case "delegation":
 		b, err := parseBool()
 		if err != nil {

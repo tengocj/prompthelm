@@ -151,10 +151,15 @@ approval, and reports only observed evidence from OpenCode and Git.
    stop-after-current, branch/scope changes, duplicate finalizations, stale
    completions, and restarts pause for review and never launch extra work.
    Interrupted running items reconcile to paused/needs-review on startup and
-   are never rerun automatically. Optional macOS keep-awake owns one
-   `caffeinate -i -w <prompthelm-pid>` process, clearly states the terminal
-   must stay open/awake, stops on toggle off/stop/quit/batch completion, and
-   degrades gracefully elsewhere.
+   are never rerun automatically. Optional macOS keep-awake (`keep_awake`,
+   off by default) owns one `caffeinate -i -w <prompthelm-pid>` process while
+   any planning, run, or finalization workload is active, shares it across
+   overlaps, releases it when the last workload ends or the preference is
+   disabled/toggled off/stop/quit, and keeps the manual queue `K` override.
+   Status/failure lines state that it prevents idle sleep only (display may
+   sleep, screen lock still works), closed lid needs macOS closed-display mode
+   (power plus external display and keyboard/mouse), and non-macOS platforms
+   degrade gracefully.
 8. **Persistence & review** — bounded run journals are written atomically with
    retention pruning. TUI heartbeats periodically persist observed progress so
    an interrupted run keeps its timeline. `s`/`/summary` shows the persisted

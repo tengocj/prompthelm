@@ -23,6 +23,34 @@ and normal screen locking and authentication continue to work. macOS may still
 sleep for lid close, the Apple menu, low battery, thermal protection, or other
 reasons; an idle-sleep assertion is not an unconditional lid-close override.
 
+## Enablement and lifecycle
+
+The preference defaults to off and is stored globally as `keep_awake`:
+
+- CLI: `prompthelm settings set keep_awake true` / `false` (read with
+  `prompthelm settings get keep_awake`, inspect with
+  `prompthelm settings options keep_awake`).
+- TUI: `/settings` → **Keep-awake (macOS)** (or `settings get/set`).
+- Manual override: `K` on the queue or consent screen toggles keep-awake for
+  the current session even when the preference is off.
+
+With `keep_awake=true`, PromptHelm registers each active workload idempotently
+(a planning turn, execution run, or finalization) and starts `caffeinate` when
+the first eligible workload becomes active. Overlapping workloads share the
+single owned child process; the assertion is released only when the last one
+finishes, fails, or is cancelled. Changing the setting at runtime reconciles
+immediately: enabling during an active workload acquires the assertion, and
+disabling releases it without restarting. If the manual override is also on,
+turning the preference off keeps the manual assertion until `K` is toggled off
+or the session quits.
+
+Start failures (missing `caffeinate` on `PATH`, spawn failure, or an early
+child exit) are reported in the settings, queue/consent, and run/planning
+status lines and in the persistent error line; PromptHelm does not respawn in
+a tight loop. On non-macOS hosts the controller reports keep-awake unavailable
+without invoking macOS tools, and PromptHelm continues normally. There is no
+menu bar icon (see below); the terminal status line is the indicator.
+
 ## Closed-lid operation
 
 Apple documents closed-display ("clamshell") mode for Mac notebooks when the
