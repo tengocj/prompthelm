@@ -232,6 +232,25 @@ func (q *Queue) Move(id string, delta int, now time.Time) error {
 	return nil
 }
 
+// pruneAuthorization removes id from the authorized batch bookkeeping so a
+// deleted pending item cannot remain referenced by consent checks. The stored
+// consent snapshot/fingerprint are intentionally left intact: the remaining
+// authorized entries keep their relative order and stay dispatchable.
+func (q *Queue) pruneAuthorization(id string) {
+	if len(q.Authorization.AuthorizedIDs) > 0 {
+		ids := make([]string, 0, len(q.Authorization.AuthorizedIDs))
+		for _, aid := range q.Authorization.AuthorizedIDs {
+			if aid != id {
+				ids = append(ids, aid)
+			}
+		}
+		q.Authorization.AuthorizedIDs = ids
+	}
+	if q.Authorization.ItemHashes != nil {
+		delete(q.Authorization.ItemHashes, id)
+	}
+}
+
 // Remove deletes an item. A running item must be cancelled first so it is
 // never removed without a terminal cancelled record.
 func (q *Queue) Remove(id string, now time.Time) error {
@@ -243,6 +262,28 @@ func (q *Queue) Remove(id string, now time.Time) error {
 		return wrap(ErrItemRunning, "cancel before removing %s", id)
 	}
 	q.Items = append(q.Items[:idx], q.Items[idx+1:]...)
+	q.pruneAuthorization(id)
+	q.touch(now)
+	return nil
+}
+
+// RemovePending deletes one queued item that has not started executing. Only
+// the exact stable ID is targeted; remaining items keep their FIFO order.
+// Running, terminal, and already-started paused items are rejected. Repeated
+// removal returns ErrNotFound without mutating the queue.
+func (q *Queue) RemovePending(id string, now time.Time) error {
+	idx, it := q.Find(id)
+	if it == nil {
+		return wrap(ErrNotFound, "%s", id)
+	}
+	if it.Status == StatusRunning {
+		return wrap(ErrItemRunning, "cannot remove running item %s", id)
+	}
+	if !it.CanRemovePending() {
+		return wrap(ErrInvalidStatus, "cannot remove %s item %s (only unstarted pending items are removable)", it.Status, id)
+	}
+	q.Items = append(q.Items[:idx], q.Items[idx+1:]...)
+	q.pruneAuthorization(id)
 	q.touch(now)
 	return nil
 }

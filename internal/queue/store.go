@@ -517,6 +517,16 @@ func (s *Store) Reconcile(workspace string, now time.Time) ([]string, error) {
 	return ids, err
 }
 
+// RemovePending atomically removes one unstarted pending item by stable ID.
+// Serialization with ClaimNext under the workspace lock ensures an item cannot
+// be both successfully removed and claimed for execution.
+func (s *Store) RemovePending(workspace, itemID string, now time.Time) error {
+	_, err := s.Update(workspace, func(q *Queue) error {
+		return q.RemovePending(itemID, now)
+	})
+	return err
+}
+
 // Retry atomically moves a failed item back to pending when attempts remain.
 func (s *Store) Retry(workspace, itemID string, now time.Time) error {
 	_, err := s.Update(workspace, func(q *Queue) error {

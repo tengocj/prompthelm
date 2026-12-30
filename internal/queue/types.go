@@ -231,6 +231,19 @@ type Queue struct {
 	Stale            []StaleNotice `json:"stale,omitempty"`
 }
 
+// CanRemovePending reports whether the item is still queued and has not
+// started executing. Pending items and items paused before any attempt are
+// removable; running and started/terminal items are not.
+func (it Item) CanRemovePending() bool {
+	switch it.Status {
+	case StatusPending:
+		return true
+	case StatusPaused:
+		return it.Attempts == 0 && it.RunID == "" && it.StartedAt.IsZero()
+	}
+	return false
+}
+
 // Result is the outcome supplied when a running item completes or fails.
 type Result struct {
 	Outcome      string
