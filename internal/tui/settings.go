@@ -24,6 +24,7 @@ func globalSettingDefs() []settingDef {
 		{Key: "git_policy", Label: "Git commit policy", Kind: "cycle", Cycle: settings.GitPolicies(), Hint: "off keeps changes uncommitted; end commits changed paths after a completed run; step commits at observed step boundaries."},
 		{Key: "workspace", Label: "Default workspace", Kind: "text", Hint: "Directory used as default working directory; empty uses the launch cwd."},
 		{Key: "hands_free", Label: "Setup mode (hands-free)", Kind: "bool", Hint: "Opt-in: auto-plan, auto-resolve questions with assumptions, auto-approve, and execute. Toggle per session with /hands-free or h on approval."},
+		{Key: "keep_awake", Label: "Keep-awake (macOS)", Kind: "bool", Hint: "Opt-in macOS idle-sleep prevention while workloads run (off by default): caffeinate -i lets the display sleep and preserves screen locking. Closed lid needs macOS closed-display mode (power + external display + external keyboard/mouse); uses more battery/heat and never overrides forced sleep."},
 		{Key: "delegation", Label: "Delegation", Kind: "bool", Hint: "Route matching work to capability-matched specialist subagents; off keeps execution primary-only with no subagents."},
 		{Key: "theme", Label: "Theme", Kind: "cycle", Cycle: ThemeNames(), Hint: "harbor, contrast, or mono (mono uses no color)."},
 		{Key: "transcripts", Label: "Transcripts", Kind: "bool", Hint: "Opt-in redacted local transcript persistence (off by default)."},
@@ -93,7 +94,7 @@ func displaySettingValue(key, raw string) string {
 		if raw == "" {
 			return "(none)"
 		}
-	case "auto_commit", "hands_free", "delegation", "compact", "transcripts", "telemetry":
+	case "auto_commit", "hands_free", "keep_awake", "delegation", "compact", "transcripts", "telemetry":
 		b, err := strconv.ParseBool(raw)
 		if err == nil {
 			return onOff(b)
@@ -166,7 +167,7 @@ func settingChoiceText(key, value string) (label, detail string) {
 			return "on (true)", "Delegate matching work to specialist subagents; skip delegation for simple tasks"
 		}
 		return "off (false)", "Primary agent only; do not spawn subagents"
-	case "hands_free", "auto_commit", "compact", "transcripts", "telemetry":
+	case "hands_free", "keep_awake", "auto_commit", "compact", "transcripts", "telemetry":
 		if value == "true" {
 			return "on (true)", "Enabled"
 		}
@@ -467,6 +468,8 @@ func (m *Model) globalSettingValue(key string) (raw string, display string) {
 		return p, p
 	case "hands_free":
 		return strconv.FormatBool(g.HandsFree), onOff(g.HandsFree)
+	case "keep_awake":
+		return strconv.FormatBool(g.KeepAwake), onOff(g.KeepAwake) + " · " + m.keepAwakeStatusLine()
 	case "delegation":
 		return strconv.FormatBool(g.Delegation), onOff(g.Delegation)
 	}
@@ -790,6 +793,12 @@ func (m *Model) applyGlobalSetting(key, value string) error {
 			return fmt.Errorf("hands_free must be true or false")
 		}
 		cand.HandsFree = b
+	case "keep_awake":
+		b, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("keep_awake must be true or false")
+		}
+		cand.KeepAwake = b
 	case "delegation":
 		b, err := strconv.ParseBool(value)
 		if err != nil {
@@ -1015,6 +1024,8 @@ func (m *Model) syncActiveFromSettings(key string) {
 		if m.run != nil && !m.running && m.pendingResume == nil {
 			m.run.HandsFree = m.handsFreeEnabled()
 		}
+	case "keep_awake":
+		m.setKeepAwakeEnabled(eff.KeepAwake)
 	case "delegation":
 		if m.run != nil && !m.running && m.pendingResume == nil {
 			m.run.Delegation = eff.Delegation
@@ -1022,20 +1033,20 @@ func (m *Model) syncActiveFromSettings(key string) {
 	case "theme":
 		m.st = m.stylesForTheme(eff.Display.Theme)
 	}
-	if key != "theme" && m.run != nil && !m.running && m.pendingResume == nil {
+	if key != "theme" && key != "keep_awake" && m.run != nil && !m.running && m.pendingResume == nil {
 		m.saveRunQuiet()
 	}
 	if m.pendingResume != nil && m.steerFollowUp != "" && m.brief != nil {
 		m.syncSteeringContinuation()
 		m.prompt = m.executionPrompt()
 	}
-	if key != "theme" && m.brief != nil {
+	if key != "theme" && key != "keep_awake" && m.brief != nil {
 		m.invalidateApproval("settings changed (" + key + ")")
 	}
 }
 
 func (m *Model) syncAllFromSettings() {
-	for _, key := range []string{"planner", "executor_model", "executor_agent", "permissions", "auto_commit", "git_policy", "hands_free", "delegation", "theme"} {
+	for _, key := range []string{"planner", "executor_model", "executor_agent", "permissions", "auto_commit", "git_policy", "hands_free", "keep_awake", "delegation", "theme"} {
 		m.syncActiveFromSettings(key)
 	}
 }

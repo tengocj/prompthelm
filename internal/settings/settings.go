@@ -82,6 +82,7 @@ type Settings struct {
 	AutoCommit    bool            `json:"auto_commit"`
 	GitPolicy     string          `json:"git_policy,omitempty"`
 	HandsFree     bool            `json:"hands_free,omitempty"`
+	KeepAwake     bool            `json:"keep_awake,omitempty"`
 	Delegation    bool            `json:"delegation"`
 	Concurrency   int             `json:"concurrency"`
 	LogLevel      string          `json:"log_level"`
@@ -249,6 +250,11 @@ func FieldSpecs() []FieldSpec {
 			Key: "hands_free", Label: "Setup mode (hands-free)", Kind: FieldBool,
 			Choices: []string{"false", "true"}, DefaultValue: "false",
 			Hint: "Opt-in: auto-plan, resolve questions with assumptions, auto-approve, and execute. Toggle per session with /hands-free or h on approval.",
+		},
+		{
+			Key: "keep_awake", Label: "Keep-awake (macOS)", Kind: FieldBool,
+			Choices: []string{"false", "true"}, DefaultValue: "false",
+			Hint: "Opt-in macOS idle-sleep prevention while workloads run (off by default). Uses caffeinate -i; display may sleep and screen lock still works. Closed lid requires macOS closed-display mode: power, external display, and external keyboard/mouse. Uses more battery and generates heat; keep vents clear. Does not override lid-close sleep, low battery, or thermal sleep.",
 		},
 		{
 			Key: "delegation", Label: "Delegation", Kind: FieldBool,
