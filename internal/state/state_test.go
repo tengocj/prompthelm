@@ -1,6 +1,7 @@
 package state
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -1172,5 +1173,66 @@ func TestStepBoundaryValidationDuplicatesOutOfOrderAndMalformed(t *testing.T) {
 	completed.Steps = []StepBoundary{{Index: 1, Label: "one", Status: "completed", Explicit: true}}
 	if s := completed.BuildSummary(now); containsString(s.Completed, "run completed (no explicit step boundaries reported)") {
 		t.Fatalf("warning emitted despite explicit boundary: %+v", s.Completed)
+	}
+}
+
+func TestLargeOutOfOrderDuplicateEventStream(t *testing.T) {
+	base := time.Date(2026, 4, 5, 6, 7, 8, 0, time.UTC)
+	r := NewRun("run-large-events", base)
+	r.RootAgentID = "executor:main"
+	r.Append(event.Event{ID: "root-start", Time: base, Type: event.AgentStarted, AgentID: "executor:main", Name: "main", Status: "active", Data: map[string]any{"role": "executor"}}, 300)
+
+	const total = 1200
+	accepted := 0
+	for i := 0; i < total; i++ {
+		// Out-of-order timestamps: later indices arrive first in blocks.
+		ts := base.Add(time.Duration((total-i)%50) * time.Second)
+		e := event.Event{
+			ID:      "large-ev-" + fmt.Sprint(i),
+			Time:    ts,
+			Type:    event.ToolCompleted,
+			AgentID: "executor:main",
+			Name:    "bash",
+			Text:    "bash · go test ./... → PASS",
+		}
+		if r.Append(e, 300) {
+			accepted++
+		}
+		if i%7 == 0 && !r.Append(e, 300) {
+			// Expected duplicate delivery is dropped without side effects.
+		}
+		if i%13 == 0 {
+			// Hash-deduped duplicate with a new explicit ID but identical
+			// semantic payload is only dropped when time matches; use the
+			// same ID with a different trailing space to prove normalization.
+			if r.Append(event.Event{ID: " large-ev-" + fmt.Sprint(i) + " ", Time: ts, Type: event.ToolCompleted, AgentID: "executor:main", Name: "bash", Text: "bash · go test ./... → PASS"}, 300) {
+				t.Fatalf("trimmed duplicate %d accepted", i)
+			}
+		}
+	}
+	if accepted != total {
+		t.Fatalf("accepted=%d want %d", accepted, total)
+	}
+	if r.EventsTotal != total+1 || len(r.Events) != 300 || r.EventsDropped != total+1-300 {
+		t.Fatalf("bounded totals wrong: total=%d len=%d dropped=%d", r.EventsTotal, len(r.Events), r.EventsDropped)
+	}
+	if r.LastSeq != total+1 {
+		t.Fatalf("lastSeq=%d want %d", r.LastSeq, total+1)
+	}
+	root := r.Agents["executor:main"]
+	if root.ToolCalls != total {
+		t.Fatalf("duplicate side effects: tool calls=%d want %d", root.ToolCalls, total)
+	}
+	// Retained history stays ordered by arrival with monotonically increasing
+	// sequence numbers, even though timestamps are out of order.
+	for i := 1; i < len(r.Events); i++ {
+		if r.Events[i].Seq <= r.Events[i-1].Seq {
+			t.Fatalf("arrival order broken at %d: %d <= %d", i, r.Events[i].Seq, r.Events[i-1].Seq)
+		}
+	}
+	// Reloading the bounded journal preserves dedupe of retained events.
+	r.PrepareLoaded()
+	if !r.Append(event.Event{ID: "large-ev-1199", Time: base.Add(time.Second), Type: event.ToolCompleted, AgentID: "executor:main"}, 300) == false {
+		t.Fatal("retained duplicate accepted after reload")
 	}
 }

@@ -279,6 +279,180 @@ func (m *Model) runPlan(run *state.Run) []planItem {
 	return out
 }
 
+// Plan grouping bounds large plans (100+ steps) into collapsible phases of 10.
+const (
+	planGroupSize      = 10
+	planGroupThreshold = 20
+)
+
+func usePlanGroups(n int) bool { return n > planGroupThreshold }
+
+type planDisplayRow struct {
+	Group     bool
+	GroupIdx  int
+	PlanIdx   int
+	Start     int
+	End       int
+	Collapsed bool
+	Counts    map[string]int
+}
+
+func (m *Model) planGroupOf(idx int) int {
+	if idx < 0 {
+		idx = 0
+	}
+	return idx / planGroupSize
+}
+
+func (m *Model) planGroupBounds(group, total int) (int, int) {
+	start := group * planGroupSize
+	end := min(total, start+planGroupSize)
+	return start, end
+}
+
+func (m *Model) planDisplayRows(plan []planItem, sel int) []planDisplayRow {
+	if len(plan) == 0 {
+		return nil
+	}
+	if !usePlanGroups(len(plan)) {
+		rows := make([]planDisplayRow, 0, len(plan))
+		for i := range plan {
+			rows = append(rows, planDisplayRow{PlanIdx: i})
+		}
+		return rows
+	}
+	rows := make([]planDisplayRow, 0, len(plan)+len(plan)/planGroupSize+1)
+	for start := 0; start < len(plan); start += planGroupSize {
+		end := min(len(plan), start+planGroupSize)
+		group := start / planGroupSize
+		counts := map[string]int{}
+		for i := start; i < end; i++ {
+			counts[plan[i].State]++
+		}
+		collapsed := m.planCollapsed != nil && m.planCollapsed[group]
+		rows = append(rows, planDisplayRow{Group: true, GroupIdx: group, Start: start, End: end, Collapsed: collapsed, Counts: counts})
+		if collapsed {
+			// A collapsed group hides rows except the selected one so
+			// navigation never loses context.
+			if sel >= start && sel < end {
+				rows = append(rows, planDisplayRow{PlanIdx: sel})
+			}
+			continue
+		}
+		for i := start; i < end; i++ {
+			rows = append(rows, planDisplayRow{PlanIdx: i})
+		}
+	}
+	return rows
+}
+
+func (m *Model) planGroupHeaderLine(start, end int, counts map[string]int, collapsed bool) string {
+	arrow := "▾"
+	state := "expanded"
+	if collapsed {
+		arrow = "▸"
+		state = "collapsed"
+	}
+	done := counts["completed"]
+	running := counts["running"] + counts["waiting"]
+	failed := counts["failed"]
+	label := fmt.Sprintf("%s Phase %d · steps %d–%d · %d/%d completed", arrow, start/planGroupSize+1, start+1, end, done, end-start)
+	if running > 0 {
+		label += fmt.Sprintf(" · %d active", running)
+	}
+	if failed > 0 {
+		label += fmt.Sprintf(" · %d failed", failed)
+	}
+	if counts["skipped"] > 0 {
+		label += fmt.Sprintf(" · %d skipped", counts["skipped"])
+	}
+	label += " (" + state + ")"
+	return label
+}
+
+// currentPlanIndex picks the observed active step, then failed, then first
+// pending, then the last completed/known item. It never invents progress.
+func (m *Model) currentPlanIndex(plan []planItem) int {
+	if len(plan) == 0 {
+		return 0
+	}
+	for i, it := range plan {
+		if it.State == "running" || it.State == "waiting" {
+			return i
+		}
+	}
+	for i, it := range plan {
+		if it.State == "failed" {
+			return i
+		}
+	}
+	for i, it := range plan {
+		if it.State == "pending" {
+			return i
+		}
+	}
+	for i := len(plan) - 1; i >= 0; i-- {
+		if plan[i].State != "unknown" {
+			return i
+		}
+	}
+	return len(plan) - 1
+}
+
+// planSelectedOffset returns the row offset of the selected plan item among
+// the rendered display rows (0-based, excluding the plan heading).
+func (m *Model) planSelectedOffset(plan []planItem, sel int) int {
+	rows := m.planDisplayRows(plan, sel)
+	for i, row := range rows {
+		if !row.Group && row.PlanIdx == sel {
+			return i
+		}
+	}
+	return 0
+}
+
+// planScrollTargetFor picks a scroll offset that keeps the selected row and,
+// for grouped plans, its phase header visible together.
+func (m *Model) planScrollTargetFor(plan []planItem, idx int) int {
+	offset := m.planSelectedOffset(plan, idx)
+	target := offset
+	if usePlanGroups(len(plan)) {
+		group := m.planGroupOf(idx)
+		rows := m.planDisplayRows(plan, idx)
+		for i, row := range rows {
+			if row.Group && row.GroupIdx == group {
+				// Content row 0 is the PLAN heading; align the phase header
+				// near the top so both header and selected item stay visible.
+				if i < offset {
+					target = i
+				}
+				break
+			}
+		}
+	}
+	if target < 0 {
+		target = 0
+	}
+	return target
+}
+
+// positionPlanSelection reveals the selected plan item and scrolls the
+// Details panel so it is visible near the top of the plan block.
+func (m *Model) positionPlanSelection(plan []planItem, idx int) {
+	if len(plan) == 0 {
+		return
+	}
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(plan) {
+		idx = len(plan) - 1
+	}
+	m.planIdx = idx
+	target := m.planScrollTargetFor(plan, idx)
+	m.setRunTabScroll("details", target)
+}
+
 func (m *Model) clampPlanIdx(plan []planItem) int {
 	if len(plan) == 0 {
 		m.planIdx = 0
@@ -479,6 +653,30 @@ func clipZoneRows(zones []clickZone, start, height, topY int) []clickZone {
 	return out
 }
 
+// navigatePlanGroup moves selection to the first item of the next/previous
+// group. It returns false when the plan is not grouped or no group remains.
+func (m *Model) navigatePlanGroup(plan []planItem, delta int) (int, bool) {
+	if !usePlanGroups(len(plan)) || len(plan) == 0 {
+		return 0, false
+	}
+	sel := m.clampPlanIdx(plan)
+	group := m.planGroupOf(sel)
+	next := group + delta
+	groups := (len(plan) + planGroupSize - 1) / planGroupSize
+	if next < 0 || next >= groups {
+		return 0, false
+	}
+	start, _ := m.planGroupBounds(next, len(plan))
+	return start, true
+}
+
+func (m *Model) planFollowHint() string {
+	if m.planFollow {
+		return "follow on"
+	}
+	return "follow off"
+}
+
 func (m *Model) planSummaryLine(run *state.Run, width, baseY int) string {
 	plan := m.runPlan(run)
 	if len(plan) == 0 {
@@ -495,6 +693,12 @@ func (m *Model) planSummaryLine(run *state.Run, width, baseY int) string {
 	idx := m.clampPlanIdx(plan)
 	sel := plan[idx]
 	text := fmt.Sprintf("Plan · %d planned · %d observed · selected %d/%d [%s] %s", planned, observed, idx+1, len(plan), sel.State, redact.SanitizeLine(sel.Label))
+	if usePlanGroups(len(plan)) {
+		text += fmt.Sprintf(" · phase %d/%d", m.planGroupOf(idx)+1, (len(plan)+planGroupSize-1)/planGroupSize)
+		if m.planFollow {
+			text += " · follow on"
+		}
+	}
 	line := "▸ " + clipPlain(text, max(8, width-2))
 	m.runTabZones = append(m.runTabZones, clickZone{Y0: baseY, Y1: baseY, X0: 0, X1: max(4, width-1), Kind: "run-tab", ID: "details"})
 	return clipANSI(m.st.Muted.Render(line), width)
@@ -577,9 +781,29 @@ func (m *Model) detailPanelLines(run *state.Run, width int) ([]string, map[int]i
 	} else {
 		out = append(out, clipANSI(m.st.Heading.Render("PLAN · planned vs observed (selectable)"), width))
 		selIdx := m.clampPlanIdx(plan)
-		for i, it := range plan {
+		if m.planFollow {
+			cur := m.currentPlanIndex(plan)
+			if cur != selIdx {
+				selIdx = cur
+				m.planIdx = cur
+			}
+		}
+		for _, row := range m.planDisplayRows(plan, selIdx) {
+			if row.Group {
+				text := m.planGroupHeaderLine(row.Start, row.End, row.Counts, row.Collapsed)
+				style := m.st.Heading.Render
+				if row.Collapsed {
+					style = m.st.Muted.Render
+				}
+				out = append(out, clipANSI(style(clipPlain(text, max(8, width))), width))
+				continue
+			}
+			i := row.PlanIdx
 			planLine[i] = len(out)
-			out = append(out, m.planRowLine(it, i == selIdx, width))
+			out = append(out, m.planRowLine(plan[i], i == selIdx, width))
+		}
+		if m.planFollow {
+			m.setRunTabScroll("details", m.planScrollTargetFor(plan, selIdx))
 		}
 		out = append(out, "")
 		out = append(out, m.planDetailLines(plan[selIdx], width)...)

@@ -11,6 +11,7 @@ import (
 
 	"github.com/prompthelm/prompthelm/internal/brief"
 	"github.com/prompthelm/prompthelm/internal/event"
+	"github.com/prompthelm/prompthelm/internal/recovery"
 )
 
 // Status is a run lifecycle state.
@@ -167,6 +168,16 @@ type RunSummary struct {
 	TestsReported int       `json:"tests_reported,omitempty"`
 	TestsPassed   int       `json:"tests_passed,omitempty"`
 	TestsFailed   int       `json:"tests_failed,omitempty"`
+	// RequirementCoverage summarizes traceability statuses; Requirements lists
+	// per-requirement provenance lines.
+	RequirementCoverage string   `json:"requirement_coverage,omitempty"`
+	Requirements        []string `json:"requirements,omitempty"`
+	// Recovery classifies observed failures with actionable guidance and a
+	// safe retry boundary (never automatic retry).
+	RecoveryCategory string   `json:"recovery_category,omitempty"`
+	Recovery         string   `json:"recovery,omitempty"`
+	RecoverySteps    []string `json:"recovery_steps,omitempty"`
+	SafeRetry        string   `json:"safe_retry,omitempty"`
 }
 
 // FileChange is a Git-verified working tree path status observed for the run.
@@ -249,23 +260,26 @@ type Run struct {
 	Commits            []Commit            `json:"commits,omitempty"`
 	ChangedFiles       []FileChange        `json:"changed_files,omitempty"`
 	Steps              []StepBoundary      `json:"steps,omitempty"`
+	Requirements       []Requirement       `json:"requirements,omitempty"`
 	Summary            *RunSummary         `json:"summary,omitempty"`
 	ApprovalWaits      []ApprovalWait      `json:"approval_waits,omitempty"`
 	PermissionDenied   bool                `json:"permission_denied,omitempty"`
 	Incomplete         bool                `json:"incomplete,omitempty"`
 	Seen               map[string]struct{} `json:"-"`
+	usageLedger        *event.UsageLedger  `json:"-"`
 }
 
 // NewRun creates an empty run with initialized collections.
 func NewRun(id string, now time.Time) *Run {
 	return &Run{
-		ID:        id,
-		CreatedAt: now,
-		UpdatedAt: now,
-		Status:    StatusPlanning,
-		Events:    []event.Event{},
-		Agents:    map[string]*Agent{},
-		Seen:      map[string]struct{}{},
+		ID:          id,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+		Status:      StatusPlanning,
+		Events:      []event.Event{},
+		Agents:      map[string]*Agent{},
+		Seen:        map[string]struct{}{},
+		usageLedger: event.NewUsageLedger(),
 	}
 }
 
@@ -288,6 +302,25 @@ func (r *Run) PrepareLoaded() {
 	}
 	if r.EventsTotal == 0 {
 		r.EventsTotal = len(r.Events)
+	}
+	r.usageLedger = event.NewUsageLedger()
+	for _, e := range r.Events {
+		r.usageLedger.Observe(e)
+	}
+}
+
+// mergeEventUsage normalizes one event's usage through the ledger so
+// cumulative snapshots, duplicate keys, and parent/subagent overlap do not
+// inflate totals. Only the positive delta is merged into the run total.
+func (r *Run) mergeEventUsage(e event.Event) {
+	if e.Usage == nil {
+		return
+	}
+	if r.usageLedger == nil {
+		r.usageLedger = event.NewUsageLedger()
+	}
+	if delta, ok := r.usageLedger.Observe(e); ok {
+		r.Usage.Merge(delta)
 	}
 }
 
@@ -475,7 +508,13 @@ func (r *Run) Append(e event.Event, maxEvents int) bool {
 	r.EventsTotal++
 	if maxEvents > 0 && len(r.Events) > maxEvents {
 		drop := len(r.Events) - maxEvents
-		r.Events = append([]event.Event(nil), r.Events[drop:]...)
+		// Drop oldest events in place to avoid an O(n^2) allocation pattern
+		// while keeping the bounded history ordered for readers/marshalling.
+		copy(r.Events, r.Events[drop:])
+		for i := maxEvents; i < len(r.Events); i++ {
+			r.Events[i] = event.Event{}
+		}
+		r.Events = r.Events[:maxEvents]
 		r.EventsDropped += drop
 	}
 	if r.UpdatedAt.Before(e.Time) || r.UpdatedAt.IsZero() {
@@ -737,8 +776,9 @@ func (r *Run) applySideEffects(e event.Event) {
 				if e.Name != "" {
 					a.LastTool = e.Name
 				}
-				if e.Type == event.ToolFailed && stringData(e.Data, "error") != "" && a.Error == "" {
-					// Keep last tool error visible on the agent.
+				if e.Type == event.ToolFailed && !event.IsObservableNonFailure(e) && stringData(e.Data, "error") != "" && a.Error == "" {
+					// Keep last tool error visible on the agent. Observable HTTP
+					// 404/client outcomes are not automatically failures.
 					a.Error = stringData(e.Data, "error")
 				}
 			}
@@ -900,9 +940,7 @@ func (r *Run) applySideEffects(e event.Event) {
 			r.syncApprovalBlocker(id)
 		}
 	case event.TypeUsage:
-		if e.Usage != nil {
-			r.Usage.Merge(*e.Usage)
-		}
+		r.mergeEventUsage(e)
 	case event.StepStarted:
 		if IsModelTurn(e) {
 			r.liveModelTurnEvent(e)
@@ -963,16 +1001,12 @@ func (r *Run) applySideEffects(e event.Event) {
 	case event.StepCompleted:
 		if IsModelTurn(e) {
 			r.liveModelTurnEvent(e)
-			if e.Usage != nil {
-				r.Usage.Merge(*e.Usage)
-			}
+			r.mergeEventUsage(e)
 			return
 		}
 		idx, explicit, malformed := StepIndexFromEvent(e)
 		if malformed {
-			if e.Usage != nil {
-				r.Usage.Merge(*e.Usage)
-			}
+			r.mergeEventUsage(e)
 			return
 		}
 		label := r.stepLabelForEvent(e, idx, explicit)
@@ -1035,7 +1069,7 @@ func (r *Run) applySideEffects(e event.Event) {
 			}
 		}
 		if e.Usage != nil && usageNew {
-			r.Usage.Merge(*e.Usage)
+			r.mergeEventUsage(e)
 		}
 	case event.TestResult:
 		r.Tests = append(r.Tests, TestResult{
@@ -1685,6 +1719,17 @@ func (r *Run) BuildSummary(now time.Time) *RunSummary {
 		}
 		s.Headline = msg
 	}
+	r.Requirements = r.BuildRequirements()
+	if coverage, summary := RequirementCoverage(r.Requirements); len(coverage) > 0 {
+		s.Requirements = coverage
+		s.RequirementCoverage = summary
+	}
+	if cls, ok := classifyRunFailure(r, s); ok {
+		s.RecoveryCategory = cls.Category
+		s.Recovery = cls.Format()
+		s.RecoverySteps = cls.NextSteps
+		s.SafeRetry = cls.RetryAdvice
+	}
 	s.Usage = summaryUsage(r)
 	s.NextActions = summaryNextActions(r, s)
 	s.Outcome = summaryOutcome(r, s)
@@ -1729,6 +1774,51 @@ func summaryUsage(r *Run) string {
 
 // summaryNextActions derives concrete, status-aware next steps. These are
 // persisted with the summary so failure/cancel outcomes are never silent.
+// classifyRunFailure gathers observed failure text and classifies it. A clean
+// completed run has no recovery classification.
+func classifyRunFailure(r *Run, s *RunSummary) (recovery.Classification, bool) {
+	if r == nil || s == nil {
+		return recovery.Classification{}, false
+	}
+	var parts []string
+	if strings.TrimSpace(r.Error) != "" {
+		parts = append(parts, r.Error)
+	}
+	if strings.TrimSpace(r.StderrTail) != "" {
+		parts = append(parts, r.StderrTail)
+	}
+	for _, a := range r.AgentList() {
+		if a != nil && a.Status == AgentFailed && strings.TrimSpace(a.Error) != "" {
+			parts = append(parts, a.Error)
+		}
+	}
+	for _, t := range r.Tests {
+		if strings.Contains(strings.ToLower(t.Status), "fail") {
+			parts = append(parts, t.Name+" "+t.Detail)
+		}
+	}
+	if len(parts) == 0 && r.Status == StatusCompleted {
+		return recovery.Classification{}, false
+	}
+	if len(parts) == 0 && r.PermissionDenied {
+		parts = append(parts, "permission request auto-rejected")
+	}
+	if len(parts) == 0 && len(s.Failed) > 0 {
+		parts = append(parts, s.Failed[0])
+	}
+	if len(parts) == 0 && len(s.Remaining) > 0 && r.Status != StatusCompleted {
+		parts = append(parts, s.Remaining[0])
+	}
+	if len(parts) == 0 {
+		return recovery.Classification{}, false
+	}
+	cls := recovery.Classify(strings.Join(parts, "\n"))
+	if cls.Category == recovery.CategoryUnknown && r.Status == StatusCompleted {
+		return recovery.Classification{}, false
+	}
+	return cls, true
+}
+
 func summaryNextActions(r *Run, s *RunSummary) []string {
 	if r == nil || s == nil {
 		return nil
@@ -1748,6 +1838,9 @@ func summaryNextActions(r *Run, s *RunSummary) []string {
 		} else {
 			add("review the error, then resume or steer with a follow-up")
 		}
+	}
+	for _, step := range s.RecoverySteps {
+		add(step)
 	}
 	for _, rem := range s.Remaining {
 		if strings.HasPrefix(rem, "reported test failing:") {

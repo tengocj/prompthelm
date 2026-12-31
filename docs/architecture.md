@@ -11,11 +11,13 @@ approval, and reports only observed evidence from OpenCode and Git.
 | `cmd/prompthelm` | CLI entrypoint, flags, noninteractive commands (`doctor`, `demo`, `settings`, `runs`, `models`, `agents`, `connect`), PTY tests |
 | `internal/app` | `Service` (paths/settings/run persistence/finalization), context isolation, doctor report, offline demo script, resume and steering/continuation prompt helpers |
 | `internal/brief` | Structured brief model, planner JSON reply parsing, rendering, editing, diff, validation |
-| `internal/event` | Event types, usage merge helpers, dedup keys, hash |
-| `internal/state` | Bounded persisted `Run` model: agents, events, steps, commits, changed files, usage, approval hash, setup mode, persisted end-of-run summary |
+| `internal/event` | Event types, usage merge helpers, dedup keys, hash, observable command-outcome classification (HTTP 404/4xx are outcomes, not automatic failures), and the incremental/cumulative/duplicate/parent-subagent usage ledger |
+| `internal/project` | Bounded read-only project discovery: scoped instructions (`AGENTS.md`, `CLAUDE.md`, `INSTRUCTIONS.md`, `CONTRIBUTING.md`), manifests/README/docs, language/framework/package-manager detection, conventions, dirty paths, deterministic fingerprint cache with invalidation, untrusted prompt section and guidance |
+| `internal/state` | Bounded persisted `Run` model: agents, events, steps, commits, changed files, usage, approval hash, setup mode, requirement traceability with evidence provenance, recovery classification, persisted end-of-run summary |
 | `internal/planner` | Planner adapter interface and Codex CLI, Claude Code, offline demo adapters; prompt builder, capability probes, and shared live planning lifecycle events |
 | `internal/executor` | OpenCode adapter (`opencode run --format json`), JSONL normalization, runtime model/agent capability discovery (mode + permissions), workspace-verified session discovery/fetch, demo executor |
 | `internal/routing` | Pure deterministic Auto/manual executor-agent routing from discovered OpenCode capabilities and brief/task intent; proposed roles, rationale, evidence, and consent fields |
+| `internal/recovery` | Deterministic failure classification (auth, dependency, model, capability, config, rate-limit, network, command, agent, persistence, unknown) with actionable next steps and safe-retry guidance |
 | `internal/queue` | Durable atomic per-workspace FIFO follow-up state machine, consent snapshots/fingerprints, claim/authorize/complete/fail/pause/reconcile, bounded retries and summaries |
 | `internal/keepawake` | Optional owned macOS `caffeinate` controller with graceful non-macOS/missing-tool degradation and cleanup |
 | `internal/proc` | Arg-array subprocess runner with process-group cancellation, line splitting, bounded output |
@@ -23,7 +25,7 @@ approval, and reports only observed evidence from OpenCode and Git.
 | `internal/storage` | Path resolution, atomic restrictive file writes, run journal load/save/list, retention pruning, transcript storage |
 | `internal/settings` | Validated global settings, project overrides, trust list, favorites, key bindings, atomic saves; authoritative `FieldSpec` metadata (choices, ranges, formats, defaults) shared by validation, TUI, and CLI |
 | `internal/redact` | Control-sequence sanitization, ANSI stripping/width helpers, secret redaction, bounded truncation |
-| `internal/tui` | Bubble Tea model, onboarding, home activity overview, planning lifecycle, brief, context, preview, approval/routing evidence, run dashboard with grouped operations, filter chooser, durable queue/consent, keep-awake, discoverable settings/option chooser, runs, summary, steer, sessions, and logs views, composer, theme, mouse/click zones, and activity rendering |
+| `internal/tui` | Bubble Tea model, onboarding, home activity overview, planning lifecycle, project profile preview/approval summary, brief, context, preview, approval/routing evidence, run dashboard with grouped operations and collapsible 100+ step plan navigation, filter chooser, durable queue/consent, keep-awake, discoverable settings/option chooser, runs, summary with requirement traceability/recovery, steer, sessions, and logs views, composer, theme, mouse/click zones, and activity rendering |
 
 ## Lifecycle
 
@@ -42,7 +44,14 @@ approval, and reports only observed evidence from OpenCode and Git.
    and returns a structured JSON reply (questions or brief). The exact planner
    payload is viewable from `/preview`; the current task is sent once in the
    Task block, and matching user transcript turns are omitted so the planner
-   does not receive duplicated instructions. While planning runs, adapters
+   does not receive duplicated instructions. Before planning, bounded
+   read-only project discovery builds a cached, fingerprinted profile of
+   scoped instructions, manifests, languages/frameworks/package managers,
+   conventions, observed commands, relevant files, and pre-existing dirty
+   paths; the profile is rendered as untrusted data in the planner prompt
+   (respecting selected context scopes), shown in preview and the approval
+   summary, and invalidated when content, renames, config, or workspace
+   change. While planning runs, adapters
    emit normalized lifecycle events (context ready, launch, CLI/session/turn,
    waiting, provider/tool events, validation, ready/error/cancelled) that the
    TUI folds into an observed lifecycle view: planner execution profile,
@@ -60,8 +69,11 @@ approval, and reports only observed evidence from OpenCode and Git.
    out-of-scope, constraints, ordered steps, acceptance criteria, tests, commit
    policy, assumptions, risks, final-report guidance) with direct edits, undo,
    revision via planner, change diff, copy/save of the exact execution prompt,
-   and cancel.
-   Generated text is always treated as data.
+   and cancel. The brief preview distinguishes explicit requirements
+   (objective, scope, constraints, steps, acceptance criteria, tests) from
+   inferred assumptions, and the planner prompt scales plan detail
+   proportionally to small/medium/complex tasks with bounded, evidence-driven
+   replanning. Generated text is always treated as data.
 4. **Routing & approval** — executor agent policy defaults to `auto`.
    Discovery reads OpenCode agent capabilities (`opencode debug agents`:
    ID/name/description/mode/permissions) locally. `routing.Resolve` is pure and
@@ -95,9 +107,15 @@ approval, and reports only observed evidence from OpenCode and Git.
    normalized into run events; stderr permission auto-rejections become events
    with recovery hints. Cancellation signals the process group. OpenCode
    `step_start`/`step_finish` events are recorded as model turns
-   (`Run.ModelTurns`, usage merged into `Run.Usage`) and never create or complete
-   planned `Run.Steps`; planned step completion requires an explicitly
-   correlated index boundary. The rendered brief instructs the executor to
+   (`Run.ModelTurns`, usage merged into `Run.Usage` through a ledger that
+   handles incremental reports, cumulative snapshots by positive delta,
+   duplicate snapshot keys, and parent aggregates that include or exclude
+   children) and never create or complete planned `Run.Steps`; planned step
+   completion requires an explicitly correlated index boundary. Tool
+   responses with HTTP 404/4xx are annotated as observable non-failure
+   outcomes so they stay visible without being counted as failures. Large
+   plans (100+ steps) are grouped into collapsible phases of ten with current
+   step jump/follow, phase skip, and `[`/`]` navigation in the Details tab. The rendered brief instructs the executor to
    report standalone `[[PROMPTHELM_STEP_START:<n>]]` /
    `[[PROMPTHELM_STEP_COMPLETE:<n>]]` markers only after each step's
    verification/completion check, which the streaming adapter parses tolerantly
@@ -132,8 +150,13 @@ approval, and reports only observed evidence from OpenCode and Git.
    `Run.Summary` is built from observed facts (Completed vs Remaining, tests,
    Git commits/uncommitted paths, usage) and persisted with a concise outcome,
    explicit next actions, and token/cost usage for completed, failed,
-   cancelled, and interrupted runs. Reported tests/usage are kept distinct from
-   verified evidence.
+   cancelled, and interrupted runs. Requirements traceability is derived
+   deterministically from the approved brief/task with per-item status
+   (`verified`, `reported`, `unverified`, `failed`, `skipped`, `pending`,
+   `blocked`) and evidence provenance; assumptions stay marked inferred and
+   unverified. Failures are classified by `internal/recovery` into an
+   actionable recovery line and safe-retry guidance. Reported tests/usage are
+   kept distinct from verified evidence.
 7. **Follow-up queue** — `/queue` stores a durable per-workspace FIFO under
    `<data>/queues/<workspace-hash>.json` with an exclusive workspace `.lock`,
    atomic restrictive writes, bounded requests/items/stale notices, and
@@ -310,3 +333,25 @@ touches the network, CLIs, or Git. The noninteractive `prompthelm demo`
 walkthrough also covers hands-free setup, approval binding, agent/session
 separation, Git policies, and persisted summary evidence without mutating a
 repository.
+
+## Measured performance
+
+Deterministic benchmarks (Apple M3 Pro, arm64) exercise bounded event append,
+summary construction, prompt rendering, persisted saves, large-plan rendering,
+and plan-event ingestion. Before/after from the same machine:
+
+| Benchmark | Before | After |
+| --- | --- | --- |
+| `BenchmarkAppendEvents` (many bounded events) | 1,004 ms/op, 58,278 allocs | 282–290 ms/op, 39,854 allocs |
+| `BenchmarkBuildSummaryLargeRun` | 16.6 µs/op | 10.4–10.6 µs/op |
+| `BenchmarkBuildPromptMedium` | 4.2 µs/op | 2.2 µs/op |
+| `BenchmarkSaveRun1200Events` | 34.1 ms/op, 120,844 allocs | 10.6 ms/op, ~1,620 allocs |
+| `BenchmarkViewRunningLargePlanDetails` | 5.86 ms/op, 11,809 allocs | 0.59–0.61 ms/op, 2,689 allocs |
+| `BenchmarkViewRunningLargePlanActivity` | 4.51 ms/op, 9,069 allocs | 0.51–0.53 ms/op, 2,270 allocs |
+| `BenchmarkRunPlanLarge` | 1.08 ms/op | 0.058–0.060 ms/op |
+
+The gains come from in-place bounded event-history trimming, fast necessary
+condition checks in redaction/sanitization, and incremental plan-event
+handling. Benchmarks live beside the code (`internal/*/perf_test.go`) so
+regressions remain reproducible with `go test ./internal/state -run '^$'
+-bench . -benchmem` (and the matching packages).

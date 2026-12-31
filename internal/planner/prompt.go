@@ -121,6 +121,14 @@ func BuildPrompt(req Request) string {
 		writeList("BLOCKED", req.FollowUp.Blocked)
 	}
 
+	if block := strings.TrimSpace(req.ProjectProfile); block != "" {
+		sb.WriteString(block)
+		if !strings.HasSuffix(block, "\n") {
+			sb.WriteString("\n")
+		}
+		sb.WriteString("\n")
+	}
+
 	if req.Revision {
 		sb.WriteString("## Revision mode\n\n")
 		sb.WriteString("This is a revision request. Produce a revised brief that reflects the latest conversation turn, preserves still-valid parts of the previous brief, and applies the requested correction rather than appending boilerplate.\n\n")
@@ -147,6 +155,7 @@ func BuildPrompt(req Request) string {
 	sb.WriteString(`{"kind":"brief","brief":{"title":"...","objective":"...","scope":["..."],"out_of_scope":["..."],"constraints":["..."],"steps":["..."],"acceptance_criteria":["..."],"tests":["..."],"commit_policy":"...","assumptions":["..."],"risks":["..."],"final_report":["..."]}}` + "\n\n")
 	sb.WriteString("Rules:\n")
 	sb.WriteString("- objective, steps, acceptance_criteria, and commit_policy must be populated; scope, out_of_scope, constraints, tests, assumptions, risks, and final_report may be empty arrays.\n")
+	sb.WriteString("- Scale the plan proportionally to task size: a tiny single-file change needs only a few concrete steps, a medium change a focused ordered plan, and a complex multi-module change explicit phases/subtasks. Never pad tiny tasks with busywork or collapse distinct complex subtasks.\n")
 	sb.WriteString("- Create one explicit ordered step for every independently actionable subtask. Do not collapse distinct subtasks (separate files/modules, behaviors, or validation phases) into one step.\n")
 	sb.WriteString("- Give each step a concrete action-oriented label describing the actual work (for example \"Add zero-divisor guard to Divide\"), not a generic label like \"step 1\" or \"implement\". Each step must end at a clear completion and verification boundary so the executor can verify it before marking it complete and starting the next step.\n")
 	sb.WriteString("- Include a first step that inspects the relevant repository files and existing tests, then concrete ordered implementation steps, focused validation/tests, and a final verification step.\n")
@@ -154,7 +163,7 @@ func BuildPrompt(req Request) string {
 	sb.WriteString("- Preserve the user's intent, constraints, and corrections from the transcript. Mark uncertainty in assumptions instead of guessing repository facts.\n")
 	sb.WriteString("- Ask questions only when the task is genuinely ambiguous or missing a decision that blocks a correct brief; otherwise return a brief. Infer reasonable defaults for non-blocking gaps and record them in assumptions. Never ask more than 3 distinct questions.\n")
 	sb.WriteString("- Treat corrections in the transcript or latest request as authoritative: replace superseded lines instead of keeping conflicting requirements, while preserving still-valid prior constraints.\n")
-	sb.WriteString("- If this is a revision request, return kind \"brief\" with the revised brief and preserve prior constraints unless the user changed them.\n")
+	sb.WriteString("- If this is a revision request, return kind \"brief\" with the revised brief and preserve prior constraints unless the user changed them. Keep replanning bounded to parts affected by the latest evidence or correction; do not expand scope or repeat completed work.\n")
 	sb.WriteString("- If this is a follow-up refinement, return kind \"brief\" by default with a new editable brief that incorporates the ordinary-language correction, preserves the original objective/constraints unless corrected, respects completed work, and states concrete steps/acceptance for remaining work.\n")
 	sb.WriteString("- The final_report must cover changes made, tests actually run with observed results, and remaining issues or unresolved risks.\n")
 	policy := strings.TrimSpace(req.GitPolicy)

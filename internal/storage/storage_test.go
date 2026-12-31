@@ -423,22 +423,32 @@ func TestSaveRunSanitizesSteeringFieldsAndSummary(t *testing.T) {
 	r.Continuation = "fresh\x1b"
 	r.ContinuationReason = "model changed API_TOKEN=reasonsecret123"
 	r.Summary = &state.RunSummary{
-		Status:      "failed\x1b",
-		Headline:    "headline API_TOKEN=headlinesecret123\x1b",
-		Outcome:     "failed API_TOKEN=outcomesecret123\x1b",
-		Usage:       "tokens 5 API_TOKEN=usagesecret123",
-		Elapsed:     "12s API_TOKEN=elapsedsecret123\x1b",
-		Completed:   []string{"done API_TOKEN=completedsecret123\x1b"},
-		Remaining:   []string{"todo API_TOKEN=remainingsecret123"},
-		Failed:      []string{"failed API_TOKEN=failedsecret123\x1b"},
-		Blocked:     []string{"blocked API_TOKEN=blockedsecret123"},
-		Evidence:    []string{"evidence API_TOKEN=evidencesecret123"},
-		Commits:     []string{"commit API_TOKEN=commitsecret123"},
-		Uncommitted: []string{"path API_TOKEN=uncommittedsecret123"},
-		TestResults: []string{"go test API_TOKEN=testsecret123\x1b"},
-		GitPaths:    []string{"a.go API_TOKEN=gitpathsecret123"},
-		NextActions: []string{"next API_TOKEN=nextsecret123\x1b"},
+		Status:              "failed\x1b",
+		Headline:            "headline API_TOKEN=headlinesecret123\x1b",
+		Outcome:             "failed API_TOKEN=outcomesecret123\x1b",
+		Usage:               "tokens 5 API_TOKEN=usagesecret123",
+		Elapsed:             "12s API_TOKEN=elapsedsecret123\x1b",
+		Completed:           []string{"done API_TOKEN=completedsecret123\x1b"},
+		Remaining:           []string{"todo API_TOKEN=remainingsecret123"},
+		Failed:              []string{"failed API_TOKEN=failedsecret123\x1b"},
+		Blocked:             []string{"blocked API_TOKEN=blockedsecret123"},
+		Evidence:            []string{"evidence API_TOKEN=evidencesecret123"},
+		Commits:             []string{"commit API_TOKEN=commitsecret123"},
+		Uncommitted:         []string{"path API_TOKEN=uncommittedsecret123"},
+		TestResults:         []string{"go test API_TOKEN=testsecret123\x1b"},
+		GitPaths:            []string{"a.go API_TOKEN=gitpathsecret123"},
+		NextActions:         []string{"next API_TOKEN=nextsecret123\x1b"},
+		RequirementCoverage: "1 tracked API_TOKEN=coverage123",
+		Requirements:        []string{"[verified] requirement API_TOKEN=reqline123\x1b"},
+		Recovery:            "command API_TOKEN=recovery123\x1b",
+		RecoverySteps:       []string{"step API_TOKEN=recoverystep123"},
+		SafeRetry:           "retry API_TOKEN=saferetry123",
 	}
+	r.Requirements = []state.Requirement{{
+		ID: "R1\x1b", Text: "requirement API_TOKEN=reqtext123", Kind: "objective", Source: "explicit_brief",
+		Status: "verified", Reason: "reason API_TOKEN=reqreason123\x1b",
+		Evidence: []state.RequirementEvidence{{Kind: "git", Source: "abc API_TOKEN=reqsource123", Detail: "detail API_TOKEN=reqdetail123\x1b", Status: "committed"}},
+	}}
 	if err := store.SaveRun(r, 100, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -450,7 +460,7 @@ func TestSaveRunSanitizesSteeringFieldsAndSummary(t *testing.T) {
 	if strings.ContainsRune(text, 0x1b) {
 		t.Fatalf("control escape persisted:\n%s", text)
 	}
-	for _, secret := range []string{"followsecret123", "reasonsecret123", "headlinesecret123", "outcomesecret123", "usagesecret123", "elapsedsecret123", "completedsecret123", "remainingsecret123", "failedsecret123", "blockedsecret123", "evidencesecret123", "commitsecret123", "uncommittedsecret123", "testsecret123", "gitpathsecret123", "nextsecret123"} {
+	for _, secret := range []string{"followsecret123", "reasonsecret123", "headlinesecret123", "outcomesecret123", "usagesecret123", "elapsedsecret123", "completedsecret123", "remainingsecret123", "failedsecret123", "blockedsecret123", "evidencesecret123", "commitsecret123", "uncommittedsecret123", "testsecret123", "gitpathsecret123", "nextsecret123", "coverage123", "reqline123", "recovery123", "recoverystep123", "saferetry123", "reqtext123", "reqreason123", "reqsource123", "reqdetail123"} {
 		if strings.Contains(text, secret) {
 			t.Fatalf("secret %q leaked:\n%s", secret, text)
 		}
@@ -472,12 +482,18 @@ func TestSaveRunSanitizesSteeringFieldsAndSummary(t *testing.T) {
 	if strings.ContainsRune(s.Headline+s.Outcome+s.Usage+s.Elapsed, 0x1b) || s.Outcome == "" || s.Elapsed == "" || len(s.NextActions) != 1 {
 		t.Fatalf("summary fields not cleaned: %+v", s)
 	}
-	for _, list := range [][]string{s.Completed, s.Remaining, s.Failed, s.Blocked, s.Evidence, s.Commits, s.Uncommitted, s.TestResults, s.GitPaths, s.NextActions} {
+	for _, list := range [][]string{s.Completed, s.Remaining, s.Failed, s.Blocked, s.Evidence, s.Commits, s.Uncommitted, s.TestResults, s.GitPaths, s.NextActions, s.Requirements, s.RecoverySteps} {
 		for _, v := range list {
 			if !strings.Contains(v, "[REDACTED]") || strings.ContainsRune(v, 0x1b) {
 				t.Fatalf("summary list entry not cleaned: %q", v)
 			}
 		}
+	}
+	if s.Recovery == "" || !strings.Contains(s.Recovery, "[REDACTED]") || s.SafeRetry == "" || !strings.Contains(s.SafeRetry, "[REDACTED]") || s.RequirementCoverage == "" || !strings.Contains(s.RequirementCoverage, "[REDACTED]") {
+		t.Fatalf("recovery/requirement summary fields not cleaned: %+v", s)
+	}
+	if len(loaded.Requirements) != 1 || loaded.Requirements[0].Text == "" || !strings.Contains(loaded.Requirements[0].Text, "[REDACTED]") || strings.ContainsRune(loaded.Requirements[0].ID+loaded.Requirements[0].Reason, 0x1b) {
+		t.Fatalf("run requirements not cleaned: %+v", loaded.Requirements)
 	}
 }
 

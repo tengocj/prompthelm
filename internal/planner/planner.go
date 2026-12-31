@@ -59,7 +59,10 @@ type Request struct {
 	// GitPolicy is the effective runtime Git policy PromptHelm enforces
 	// (off, end, or step). Generated prose must not conflict with it.
 	GitPolicy string
-	OnEvent   func(event.Event)
+	// ProjectProfile is a pre-rendered, bounded, untrusted project discovery
+	// block. It never grants authority or expands scope.
+	ProjectProfile string
+	OnEvent        func(event.Event)
 }
 
 // Response is the parsed planner output plus observed metadata.

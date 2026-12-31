@@ -255,6 +255,78 @@ func (m *Model) updateRunning(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "x":
 			m.setRunTab("activity")
 			return m, m.jumpToFailure()
+		case "c":
+			if tab == "details" && m.run != nil {
+				plan := m.runPlan(m.run)
+				if usePlanGroups(len(plan)) {
+					if m.planCollapsed == nil {
+						m.planCollapsed = map[int]bool{}
+					}
+					group := m.planGroupOf(m.clampPlanIdx(plan))
+					m.planCollapsed[group] = !m.planCollapsed[group]
+					if m.planCollapsed[group] {
+						return m, m.setStatus(fmt.Sprintf("Plan phase %d collapsed", group+1))
+					}
+					return m, m.setStatus(fmt.Sprintf("Plan phase %d expanded", group+1))
+				}
+			}
+		case "C":
+			if tab == "details" && m.run != nil {
+				plan := m.runPlan(m.run)
+				if usePlanGroups(len(plan)) {
+					if m.planCollapsed == nil {
+						m.planCollapsed = map[int]bool{}
+					}
+					groups := (len(plan) + planGroupSize - 1) / planGroupSize
+					collapseAll := false
+					for g := 0; g < groups; g++ {
+						if !m.planCollapsed[g] {
+							collapseAll = true
+							break
+						}
+					}
+					for g := 0; g < groups; g++ {
+						m.planCollapsed[g] = collapseAll
+					}
+					if collapseAll {
+						return m, m.setStatus("All plan phases collapsed")
+					}
+					return m, m.setStatus("All plan phases expanded")
+				}
+			}
+		case "n":
+			if tab == "details" && m.run != nil {
+				plan := m.runPlan(m.run)
+				if len(plan) > 0 {
+					idx := m.currentPlanIndex(plan)
+					m.positionPlanSelection(plan, idx)
+					return m, m.setStatus(fmt.Sprintf("Jumped to current plan step %d/%d", idx+1, len(plan)))
+				}
+			}
+		case "f":
+			if tab == "details" && m.run != nil {
+				m.planFollow = !m.planFollow
+				if m.planFollow {
+					plan := m.runPlan(m.run)
+					if len(plan) > 0 {
+						m.positionPlanSelection(plan, m.currentPlanIndex(plan))
+					}
+				}
+				return m, m.setStatus("Plan follow " + map[bool]string{true: "on", false: "off"}[m.planFollow])
+			}
+		case "{", "}":
+			if tab == "details" && m.run != nil {
+				plan := m.runPlan(m.run)
+				delta := 1
+				if key == "{" {
+					delta = -1
+				}
+				if idx, ok := m.navigatePlanGroup(plan, delta); ok {
+					m.positionPlanSelection(plan, idx)
+					return m, m.setStatus(fmt.Sprintf("Plan phase %d selected", m.planGroupOf(idx)+1))
+				}
+				return m, m.setStatus("No plan phase in that direction")
+			}
 		}
 	}
 	switch key {
@@ -272,10 +344,16 @@ func (m *Model) updateRunning(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.planIdx >= len(plan) || m.planIdx < 0 {
 			m.planIdx = 0
 		}
+		next := m.planIdx
 		if key == "]" {
-			m.planIdx = (m.planIdx + 1) % len(plan)
+			next = (next + 1) % len(plan)
 		} else {
-			m.planIdx = (m.planIdx - 1 + len(plan)) % len(plan)
+			next = (next - 1 + len(plan)) % len(plan)
+		}
+		if m.effectiveRunTab() == "details" {
+			m.positionPlanSelection(plan, next)
+		} else {
+			m.planIdx = next
 		}
 		return m, m.setStatus(fmt.Sprintf("Plan step %d/%d selected", m.planIdx+1, len(plan)))
 	case "tab", "shift+tab", "a":
@@ -517,7 +595,12 @@ func eventStyleKey(e event.Event) (glyph, label, kind string) {
 		return "✓", "DONE", "success"
 	case event.ToolCompleted:
 		return "✓", "TOOL", "success"
-	case event.ToolFailed, event.Error, event.RunFailed:
+	case event.ToolFailed:
+		if event.IsObservableNonFailure(e) {
+			return "•", "OBSERVED", "warning"
+		}
+		return "✕", "FAILED", "danger"
+	case event.Error, event.RunFailed:
 		return "✕", "ERROR", "danger"
 	case event.RunCancelled:
 		return "◆", "CANCELLED", "warning"
@@ -1576,7 +1659,7 @@ func (m *Model) viewRunning() string {
 			}
 			m.planZones = append(m.planZones, clickZone{Y0: y, Y1: y, X0: 0, X1: max(4, w-1), Kind: "plan", Index: itemIdx, ID: "plan"})
 		}
-		tabHints := "1-5 tabs · click tabs above · ↑↓ scroll · pgup/pgdn · [ ] select plan · esc back"
+		tabHints := "1-5 tabs · ↑↓ scroll · [ ] step · n current · f follow · c/C collapse · { } phase · esc back"
 		return m.frame(body, tabHints)
 	}
 	if w >= 100 {
@@ -1956,7 +2039,9 @@ func (m *Model) viewRunSearch() string {
 
 func isFailureEvent(e event.Event) bool {
 	switch e.Type {
-	case event.ToolFailed, event.Error, event.RunFailed:
+	case event.ToolFailed:
+		return !event.IsObservableNonFailure(e)
+	case event.Error, event.RunFailed:
 		return true
 	case event.TestResult:
 		return strings.Contains(strings.ToLower(e.Status), "fail")

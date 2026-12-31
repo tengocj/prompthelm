@@ -22,18 +22,87 @@ func Secrets(s string) string {
 	if s == "" {
 		return s
 	}
-	s = rePrivateKey.ReplaceAllString(s, "[REDACTED PRIVATE KEY]")
-	s = reURLPass.ReplaceAllString(s, "${1}[REDACTED]${3}")
-	s = reBearer.ReplaceAllString(s, "${1} [REDACTED]")
-	s = reKnown.ReplaceAllString(s, "[REDACTED]")
-	s = reAssign.ReplaceAllStringFunc(s, func(m string) string {
-		sub := reAssign.FindStringSubmatch(m)
-		if len(sub) < 6 {
-			return m
-		}
-		return sub[1] + sub[2] + sub[3] + "[REDACTED]" + sub[5]
-	})
+	// Cheap necessary-condition guards avoid running five regex scans on the
+	// common case of ordinary log text that contains no credential shape.
+	if strings.Contains(s, "-----BEGIN ") {
+		s = rePrivateKey.ReplaceAllString(s, "[REDACTED PRIVATE KEY]")
+	}
+	if strings.Contains(s, "://") {
+		s = reURLPass.ReplaceAllString(s, "${1}[REDACTED]${3}")
+	}
+	if containsFoldASCII(s, "bearer") {
+		s = reBearer.ReplaceAllString(s, "${1} [REDACTED]")
+	}
+	if hasKnownTokenPrefix(s) {
+		s = reKnown.ReplaceAllString(s, "[REDACTED]")
+	}
+	if hasAssignKey(s) {
+		s = reAssign.ReplaceAllStringFunc(s, func(m string) string {
+			sub := reAssign.FindStringSubmatch(m)
+			if len(sub) < 6 {
+				return m
+			}
+			return sub[1] + sub[2] + sub[3] + "[REDACTED]" + sub[5]
+		})
+	}
 	return s
+}
+
+var assignKeyMarkers = []string{
+	"secret", "token", "password", "passwd", "api_key", "apikey",
+	"access_key", "private_key", "auth",
+}
+
+func hasAssignKey(s string) bool {
+	for _, marker := range assignKeyMarkers {
+		if containsFoldASCII(s, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasKnownTokenPrefix(s string) bool {
+	for _, prefix := range []string{"sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "xox", "aiza", "akia"} {
+		if containsFoldASCII(s, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// containsFoldASCII reports whether s contains sub under ASCII case folding.
+func containsFoldASCII(s, sub string) bool {
+	n := len(sub)
+	if n == 0 {
+		return true
+	}
+	if len(s) < n {
+		return false
+	}
+	lower := func(b byte) byte {
+		if b >= 'A' && b <= 'Z' {
+			return b + ('a' - 'A')
+		}
+		return b
+	}
+	first := lower(sub[0])
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if lower(s[i]) != first {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			if lower(s[i+j]) != lower(sub[j]) {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }
 
 // Clean applies secret redaction and control-character escaping while
@@ -53,10 +122,33 @@ func SanitizeLine(s string) string {
 	return strings.TrimSpace(s)
 }
 
+// needsSanitize is a fast necessary-condition check: it returns false only when
+// Sanitize would return the input byte-for-byte unchanged.
+func needsSanitize(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		switch {
+		case b == '\n':
+		case b < 0x20 || b == 0x7f:
+			return true
+		case b == 0xC2 && i+1 < len(s) && s[i+1] >= 0x80 && s[i+1] <= 0x9f:
+			return true
+		case b >= 0x80:
+			if !utf8.ValidString(s) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Sanitize strips ANSI CSI/OSC/other escape sequences and escapes remaining
 // control characters so untrusted provider text cannot move the terminal
 // cursor, clear the screen, or change colors.
 func Sanitize(s string) string {
+	if !needsSanitize(s) {
+		return s
+	}
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")
 	s = StripANSI(s)

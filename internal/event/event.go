@@ -131,6 +131,17 @@ type Usage struct {
 	TotalTokens      *int64   `json:"total_tokens,omitempty"`
 	CostUSD          *float64 `json:"cost_usd,omitempty"`
 	Source           string   `json:"source,omitempty"`
+	// Reporting declares how a provider reports usage: "incremental" (default
+	// when empty) means each event adds new usage; "cumulative" means each
+	// snapshot is a running total and only the positive delta is counted.
+	Reporting string `json:"reporting,omitempty"`
+	// IncludesChildren marks a parent aggregate snapshot that already includes
+	// subagent usage, so child reports are not double counted.
+	IncludesChildren bool `json:"includes_children,omitempty"`
+	// Key identifies a provider usage snapshot for duplicate suppression.
+	Key string `json:"key,omitempty"`
+	// Scope overrides the accounting scope (defaults to the event agent ID).
+	Scope string `json:"scope,omitempty"`
 }
 
 // Int64 returns a pointer to v, for marking supplied usage fields.

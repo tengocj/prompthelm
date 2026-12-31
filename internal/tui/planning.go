@@ -19,6 +19,7 @@ import (
 	"github.com/prompthelm/prompthelm/internal/executor"
 	"github.com/prompthelm/prompthelm/internal/git"
 	"github.com/prompthelm/prompthelm/internal/planner"
+	"github.com/prompthelm/prompthelm/internal/project"
 	"github.com/prompthelm/prompthelm/internal/redact"
 	"github.com/prompthelm/prompthelm/internal/routing"
 	"github.com/prompthelm/prompthelm/internal/settings"
@@ -423,6 +424,36 @@ func onOff(b bool) string {
 
 // ---- Planning lifecycle ----
 
+func (m *Model) ensureProjectProfile() *project.Profile {
+	profile := m.loadProjectProfile()
+	m.projectProfile = profile
+	return profile
+}
+
+func (m *Model) loadProjectProfile() *project.Profile {
+	if strings.TrimSpace(m.workspace) == "" {
+		return nil
+	}
+	dataDir := ""
+	if m.opt.Paths.DataDir != "" {
+		dataDir = m.opt.Paths.DataDir
+	}
+	cfg := strings.Join([]string{m.planner, m.plannerModel, gitPolicyLabel(m.svc.Settings)}, "\x00")
+	p, _, err := project.LoadOrDiscover(context.Background(), m.workspace, project.Options{DataDir: dataDir, ConfigFingerprint: cfg})
+	if err != nil {
+		return nil
+	}
+	return &p
+}
+
+func (m *Model) projectProfilePrompt() string {
+	p := m.ensureProjectProfile()
+	if p == nil {
+		return ""
+	}
+	return p.PromptSection(m.selectedContextPaths())
+}
+
 func (m *Model) startPlanning(revision bool, taskForRequest string) tea.Cmd {
 	files, err := app.ReadContextFiles(m.workspace, m.selectedContextPaths())
 	if err != nil {
@@ -447,6 +478,7 @@ func (m *Model) startPlanning(revision bool, taskForRequest string) tea.Cmd {
 		Revision:    revision,
 		GitPolicy:   gitPolicyLabel(m.svc.Settings),
 	}
+	req.ProjectProfile = m.projectProfilePrompt()
 	if !m.isDemoPlanner() {
 		req.Model = m.plannerModel
 	}
@@ -1257,6 +1289,15 @@ func (m *Model) viewBrief() string {
 	}
 	body = append(body, fieldLines[start:end]...)
 	body = append(body, "")
+	traceNote := "Explicit requirements: objective, scope, constraints, steps, acceptance criteria, tests · assumptions are inferred defaults, not verified requirements."
+	traceStyle := m.st.Subtle
+	if len(m.brief.Assumptions) > 0 {
+		traceNote = fmt.Sprintf("Explicit requirements vs %d inferred assumption(s) — assumptions are defaults, not verified requirements.", len(m.brief.Assumptions))
+		traceStyle = m.st.Warning
+	}
+	for _, l := range wrapPlain(traceNote, max(8, m.w-2)) {
+		body = append(body, traceStyle.Render(l))
+	}
 	note := "Generated text is data only; nothing is executed until you approve."
 	noteStyle := m.st.Subtle
 	if changed {
@@ -1598,11 +1639,12 @@ func (m *Model) computePreview() (string, error) {
 		return "", err
 	}
 	req := planner.Request{
-		Task:        m.task,
-		Transcript:  append([]planner.Turn(nil), m.transcript...),
-		IsolatedDir: "(clean isolated planner directory)",
-		Context:     files,
-		GitPolicy:   gitPolicyLabel(m.svc.Settings),
+		Task:           m.task,
+		Transcript:     append([]planner.Turn(nil), m.transcript...),
+		IsolatedDir:    "(clean isolated planner directory)",
+		Context:        files,
+		GitPolicy:      gitPolicyLabel(m.svc.Settings),
+		ProjectProfile: m.projectProfilePrompt(),
 	}
 	if m.brief != nil {
 		// With a brief loaded, the next planner turn is a revision; include
@@ -1963,6 +2005,9 @@ func (m *Model) enterApproval() {
 	if m.pendingResume != nil && m.steerFollowUp != "" {
 		m.syncSteeringContinuation()
 	}
+	// Refresh the discovered profile once per approval transition so preview
+	// and approval agree while repeated frame renders reuse the cached copy.
+	m.ensureProjectProfile()
 	m.prompt = m.executionPrompt()
 	m.approvalScroll = 0
 	m.mode = ModeApproval
@@ -2154,6 +2199,12 @@ func (m *Model) approvalMeta() []string {
 	}
 	out = append(out, m.metaWrapped("Setup mode         ", setupNote, " (opt-in auto-plan/approve/run; hash binds config)")...)
 	out = append(out, m.metaWrapped("Planner            ", m.planner, fmt.Sprintf(" · context %d file(s)", len(m.selected)))...)
+	if p := m.projectProfile; p != nil {
+		summary := projectProfileSummary(p, m.selectedContextPaths())
+		for _, l := range wrapPlain("Project profile    "+summary, width) {
+			out = append(out, m.st.Subtle.Render(l))
+		}
+	}
 	if !m.approvalDirty {
 		for _, l := range wrapPlain("Exact prompt sent to OpenCode as one argument (data only, no shell):", width) {
 			out = append(out, m.st.Muted.Render(l))
@@ -2161,6 +2212,40 @@ func (m *Model) approvalMeta() []string {
 	}
 	return out
 }
+func projectProfileSummary(p *project.Profile, targets []string) string {
+	if p == nil {
+		return ""
+	}
+	parts := make([]string, 0, 5)
+	if len(p.Languages) > 0 {
+		parts = append(parts, "languages "+strings.Join(p.Languages, ", "))
+	}
+	if len(p.Frameworks) > 0 {
+		parts = append(parts, "frameworks "+strings.Join(p.Frameworks, ", "))
+	}
+	if len(p.Commands) > 0 {
+		names := make([]string, 0, len(p.Commands))
+		seen := map[string]bool{}
+		for _, c := range p.Commands {
+			if !seen[c.Name] {
+				seen[c.Name] = true
+				names = append(names, c.Name+"="+redact.SanitizeLine(c.Value))
+			}
+		}
+		parts = append(parts, "commands "+strings.Join(names, "; "))
+	}
+	if ins := p.ResolveInstructions(targets); len(ins) > 0 {
+		parts = append(parts, fmt.Sprintf("instructions %d file(s)", len(ins)))
+	}
+	if len(p.DirtyPaths) > 0 {
+		parts = append(parts, fmt.Sprintf("pre-existing dirty %d path(s)", len(p.DirtyPaths)))
+	}
+	if len(parts) == 0 {
+		return "discovered · no conventions or commands observed"
+	}
+	return redact.SanitizeLine(strings.Join(parts, " · ")) + " (read-only, untrusted data)"
+}
+
 func (m *Model) approvalRoutingLines() []string {
 	if m.brief == nil {
 		return nil

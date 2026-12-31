@@ -23,6 +23,26 @@ legible at 80x24 and uses split panes on wider terminals. It has no server and
 sends no telemetry. Existing CLI logins are reused as-is. Transcripts are
 opt-in.
 
+## Planning and evidence model
+
+- **Project discovery** runs read-only and bounded when planning: it reads
+  scoped `AGENTS.md`/`CLAUDE.md`/`INSTRUCTIONS.md`/`CONTRIBUTING.md`, manifests,
+  README/docs, detects languages, frameworks, package managers, conventions,
+  observed commands, and pre-existing dirty paths, and caches a deterministic
+  fingerprint that invalidates on content/rename/config/workspace changes.
+  Discovered repository text is always shown and sent as untrusted data.
+- **Editable briefs** distinguish explicit requirements from inferred
+  assumptions; the planner scales detail proportionally to small, medium, and
+  complex tasks and revises only the parts affected by corrections/evidence.
+- **Command outcomes** treat HTTP 404/4xx tool responses as observable
+  outcomes (visible, not automatically failures). Usage is deduplicated and
+  normalized across incremental, cumulative, duplicate, and parent/subagent
+  report shapes without inflating totals; unknown cost stays unknown.
+- **Traceability and recovery** correlate brief/task requirements with observed
+  step, test, and Git evidence (`verified`, `reported`, `unverified`, `failed`,
+  `skipped`, `pending`, `blocked`), and classify failures into actionable
+  categories with safe-retry guidance. Completion summaries never overclaim.
+
 ## See it in action
 
 These short animations are recorded from the real TUI using the built-in
@@ -157,14 +177,19 @@ You can also launch it with `prompthelm --demo`. In the interactive demo:
      use arrows or `1`-`5` to move the highlight, then `enter`, or click a row.
      `esc` cancels; choose `All events` to reset.
    - `1`-`5` switch monitor tabs (Activity/Logs, Details, Tests, Changes,
-     Commits); `[` / `]` select a plan step.
+     Commits); `[` / `]` select a plan step. On large plans (100+ steps) the
+     Details tab groups steps into collapsible phases: `c` collapses/expands
+     the current phase, `C` all phases, `{` / `}` jump phases, `n` jumps to
+     the current step, and `f` follows live progress.
    - `/` searches observed events; `x` jumps to the failed agent/event.
    - `←` / `→` (or `h` / `l`) fold and expand an agent subtree; clicking a row
      selects it and double-clicking drills in. The mouse wheel scrolls lists and
      run panes.
    - `s` (or `/summary`) opens the persisted summary and action menu, which
-     separates **Completed (observed)** from **Remaining / unresolved** and shows
-     Git/usage evidence honestly (`↑↓` / `pgup` / `pgdown` scroll long summaries
+     separates **Completed (observed)** from **Remaining / unresolved**, lists
+     per-requirement traceability with evidence provenance and explicit
+     unverified assumptions, and shows Git/usage evidence and classified
+     recovery guidance honestly (`↑↓` / `pgup` / `pgdown` scroll long summaries
      without losing your place; `end` pins the end across terminal resizes).
    - `u` starts a follow-up: type a correction or remaining work, the offline
      planner refines it into an editable brief, press `a` and `enter` to

@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -143,6 +144,21 @@ func summaryText(run *state.Run) string {
 	for _, l := range s.Evidence {
 		fmt.Fprintf(&b, "evidence: %s\n", clean(l))
 	}
+	if s.RequirementCoverage != "" {
+		fmt.Fprintf(&b, "requirements coverage: %s\n", clean(s.RequirementCoverage))
+	}
+	for _, l := range s.Requirements {
+		fmt.Fprintf(&b, "requirement: %s\n", clean(l))
+	}
+	if s.Recovery != "" {
+		fmt.Fprintf(&b, "recovery: %s\n", clean(s.Recovery))
+	}
+	for _, l := range s.RecoverySteps {
+		fmt.Fprintf(&b, "recovery step: %s\n", clean(l))
+	}
+	if s.SafeRetry != "" {
+		fmt.Fprintf(&b, "safe retry: %s\n", clean(s.SafeRetry))
+	}
 	if run.Usage.Known() {
 		fmt.Fprintf(&b, "usage: %s · source %s\n", clean(strings.Join(usageBreakdown(run.Usage), " · ")), clean(orDash(run.Usage.Source)))
 	} else {
@@ -250,6 +266,7 @@ func (m *Model) viewSummary() string {
 		}
 	}
 	addList("Tests (reported)", tests, func(s string) string { return clipANSI(m.st.Text.Render(s), width) })
+	preRequirements := len(body)
 	if len(s.NextActions) > 0 {
 		addList("Next actions", s.NextActions, func(s string) string { return clipANSI(m.st.Accent.Render(s), width) })
 	}
@@ -300,17 +317,111 @@ func (m *Model) viewSummary() string {
 	if len(s.Evidence) > 0 {
 		addList("Evidence notes", s.Evidence, func(s string) string { return clipANSI(m.st.Subtle.Render(s), width) })
 	}
+	if s.Recovery != "" {
+		for _, l := range wrapPlain("Recovery: "+redact.Clean(s.Recovery), width) {
+			body = append(body, m.st.Warning.Render(clipANSI(l, width)))
+		}
+	}
 	if s.Outcome != "" {
 		for _, l := range wrapPlain("Outcome: "+redact.Clean(s.Outcome), width) {
 			body = append(body, m.st.Text.Render(clipANSI(l, width)))
 		}
 	}
-	body = append(body, "")
 	body = append(body, clipANSI(m.st.Heading.Render("Actions"), width))
-	for _, l := range wrapPlain("  enter/v view run · u follow up · d git diff · r saved runs · n/home new task · c copy summary · esc back", width) {
+	for _, l := range wrapPlain("  enter/v view run · u follow up · d diff · r runs · n new task · c copy summary · esc back", width) {
 		body = append(body, l)
 	}
 	mh := m.bodyHeight()
+	if len(s.Requirements) > 0 {
+		// Render traceability between the observed evidence lists and the
+		// remaining summary. When the window is too short for every item,
+		// prioritize unresolved/failed items and point at the full copied
+		// summary rather than pushing Git evidence and Actions off screen.
+		pre := append([]string{}, body[:preRequirements]...)
+		post := append([]string{}, body[preRequirements:]...)
+		heading := "Requirements traceability"
+		if s.RequirementCoverage != "" {
+			heading += " · " + s.RequirementCoverage
+		}
+		var headLines []string
+		for _, l := range wrapPlain(redact.SanitizeLine(heading), width) {
+			headLines = append(headLines, clipANSI(m.st.Heading.Render(l), width))
+		}
+		type reqLine struct {
+			lines []string
+			rank  int
+			idx   int
+		}
+		priority := func(it string) int {
+			switch {
+			case strings.HasPrefix(it, "[failed]"):
+				return 0
+			case strings.HasPrefix(it, "[blocked]"):
+				return 1
+			case strings.HasPrefix(it, "[unverified]"):
+				return 2
+			case strings.HasPrefix(it, "[pending]"):
+				return 3
+			case strings.HasPrefix(it, "[skipped]"):
+				return 4
+			case strings.HasPrefix(it, "[reported]"):
+				return 5
+			default:
+				return 6
+			}
+		}
+		items := make([]reqLine, 0, len(s.Requirements))
+		for i, it := range s.Requirements {
+			style := m.st.Text.Render
+			switch {
+			case strings.HasPrefix(it, "[verified]"):
+				style = m.st.Success.Render
+			case strings.HasPrefix(it, "[failed]"):
+				style = m.st.Danger.Render
+			case strings.HasPrefix(it, "[unverified]"), strings.HasPrefix(it, "[pending]"), strings.HasPrefix(it, "[blocked]"):
+				style = m.st.Warning.Render
+			}
+			var ls []string
+			for _, l := range wrapPlain("  • "+redact.SanitizeLine(it), max(8, width)) {
+				ls = append(ls, style(clipANSI(l, width)))
+			}
+			items = append(items, reqLine{lines: ls, rank: priority(it), idx: i})
+		}
+		sort.SliceStable(items, func(i, j int) bool {
+			if items[i].rank != items[j].rank {
+				return items[i].rank < items[j].rank
+			}
+			return items[i].idx < items[j].idx
+		})
+		var full []string
+		full = append(full, headLines...)
+		for _, it := range items {
+			full = append(full, it.lines...)
+		}
+		if len(pre)+len(full)+len(post) <= mh {
+			body = append(pre, full...)
+			body = append(body, post...)
+		} else {
+			budget := mh - len(pre) - len(post) - len(headLines) - 1 // reserve overflow line
+			compact := append([]string{}, headLines...)
+			shown := 0
+			for _, it := range items {
+				if len(it.lines) > budget {
+					break
+				}
+				compact = append(compact, it.lines...)
+				budget -= len(it.lines)
+				shown++
+			}
+			hidden := len(items) - shown
+			overflow := fmt.Sprintf("  +%d more requirement(s) — c copies complete traceability", hidden)
+			for _, l := range wrapPlain(overflow, max(8, width)) {
+				compact = append(compact, m.st.Subtle.Render(clipANSI(l, width)))
+			}
+			body = append(pre, compact...)
+			body = append(body, post...)
+		}
+	}
 	if m.summaryScroll < 0 {
 		m.summaryScroll = 0
 	}

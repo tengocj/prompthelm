@@ -113,6 +113,10 @@ func DemoRun(ctx context.Context, req RunRequest) RunResult {
 		return cancelled()
 	}
 	emit(event.Event{Type: event.ToolCompleted, AgentID: rootID, Name: "read", Status: "completed", Text: "read · calc.go → package calc (demo)", Data: map[string]any{"tool": "read", "input": "calc.go", "output": "package calc\n\nfunc Add(a, b int) int { return a + b }\n"}})
+	// HTTP 404 is an observable fetch outcome, not an automatic failure.
+	fetch404 := event.Event{Type: event.ToolCompleted, AgentID: rootID, Name: "fetch", Status: "completed", Text: "fetch · https://example.invalid/optional-spec → HTTP 404 (demo, observable)", Data: map[string]any{"tool": "fetch", "input": "https://example.invalid/optional-spec", "output": "HTTP/1.1 404 Not Found\n", "synthetic": true}}
+	event.ApplyOutcome(&fetch404, "fetch")
+	emit(fetch404)
 
 	// Root delegates two child agents concurrently. The task tool calls are
 	// reported; the child agents appear under the root in the observed tree.
@@ -200,8 +204,15 @@ func DemoRun(ctx context.Context, req RunRequest) RunResult {
 	emit(event.Event{Type: event.AgentCompleted, AgentID: bgID, ParentID: rootID, Name: "lint: go vet", Status: "background", Text: "background job finished (demo)", Data: map[string]any{"role": "background", "synthetic": true}})
 	emit(event.Event{Type: event.AgentStarted, AgentID: rootID, Name: rootName, Status: "active", Text: "demo: verify recovery and report results", Data: map[string]any{"role": "executor", "synthetic": true}})
 	emit(event.Event{Type: event.Text, AgentID: rootID, Name: "assistant", Status: "stream", Text: "Demo: recovery passed; tests and vet report success (synthetic)."})
-	usage := event.Usage{InputTokens: event.Int64(2400), OutputTokens: event.Int64(700), CacheReadTokens: event.Int64(800), CostUSD: event.Float64(0.0123), Source: "demo (synthetic)"}
+	// Nested child usage plus a parent cumulative aggregate that already
+	// includes children: the ledger must not double count, and a duplicate
+	// snapshot key is ignored.
+	childUsage := event.Usage{InputTokens: event.Int64(600), OutputTokens: event.Int64(200), Reporting: "cumulative", Key: "demo-child-usage", Scope: "child:demo-verify-1", Source: "demo (synthetic child)"}
+	emit(event.Event{Type: event.TypeUsage, AgentID: verifyAgent, ParentID: verifyParent, Name: "usage", Status: "reported", Text: "child usage reported (demo, synthetic)", Usage: &childUsage, Data: map[string]any{"synthetic": true}})
+	usage := event.Usage{InputTokens: event.Int64(2400), OutputTokens: event.Int64(700), CacheReadTokens: event.Int64(800), CostUSD: event.Float64(0.0123), Reporting: "cumulative", IncludesChildren: true, Key: "demo-root-usage", Source: "demo (synthetic)"}
 	emit(event.Event{Type: event.StepCompleted, AgentID: rootID, Name: "step", Status: "completed", Text: "step 1 finished (demo)", Usage: &usage})
+	dupUsage := usage
+	emit(event.Event{Type: event.TypeUsage, AgentID: rootID, Name: "usage", Status: "reported", Text: "duplicate usage snapshot ignored (demo)", Usage: &dupUsage, Data: map[string]any{"synthetic": true}})
 	emit(event.Event{Type: event.StepStarted, AgentID: rootID, Name: "step", Status: "started", Text: "step 2 started (demo summary)"})
 	emit(event.Event{Type: event.StepCompleted, AgentID: rootID, Name: "step", Status: "completed", Text: "step 2 finished (demo summary)"})
 	emit(event.Event{Type: event.AgentCompleted, AgentID: rootID, Name: rootName, Status: "done", Text: "demo run complete"})

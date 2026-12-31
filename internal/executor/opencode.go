@@ -1325,6 +1325,10 @@ func (s *runStreamState) handleTool(env ocEnvelope, ts time.Time) {
 		evType = event.ToolFailed
 		status = "error"
 	}
+	preOutcome := event.ClassifyToolOutcome(tool, status, st.Error, output)
+	if failed && preOutcome.NotFailure {
+		status = "observed"
+	}
 	if isSubagent {
 		s.emitNormalized(event.Event{
 			ID:       "oc:agent_started:" + childID,
@@ -1339,7 +1343,7 @@ func (s *runStreamState) handleTool(env ocEnvelope, ts time.Time) {
 			Data:     map[string]any{"role": "subagent", "tool": tool, "call_id": callID},
 			Reported: true,
 		})
-		s.emitNormalized(event.Event{
+		childEv := event.Event{
 			ID:       "oc:tool:" + callID,
 			Time:     eventTime,
 			Type:     evType,
@@ -1355,9 +1359,11 @@ func (s *runStreamState) handleTool(env ocEnvelope, ts time.Time) {
 				"subagent": true,
 			},
 			Reported: true,
-		})
+		}
+		event.ApplyOutcome(&childEv, tool)
+		s.emitNormalized(childEv)
 		childStatus := "done"
-		if failed {
+		if failed && !preOutcome.NotFailure {
 			childStatus = "failed"
 		}
 		s.emitNormalized(event.Event{
@@ -1387,7 +1393,7 @@ func (s *runStreamState) handleTool(env ocEnvelope, ts time.Time) {
 		return
 	}
 
-	s.emitNormalized(event.Event{
+	toolEv := event.Event{
 		ID:      "oc:tool:" + callID,
 		Time:    eventTime,
 		Type:    evType,
@@ -1401,7 +1407,9 @@ func (s *runStreamState) handleTool(env ocEnvelope, ts time.Time) {
 			"error": redact.SanitizeLine(st.Error), "title": redact.SanitizeLine(st.Title),
 		},
 		Reported: true,
-	})
+	}
+	event.ApplyOutcome(&toolEv, tool)
+	s.emitNormalized(toolEv)
 	if testName, testStatus, detail, ok := detectReportedTest(tool, inputSummary, st.Title, output, st.Error, failed); ok {
 		s.emitNormalized(event.Event{
 			ID:       "oc:test:" + callID,

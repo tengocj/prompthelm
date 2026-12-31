@@ -304,6 +304,12 @@ func sanitizeRunCopy(r *state.Run) *state.Run {
 		sc.TestResults = cleanStringSlice(sc.TestResults)
 		sc.GitPaths = cleanStringSlice(sc.GitPaths)
 		sc.NextActions = cleanStringSlice(sc.NextActions)
+		sc.RequirementCoverage = redact.SanitizeLine(sc.RequirementCoverage)
+		sc.Requirements = cleanStringSlice(sc.Requirements)
+		sc.RecoveryCategory = redact.SanitizeLine(sc.RecoveryCategory)
+		sc.Recovery = redact.Clean(sc.Recovery)
+		sc.RecoverySteps = cleanStringSlice(sc.RecoverySteps)
+		sc.SafeRetry = redact.Clean(sc.SafeRetry)
 		cp.Summary = &sc
 	}
 	if cp.Preexisting != nil {
@@ -374,6 +380,29 @@ func sanitizeRunCopy(r *state.Run) *state.Run {
 		st.Commits = cleanCommits(st.Commits)
 		st.SkippedPaths = cleanStringSlice(st.SkippedPaths)
 		cp.Steps[i] = st
+	}
+	if r.Requirements != nil {
+		cp.Requirements = make([]state.Requirement, len(r.Requirements))
+		for i, req := range r.Requirements {
+			req.ID = redact.SanitizeLine(req.ID)
+			req.Text = redact.Clean(req.Text)
+			req.Kind = redact.SanitizeLine(req.Kind)
+			req.Source = redact.SanitizeLine(req.Source)
+			req.Status = redact.SanitizeLine(req.Status)
+			req.Reason = redact.Clean(req.Reason)
+			if req.Evidence != nil {
+				ev := make([]state.RequirementEvidence, len(req.Evidence))
+				for j, e := range req.Evidence {
+					e.Kind = redact.SanitizeLine(e.Kind)
+					e.Source = redact.SanitizeLine(e.Source)
+					e.Detail = redact.Clean(e.Detail)
+					e.Status = redact.SanitizeLine(e.Status)
+					ev[j] = e
+				}
+				req.Evidence = ev
+			}
+			cp.Requirements[i] = req
+		}
 	}
 	cp.ApprovalWaits = make([]state.ApprovalWait, len(r.ApprovalWaits))
 	for i, w := range r.ApprovalWaits {

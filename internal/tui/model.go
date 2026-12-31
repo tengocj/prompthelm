@@ -19,6 +19,7 @@ import (
 	"github.com/prompthelm/prompthelm/internal/git"
 	"github.com/prompthelm/prompthelm/internal/keepawake"
 	"github.com/prompthelm/prompthelm/internal/planner"
+	"github.com/prompthelm/prompthelm/internal/project"
 	"github.com/prompthelm/prompthelm/internal/queue"
 	"github.com/prompthelm/prompthelm/internal/redact"
 	"github.com/prompthelm/prompthelm/internal/settings"
@@ -210,7 +211,8 @@ type Model struct {
 	ctxIdx     int
 	ctxPreview bool
 
-	plannerModel string
+	plannerModel   string
+	projectProfile *project.Profile
 
 	// brief
 	brief            *brief.Brief
@@ -272,11 +274,13 @@ type Model struct {
 	filterZones     []clickZone
 
 	// monitor tabs, plan selection, and click targets
-	runTab       string // activity, details, tests, changes, commits
-	runTabScroll map[string]int
-	planIdx      int
-	runTabZones  []clickZone
-	planZones    []clickZone
+	runTab        string // activity, details, tests, changes, commits
+	runTabScroll  map[string]int
+	planIdx       int
+	planCollapsed map[int]bool
+	planFollow    bool
+	runTabZones   []clickZone
+	planZones     []clickZone
 
 	// discovery pickers
 	models         []executor.Model
